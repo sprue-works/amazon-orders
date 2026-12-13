@@ -1,0 +1,757 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Orders v1 — one JSON Lines record",
+  "description": "Retailer-neutral v1 JSON Lines record representing a full snapshot or tombstone of an order, charge, or refund.",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "source": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*(?:\\.[a-z0-9_-]+)*$"
+    },
+    "store_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "kind": {
+      "enum": ["order", "charge", "refund"]
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "rev": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "source_id": {
+      "anyOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
+    "observed_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "data": {},
+    "retracted": {
+      "type": "boolean"
+    },
+    "extensions": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]*(?:\\.[a-z0-9_-]+)*$"
+      },
+      "additionalProperties": {
+        "type": "object"
+      }
+    }
+  },
+  "required": [
+    "v",
+    "source",
+    "store_id",
+    "seq",
+    "kind",
+    "id",
+    "rev",
+    "source_id",
+    "observed_at",
+    "data"
+  ],
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "retracted": { "const": true },
+        "data": { "type": "null" }
+      },
+      "required": ["retracted", "data"]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": { "const": "order" },
+        "retracted": { "const": false },
+        "data": { "$ref": "#/$defs/order" }
+      },
+      "required": ["kind", "data"]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": { "const": "charge" },
+        "retracted": { "const": false },
+        "data": { "$ref": "#/$defs/charge" }
+      },
+      "required": ["kind", "data"]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": { "const": "refund" },
+        "retracted": { "const": false },
+        "data": { "$ref": "#/$defs/refund" }
+      },
+      "required": ["kind", "data"]
+    }
+  ],
+  "$defs": {
+    "magnitude": {
+      "type": "object",
+      "properties": {
+        "amount": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$",
+          "not": { "pattern": "^-0(?:\\.0+)?$" }
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        }
+      },
+      "required": ["amount", "currency"]
+    },
+    "adjustment": {
+      "type": "object",
+      "properties": {
+        "amount": {
+          "type": "string",
+          "pattern": "^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$",
+          "not": { "pattern": "^-0(?:\\.0+)?$" }
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        }
+      },
+      "required": ["amount", "currency"]
+    },
+    "debit": {
+      "type": "object",
+      "properties": {
+        "amount": {
+          "type": "string",
+          "pattern": "^-(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$",
+          "not": { "pattern": "^-?0(?:\\.0+)?$" }
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        }
+      },
+      "required": ["amount", "currency"]
+    },
+    "credit": {
+      "type": "object",
+      "properties": {
+        "amount": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$",
+          "not": { "pattern": "^0(?:\\.0+)?$" }
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        }
+      },
+      "required": ["amount", "currency"]
+    },
+    "coverage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": { "const": "unknown" }
+          },
+          "required": ["state"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": { "enum": ["partial", "complete"] },
+            "scope": { "type": "string", "minLength": 1 },
+            "view": { "type": "string", "minLength": 1 },
+            "observed_at": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            }
+          },
+          "required": ["state", "scope", "view", "observed_at"]
+        }
+      ]
+    },
+    "line": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title": {
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
+        "quantity": {
+          "anyOf": [
+            { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+            { "type": "null" }
+          ]
+        },
+        "cancelled_quantity": {
+          "anyOf": [
+            { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            { "type": "null" }
+          ]
+        },
+        "unit_price": {
+          "anyOf": [
+            { "$ref": "#/$defs/magnitude" },
+            { "type": "null" }
+          ]
+        },
+        "extended_price": {
+          "anyOf": [
+            { "$ref": "#/$defs/magnitude" },
+            { "type": "null" }
+          ]
+        },
+        "product_ids": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "namespace": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]*(?:\\.[a-z0-9_-]+)*$"
+                  },
+                  "value": { "type": "string", "minLength": 1 }
+                },
+                "required": ["namespace", "value"]
+              }
+            },
+            { "type": "null" }
+          ]
+        }
+      },
+      "required": ["id", "title", "quantity"]
+    },
+    "group": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "status": { "type": "string", "minLength": 1 },
+        "lines": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "line_id": { "type": "string", "minLength": 1 },
+                  "quantity": {
+                    "anyOf": [
+                      { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                      { "type": "null" }
+                    ]
+                  }
+                },
+                "required": ["line_id", "quantity"]
+              }
+            },
+            { "type": "null" }
+          ]
+        }
+      },
+      "required": ["id", "status", "lines"]
+    },
+    "total": {
+      "type": "object",
+      "properties": {
+        "label": { "type": "string", "minLength": 1 },
+        "value": { "$ref": "#/$defs/magnitude" },
+        "basis": {
+          "enum": ["before_tenders", "remaining_due", "refund_total", "unknown"]
+        },
+        "applied_tender_ids": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            { "type": "null" }
+          ]
+        }
+      },
+      "required": ["label", "value", "basis"],
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "scope": { "const": "order" },
+            "delivery_group_id": false
+          },
+          "required": ["scope"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": { "const": "delivery_group" },
+            "delivery_group_id": { "type": "string", "minLength": 1 }
+          },
+          "required": ["scope", "delivery_group_id"]
+        }
+      ]
+    },
+    "planned": {
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "minLength": 1 },
+        "network": { "type": "string", "minLength": 1 },
+        "last4": { "type": "string", "pattern": "^[0-9]{4}$" },
+        "id": { "type": "string", "minLength": 1 },
+        "amount": {
+          "anyOf": [
+            { "$ref": "#/$defs/magnitude" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "required": ["id", "type", "amount"]
+    },
+    "order": {
+      "type": "object",
+      "properties": {
+        "placed": {
+          "anyOf": [
+            { "type": "string", "format": "date" },
+            { "type": "null" }
+          ]
+        },
+        "status": { "type": "string", "minLength": 1 },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+        "merchant": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string", "minLength": 1 }
+          },
+          "required": ["name"]
+        },
+        "lines": {
+          "anyOf": [
+            { "type": "array", "items": { "$ref": "#/$defs/line" } },
+            { "type": "null" }
+          ]
+        },
+        "delivery_groups": {
+          "anyOf": [
+            { "type": "array", "items": { "$ref": "#/$defs/group" } },
+            { "type": "null" }
+          ]
+        },
+        "adjustments": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": { "type": "string", "minLength": 1 },
+                  "amount": { "$ref": "#/$defs/adjustment" },
+                  "line_id": { "type": "string", "minLength": 1 },
+                  "delivery_group_id": { "type": "string", "minLength": 1 }
+                },
+                "required": ["type", "amount"]
+              }
+            },
+            { "type": "null" }
+          ]
+        },
+        "planned_tenders": {
+          "anyOf": [
+            { "type": "array", "items": { "$ref": "#/$defs/planned" } },
+            { "type": "null" }
+          ]
+        },
+        "totals": {
+          "anyOf": [
+            { "type": "array", "items": { "$ref": "#/$defs/total" } },
+            { "type": "null" }
+          ]
+        },
+        "coverage": {
+          "type": "object",
+          "properties": {
+            "lines": { "$ref": "#/$defs/coverage" },
+            "payments": { "$ref": "#/$defs/coverage" },
+            "planned_tenders": { "$ref": "#/$defs/coverage" },
+            "delivery_groups": { "$ref": "#/$defs/coverage" },
+            "adjustments": { "$ref": "#/$defs/coverage" },
+            "totals": { "$ref": "#/$defs/coverage" }
+          },
+          "required": ["lines", "payments", "planned_tenders"]
+        }
+      },
+      "required": [
+        "placed",
+        "status",
+        "currency",
+        "lines",
+        "delivery_groups",
+        "adjustments",
+        "planned_tenders",
+        "totals",
+        "coverage"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": { "lines": { "type": "null" } },
+            "required": ["lines"]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "coverage": {
+                "type": "object",
+                "properties": {
+                  "lines": {
+                    "type": "object",
+                    "properties": { "state": { "const": "unknown" } },
+                    "required": ["state"]
+                  }
+                },
+                "required": ["lines"]
+              }
+            },
+            "required": ["coverage"]
+          },
+          "else": {
+            "type": "object",
+            "properties": {
+              "coverage": {
+                "type": "object",
+                "properties": {
+                  "lines": {
+                    "type": "object",
+                    "properties": { "state": { "enum": ["complete", "partial"] } },
+                    "required": ["state"]
+                  }
+                },
+                "required": ["lines"]
+              }
+            },
+            "required": ["coverage"]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": { "planned_tenders": { "type": "null" } },
+            "required": ["planned_tenders"]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "coverage": {
+                "type": "object",
+                "properties": {
+                  "planned_tenders": {
+                    "type": "object",
+                    "properties": { "state": { "const": "unknown" } },
+                    "required": ["state"]
+                  }
+                },
+                "required": ["planned_tenders"]
+              }
+            },
+            "required": ["coverage"]
+          },
+          "else": {
+            "type": "object",
+            "properties": {
+              "coverage": {
+                "type": "object",
+                "properties": {
+                  "planned_tenders": {
+                    "type": "object",
+                    "properties": { "state": { "enum": ["complete", "partial"] } },
+                    "required": ["state"]
+                  }
+                },
+                "required": ["planned_tenders"]
+              }
+            },
+            "required": ["coverage"]
+          }
+        }
+      ]
+    },
+    "charge": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": ["pending", "completed", "failed", "cancelled", "unknown"]
+        },
+        "date": {
+          "anyOf": [
+            { "type": "string", "format": "date" },
+            { "type": "null" }
+          ]
+        },
+        "amount": { "$ref": "#/$defs/debit" },
+        "tender": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": { "type": "string", "minLength": 1 },
+                "network": { "type": "string", "minLength": 1 },
+                "last4": { "type": "string", "pattern": "^[0-9]{4}$" }
+              },
+              "required": ["type"]
+            },
+            { "type": "null" }
+          ]
+        },
+        "view": { "type": "string", "minLength": 1 },
+        "links": {
+          "type": "object",
+          "properties": {
+            "orders": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "order_id": { "type": "string", "minLength": 1 },
+                      "state": { "enum": ["confirmed", "candidate"] },
+                      "basis": { "type": "string", "minLength": 1 },
+                      "amount": {
+                        "anyOf": [
+                          { "$ref": "#/$defs/magnitude" },
+                          { "type": "null" }
+                        ]
+                      }
+                    },
+                    "required": ["order_id", "state", "basis"]
+                  }
+                },
+                { "type": "null" }
+              ]
+            },
+            "lines": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "order_id": { "type": "string", "minLength": 1 },
+                      "line_id": { "type": "string", "minLength": 1 },
+                      "state": { "enum": ["confirmed", "candidate"] },
+                      "basis": { "type": "string", "minLength": 1 },
+                      "amount": {
+                        "anyOf": [
+                          { "$ref": "#/$defs/magnitude" },
+                          { "type": "null" }
+                        ]
+                      },
+                      "quantity": {
+                        "anyOf": [
+                          { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                          { "type": "null" }
+                        ]
+                      }
+                    },
+                    "required": ["order_id", "line_id", "state", "basis"]
+                  }
+                },
+                { "type": "null" }
+              ]
+            },
+            "delivery_groups": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "order_id": { "type": "string", "minLength": 1 },
+                      "delivery_group_id": { "type": "string", "minLength": 1 },
+                      "state": { "enum": ["confirmed", "candidate"] },
+                      "basis": { "type": "string", "minLength": 1 },
+                      "amount": {
+                        "anyOf": [
+                          { "$ref": "#/$defs/magnitude" },
+                          { "type": "null" }
+                        ]
+                      }
+                    },
+                    "required": ["order_id", "delivery_group_id", "state", "basis"]
+                  }
+                },
+                { "type": "null" }
+              ]
+            },
+            "charges": false
+          },
+          "required": ["orders", "lines", "delivery_groups"]
+        }
+      },
+      "required": ["status", "date", "amount", "tender", "view", "links"]
+    },
+    "refund": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": ["pending", "completed", "failed", "cancelled", "unknown"]
+        },
+        "date": {
+          "anyOf": [
+            { "type": "string", "format": "date" },
+            { "type": "null" }
+          ]
+        },
+        "amount": { "$ref": "#/$defs/credit" },
+        "tender": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": { "type": "string", "minLength": 1 },
+                "network": { "type": "string", "minLength": 1 },
+                "last4": { "type": "string", "pattern": "^[0-9]{4}$" }
+              },
+              "required": ["type"]
+            },
+            { "type": "null" }
+          ]
+        },
+        "view": { "type": "string", "minLength": 1 },
+        "links": {
+          "type": "object",
+          "properties": {
+            "orders": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "order_id": { "type": "string", "minLength": 1 },
+                      "state": { "enum": ["confirmed", "candidate"] },
+                      "basis": { "type": "string", "minLength": 1 },
+                      "amount": {
+                        "anyOf": [
+                          { "$ref": "#/$defs/magnitude" },
+                          { "type": "null" }
+                        ]
+                      }
+                    },
+                    "required": ["order_id", "state", "basis"]
+                  }
+                },
+                { "type": "null" }
+              ]
+            },
+            "lines": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "order_id": { "type": "string", "minLength": 1 },
+                      "line_id": { "type": "string", "minLength": 1 },
+                      "state": { "enum": ["confirmed", "candidate"] },
+                      "basis": { "type": "string", "minLength": 1 },
+                      "amount": {
+                        "anyOf": [
+                          { "$ref": "#/$defs/magnitude" },
+                          { "type": "null" }
+                        ]
+                      },
+                      "quantity": {
+                        "anyOf": [
+                          { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                          { "type": "null" }
+                        ]
+                      }
+                    },
+                    "required": ["order_id", "line_id", "state", "basis"]
+                  }
+                },
+                { "type": "null" }
+              ]
+            },
+            "delivery_groups": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "order_id": { "type": "string", "minLength": 1 },
+                      "delivery_group_id": { "type": "string", "minLength": 1 },
+                      "state": { "enum": ["confirmed", "candidate"] },
+                      "basis": { "type": "string", "minLength": 1 },
+                      "amount": {
+                        "anyOf": [
+                          { "$ref": "#/$defs/magnitude" },
+                          { "type": "null" }
+                        ]
+                      }
+                    },
+                    "required": ["order_id", "delivery_group_id", "state", "basis"]
+                  }
+                },
+                { "type": "null" }
+              ]
+            },
+            "charges": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "charge_id": { "type": "string", "minLength": 1 },
+                      "state": { "enum": ["confirmed", "candidate"] },
+                      "basis": { "type": "string", "minLength": 1 },
+                      "amount": {
+                        "anyOf": [
+                          { "$ref": "#/$defs/magnitude" },
+                          { "type": "null" }
+                        ]
+                      }
+                    },
+                    "required": ["charge_id", "state", "basis"]
+                  }
+                },
+                { "type": "null" }
+              ]
+            }
+          },
+          "required": ["orders", "lines", "delivery_groups", "charges"]
+        }
+      },
+      "required": ["status", "date", "amount", "tender", "view", "links"]
+    }
+  }
+}

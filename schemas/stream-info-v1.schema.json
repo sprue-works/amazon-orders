@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Orders v1 — stream-info",
+  "description": "Metadata describing stream identity, supported schema version, and current high-water sequence mark.",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "source": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*(?:\\.[a-z0-9_-]+)*$"
+    },
+    "store_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "high_water": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    }
+  },
+  "required": ["v", "source", "store_id", "high_water"]
+}
