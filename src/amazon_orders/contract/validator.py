@@ -23,6 +23,9 @@ SUPPORTED_VERSION = 1
 MAX_SAFE_INTEGER = 9_007_199_254_740_991
 MAX_JSON_DEPTH = 128
 MAX_JSON_NODES = 100_000
+MAX_INTEGER_BITS = 14_000
+_MAX_INTEGER_EXCLUSIVE = 1 << MAX_INTEGER_BITS
+_MAX_INTEGER_DECIMAL_DIGITS = int(math.floor(MAX_INTEGER_BITS * math.log10(2))) + 1
 
 _REPO_SCHEMA_DIR = Path(__file__).resolve().parents[3] / "schemas"
 _BUNDLED_SCHEMA_DIR = Path(__file__).resolve().with_name("_schemas")
@@ -129,6 +132,46 @@ def _is_decimal_integral(value: Decimal) -> bool:
     if end == 0:
         return True
     return exp >= 0
+
+
+def _integral_decimal_exceeds_bit_limit(value: Decimal) -> bool:
+    """Return True iff `value` is a finite integral Decimal with |value| >= 2**MAX_INTEGER_BITS.
+
+    Avoids expanding huge scientific-notation exponents (e.g., 1e1000000000) and avoids
+    `str()`/`int()` decimal-string conversion limits.
+    """
+    if not value.is_finite():
+        return False
+    _, digits, exp = value.as_tuple()
+    if not isinstance(exp, int):
+        return False
+    start = 0
+    end = len(digits)
+    while start < end and digits[start] == 0:
+        start += 1
+    if start == end:
+        return False
+    while end > start and digits[end - 1] == 0:
+        end -= 1
+        exp += 1
+    if exp < 0:
+        return False
+    total_digits = (end - start) + exp
+    if total_digits < _MAX_INTEGER_DECIMAL_DIGITS:
+        return False
+    if total_digits > _MAX_INTEGER_DECIMAL_DIGITS:
+        return True
+    sig_int = 0
+    pos = start
+    while pos < end:
+        chunk_end = min(pos + 9, end)
+        chunk = 0
+        for d in digits[pos:chunk_end]:
+            chunk = chunk * 10 + d
+        sig_int = sig_int * (10 ** (chunk_end - pos)) + chunk
+        pos = chunk_end
+    abs_int = sig_int * (10 ** exp)
+    return abs_int >= _MAX_INTEGER_EXCLUSIVE
 
 
 def _is_json_number(_checker: Any, instance: Any) -> bool:
@@ -383,7 +426,7 @@ def _check_value_safety(
         elif isinstance(node, bool) or node is None:
             continue
         elif isinstance(node, int):
-            if node.bit_length() > 14_000:
+            if node.bit_length() > MAX_INTEGER_BITS:
                 return ContractError(
                     code="malformed_json",
                     message="Integer magnitude exceeds maximum supported digit limit",
@@ -399,6 +442,11 @@ def _check_value_safety(
                 return ContractError(
                     code="malformed_json",
                     message=f"Non-finite numeric value {node!r} is not permitted in JSON",
+                )
+            if _integral_decimal_exceeds_bit_limit(node):
+                return ContractError(
+                    code="malformed_json",
+                    message="Integer magnitude exceeds maximum supported digit limit",
                 )
         elif isinstance(node, Mapping):
             container_depth = depth + 1
@@ -1873,11 +1921,20 @@ class ContractValidator:
         )
 
     @staticmethod
-    def _branch_discriminators(union_branches: Any) -> set[str]:
-        """Derive discriminator property names constrained by const/enum on branches of a single union."""
-        discs: set[str] = set()
+    def _json_values_equal(left: Any, right: Any) -> bool:
+        """Compare two JSON values while keeping booleans distinct from numbers."""
+        if isinstance(left, bool) or isinstance(right, bool):
+            return isinstance(left, bool) and isinstance(right, bool) and left is right
+        if isinstance(left, (int, float, Decimal)) and isinstance(right, (int, float, Decimal)):
+            return _canonical_number(left) == _canonical_number(right)
+        return type(left) is type(right) and left == right
+
+    @classmethod
+    def _branch_discriminator_values(cls, union_branches: Any) -> dict[str, list[Any]]:
+        """Map discriminator property names to their ordered allowed const/enum values across a union."""
+        allowed_by_prop: dict[str, list[Any]] = {}
         if not isinstance(union_branches, list):
-            return discs
+            return allowed_by_prop
         for branch in union_branches:
             if not isinstance(branch, Mapping):
                 continue
@@ -1885,10 +1942,20 @@ class ContractValidator:
             if not isinstance(props, Mapping):
                 continue
             for prop_name, prop_schema in props.items():
-                if isinstance(prop_name, str) and isinstance(prop_schema, Mapping):
-                    if "const" in prop_schema or "enum" in prop_schema:
-                        discs.add(prop_name)
-        return discs
+                if not isinstance(prop_name, str) or not isinstance(prop_schema, Mapping):
+                    continue
+                values: list[Any] = []
+                if "const" in prop_schema:
+                    values.append(prop_schema["const"])
+                if "enum" in prop_schema and isinstance(prop_schema["enum"], list):
+                    values.extend(prop_schema["enum"])
+                if not values:
+                    continue
+                bucket = allowed_by_prop.setdefault(prop_name, [])
+                for val in values:
+                    if not any(cls._json_values_equal(existing, val) for existing in bucket):
+                        bucket.append(val)
+        return allowed_by_prop
 
     @classmethod
     def _expand_schema_errors(cls, instance: Any, raw_errors: list[ValidationError]) -> list[ValidationError]:
@@ -1897,7 +1964,8 @@ class ContractValidator:
         for err in raw_errors:
             if err.validator in ("oneOf", "anyOf") and err.context:
                 base_depth = len(err.absolute_path)
-                local_discriminators = cls._branch_discriminators(err.validator_value)
+                allowed_by_prop = cls._branch_discriminator_values(err.validator_value)
+                local_discriminators = set(allowed_by_prop)
                 branches: dict[Any, list[ValidationError]] = {}
                 for sub in err.context:
                     branch_key = sub.schema_path[0] if len(sub.schema_path) > 0 else None
@@ -1935,22 +2003,61 @@ class ContractValidator:
                     )
                     expanded.extend(cls._expand_schema_errors(instance, matched_branches[0]))
                 else:
-                    # Prefer a direct value error on a present discriminator key over another branch's required error.
-                    disc_value_errors: list[ValidationError] = []
-                    if isinstance(err.instance, Mapping) and local_discriminators:
-                        for sub in err.context:
-                            rel_path = list(sub.absolute_path)[base_depth:]
-                            if (
-                                len(rel_path) == 1
-                                and rel_path[0] in local_discriminators
-                                and rel_path[0] in err.instance
-                                and sub.validator in ("const", "enum", "type")
-                            ):
-                                disc_value_errors.append(sub)
-                    if disc_value_errors:
-                        expanded.append(disc_value_errors[0])
+                    # Report present discriminator values that match no union branch (with combined allowed values)
+                    # and skip discriminator keys whose supplied value satisfies at least one branch.
+                    invalid_disc_errors: list[ValidationError] = []
+                    valid_disc_keys: set[str] = set()
+                    if isinstance(err.instance, Mapping) and allowed_by_prop:
+                        for prop_name, allowed_vals in allowed_by_prop.items():
+                            if prop_name not in err.instance:
+                                continue
+                            supplied = err.instance[prop_name]
+                            if any(cls._json_values_equal(supplied, v) for v in allowed_vals):
+                                valid_disc_keys.add(prop_name)
+                                continue
+                            template_sub = next(
+                                (
+                                    sub
+                                    for sub in err.context
+                                    if list(sub.absolute_path)[base_depth:] == [prop_name]
+                                    and sub.validator in ("const", "enum", "type")
+                                ),
+                                None,
+                            )
+                            if template_sub is None:
+                                continue
+                            if len(allowed_vals) == 1:
+                                combined_validator = "const"
+                                combined_value: Any = allowed_vals[0]
+                                combined_schema_path = list(template_sub.absolute_schema_path)
+                            else:
+                                combined_validator = "enum"
+                                combined_value = list(allowed_vals)
+                                combined_schema_path = list(err.absolute_schema_path)
+                            invalid_disc_errors.append(
+                                ValidationError(
+                                    message=template_sub.message,
+                                    validator=combined_validator,
+                                    path=list(template_sub.absolute_path),
+                                    schema_path=combined_schema_path,
+                                    validator_value=combined_value,
+                                    instance=template_sub.instance,
+                                    schema=template_sub.schema,
+                                )
+                            )
+                    if invalid_disc_errors:
+                        expanded.extend(invalid_disc_errors)
                     else:
-                        best = _best_schema_match(err.context)
+                        fallback_context = [
+                            sub
+                            for sub in err.context
+                            if not (
+                                len(list(sub.absolute_path)[base_depth:]) == 1
+                                and list(sub.absolute_path)[base_depth] in valid_disc_keys
+                                and sub.validator in ("const", "enum")
+                            )
+                        ]
+                        best = _best_schema_match(fallback_context or err.context)
                         if best is not None:
                             expanded.extend(cls._expand_schema_errors(instance, [best]))
                         else:

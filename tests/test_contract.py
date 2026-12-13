@@ -2191,3 +2191,158 @@ def test_round5_held_fixes_bundled_priority_stream_info_tags_incremental_utf8_di
     assert "(line 3)" in proc_mal.stderr
     assert "column 6" in proc_mal.stderr
     assert "line 1" not in proc_mal.stderr
+
+
+def test_integral_decimal_magnitude_bound_matches_14000_bit_int_limit() -> None:
+    max_allowed_int = (1 << 14_000) - 1
+    min_rejected_int = 1 << 14_000
+    max_allowed_str = str(max_allowed_int)
+    min_rejected_str = str(min_rejected_int)
+
+    # Exact 14,000-bit boundary and signed exponents that MUST pass
+    allowed_values: list[Any] = [
+        max_allowed_int,
+        -max_allowed_int,
+        Decimal(max_allowed_str),
+        Decimal(f"-{max_allowed_str}"),
+        Decimal(f"{max_allowed_str}.0"),
+        Decimal(f"-{max_allowed_str}.000"),
+        Decimal("1e4214"),
+        Decimal("-1e4214"),
+        Decimal("100e-2"),
+        Decimal("0e1000000000"),
+        Decimal("-0e1000000000"),
+        Decimal("0e-1000000000"),
+        Decimal("1e-1000000000"),
+        Decimal("-1e-1000000000"),
+        Decimal("1.5e-5000"),
+    ]
+    for val in allowed_values:
+        order = make_order(data_overrides={"extra_num": val})
+        res = VALIDATOR.validate_record(order)
+        assert res.ok is True, f"Expected value {val!r} to pass, got {res.errors}"
+        assert isinstance(canonical_json(order), str)
+
+    # Wire JSON inputs at/below the boundary and large negative exponents MUST pass
+    for raw_token in (
+        f"{max_allowed_str}.0",
+        f"-{max_allowed_str}.0",
+        "1e4214",
+        "-1e4214",
+        "1e-1000000000",
+        "-1e-1000000000",
+        "0e1000000000",
+    ):
+        parsed = parse_json_strict(f'{{"x": {raw_token}}}')
+        assert parsed.ok is True, f"Expected JSON token {raw_token} to pass, got {parsed.error}"
+
+    # Exact 14,001-bit boundary and huge positive integral exponents MUST fail without expanding
+    rejected_values: list[Any] = [
+        min_rejected_int,
+        -min_rejected_int,
+        Decimal(min_rejected_str),
+        Decimal(f"-{min_rejected_str}"),
+        Decimal(f"{min_rejected_str}.0"),
+        Decimal(f"-{min_rejected_str}.000"),
+        Decimal("1e4215"),
+        Decimal("-1e4215"),
+        Decimal("1e5000"),
+        Decimal("-1e5000"),
+        Decimal("1.5e5000"),
+        Decimal("1e1000000000"),
+        Decimal("-1e1000000000"),
+        Decimal("1.000e1000000000"),
+        Decimal("1" + "0" * 5000 + "e-100"),
+    ]
+    for val in rejected_values:
+        order = make_order(data_overrides={"extra_num": val})
+        res = VALIDATOR.validate_record(order)
+        assert res.ok is False, f"Expected value {val!r} to be rejected"
+        assert res.errors[0].code == "malformed_json"
+        with pytest.raises(ValueError, match="Integer magnitude"):
+            canonical_json(order)
+
+    # Wire JSON scientific-notation integral values exceeding 14,000 bits MUST fail
+    for raw_token in (
+        f"{min_rejected_str}.0",
+        f"-{min_rejected_str}.0",
+        "1e4215",
+        "-1e4215",
+        "1e5000",
+        "-1e5000",
+        "1.5e5000",
+        "1e1000000000",
+        "-1e1000000000",
+    ):
+        parsed = parse_json_strict(f'{{"x": {raw_token}}}')
+        assert parsed.ok is False, f"Expected JSON token {raw_token} to be rejected"
+        assert parsed.error is not None
+        assert parsed.error.code == "malformed_json"
+
+    # End-to-end JSONL stream with scientific-notation 1e5000 in an additive field
+    base_json = json.dumps(make_order(), separators=(",", ":"))
+    stream_line = base_json[:-1] + ',"extra":1e5000}\n'
+    stream_res = VALIDATOR.validate_stream(stream_line)
+    assert stream_res.ok is False
+    assert stream_res.errors[0].code == "malformed_json"
+
+
+def test_discriminator_fallback_reports_actual_invalid_discriminator_and_all_allowed_values() -> None:
+    # 1. Active order with invalid kind AND explicit retracted=false reports /kind, never retracted=True
+    bad_kind_explicit_false = make_order({"kind": "Order", "retracted": False})
+    res_kind_false = VALIDATOR.validate_record(bad_kind_explicit_false)
+    assert res_kind_false.ok is False
+    assert len(res_kind_false.errors) == 1
+    assert res_kind_false.errors[0].details["instance_path"] == "/kind"
+    assert "['order', 'charge', 'refund']" in res_kind_false.errors[0].message
+    assert all("retracted" not in e.message for e in res_kind_false.errors)
+
+    # 2. Active order with invalid kind and omitted retracted also reports combined allowed kinds
+    bad_kind_omitted = make_order({"kind": "Order"})
+    res_kind_omitted = VALIDATOR.validate_record(bad_kind_omitted)
+    assert res_kind_omitted.ok is False
+    assert len(res_kind_omitted.errors) == 1
+    assert res_kind_omitted.errors[0].details["instance_path"] == "/kind"
+    assert "['order', 'charge', 'refund']" in res_kind_omitted.errors[0].message
+    assert all("retracted" not in e.message for e in res_kind_omitted.errors)
+
+    # 3. Missing kind with retracted=false reports missing kind, never retracted=True
+    missing_kind_false = make_order({"retracted": False})
+    del missing_kind_false["kind"]
+    res_missing_kind = VALIDATOR.validate_record(missing_kind_false)
+    assert res_missing_kind.ok is False
+    assert any("kind" in e.message for e in res_missing_kind.errors)
+    assert all("retracted" not in e.message for e in res_missing_kind.errors)
+
+    # 4. Valid kind with non-boolean retracted=0 (must not confuse 0 with False) reports /retracted, not /kind
+    bad_retracted_int = make_order({"kind": "order", "retracted": 0})
+    res_bad_retracted = VALIDATOR.validate_record(bad_retracted_int)
+    assert res_bad_retracted.ok is False
+    assert any(e.details["instance_path"] == "/retracted" for e in res_bad_retracted.errors)
+    assert all(e.details["instance_path"] != "/kind" for e in res_bad_retracted.errors)
+
+    # 5. Coverage entry with wrong-case state reports all allowed states, not only 'unknown'
+    bad_cov_state = make_order()
+    bad_cov_state["data"]["coverage"]["lines"]["state"] = "Complete"
+    res_cov_state = VALIDATOR.validate_record(bad_cov_state)
+    assert res_cov_state.ok is False
+    assert all(e.details["instance_path"] == "/data/coverage/lines/state" for e in res_cov_state.errors)
+    assert any("['unknown', 'partial', 'complete']" in e.message for e in res_cov_state.errors)
+    assert all("value must equal 'unknown'" not in e.message for e in res_cov_state.errors)
+
+    bad_cov_payments = make_order()
+    bad_cov_payments["data"]["coverage"]["payments"]["state"] = "Complete"
+    res_cov_payments = VALIDATOR.validate_record(bad_cov_payments)
+    assert res_cov_payments.ok is False
+    assert len(res_cov_payments.errors) == 1
+    assert res_cov_payments.errors[0].details["instance_path"] == "/data/coverage/payments/state"
+    assert "['unknown', 'partial', 'complete']" in res_cov_payments.errors[0].message
+
+    # 6. Totals entry with wrong-case scope reports all allowed scopes, not only 'order'
+    bad_tot_scope = make_order()
+    bad_tot_scope["data"]["totals"][0]["scope"] = "Order"
+    res_tot_scope = VALIDATOR.validate_record(bad_tot_scope)
+    assert res_tot_scope.ok is False
+    assert len(res_tot_scope.errors) == 1
+    assert res_tot_scope.errors[0].details["instance_path"] == "/data/totals/0/scope"
+    assert "['order', 'delivery_group']" in res_tot_scope.errors[0].message
