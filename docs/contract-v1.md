@@ -15,6 +15,7 @@ This document defines the version 1 (`v: 1`) public data contract, JSON Schemas,
 1. **JSON Schema Draft 2020-12 with format assertions enabled.** Both schemas target `https://json-schema.org/draft/2020-12/schema` and must be compiled with explicit `date` and `date-time` format assertions enabled (for example, Python `jsonschema.Draft202012Validator` with an explicit `FormatChecker` backed by strict RFC 3339 date and UTC leap-second-aware RFC 3339 date-time checks).
 2. **UTF-8 JSON Lines framing.** Streams are encoded as valid UTF-8 with no BOM and no unpaired UTF-16 surrogate code points (including escaped lone surrogates such as `\ud800`), one JSON object per line, with unique member names at every nesting depth (including Unicode escape equivalents such as `"a"` and `"\u0061"`).
 3. **Line termination and channel hygiene.** Writers terminate every record with LF (`\n`). Consumers reject CRLF line endings, blank lines, malformed JSON, non-object lines, and unterminated partial final records. Diagnostics go only to `stderr`; `stream-info` metadata is never emitted on the record channel.
+4. **Reference-validator resource limits.** As defensive parser/validator bounds, the reference Python implementation enforces a maximum container nesting depth (`MAX_JSON_DEPTH = 128`), a maximum JSON node count per document (`MAX_JSON_NODES = 100,000`), and an integer magnitude cap (`<= 14,000` bits / Python's 4,300-digit `json.loads` limit). Producers should keep optional `extensions` shallow and bounded; other conformant consumers may choose different defensive resource limits.
 
 ## 2. Namespaces, Identity, and Time
 
@@ -100,7 +101,7 @@ This document defines the version 1 (`v: 1`) public data contract, JSON Schemas,
 
 Single-document JSON Schema validation is necessary but not sufficient. Conformant validators and consumers additionally enforce:
 
-1. **Wire framing:** strict UTF-8 without BOM, LF line endings, no blank lines or partial final records, unique JSON object member names at every nesting depth, and no non-record objects on the JSONL channel.
+1. **Wire framing:** strict UTF-8 without BOM, LF line endings, no blank lines or partial final records, unique JSON object member names at every nesting depth, and no non-record objects on the JSONL channel (plus defensive nesting-depth, node-count, and integer-magnitude bounds in the reference Python validator: `MAX_JSON_DEPTH = 128`, `MAX_JSON_NODES = 100,000`, `<= 14,000`-bit integers).
 2. **ISO 4217 currency membership:** reject syntactically valid 3-letter codes that are not active ISO 4217 currencies.
 3. **Order-local uniqueness and bounds:** unique `lines[].id`, `delivery_groups[].id`, and `planned_tenders[].id`; `cancelled_quantity <= quantity` whenever both are non-null.
 4. **Same-snapshot references within an order:** every `delivery_groups[].lines[].line_id` and `adjustments[].line_id` exists in `lines[].id`; every `adjustments[].delivery_group_id` and group-scoped `totals[].delivery_group_id` exists in `delivery_groups[].id`; every `totals[].applied_tender_ids[]` entry exists in `planned_tenders[].id`.

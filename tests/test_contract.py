@@ -2046,3 +2046,148 @@ def test_round4_hardening_oneof_discriminators_decimal_context_dag_prefix_and_ex
 
     assert isinstance(parse_json_strict("{}"), JsonParseResult)
     assert isinstance(parse_json_lines_strict(""), JsonLinesParseResult)
+
+
+def test_round5_held_fixes_bundled_priority_stream_info_tags_incremental_utf8_discriminators_and_escaping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Bundled _schemas takes priority over _REPO_SCHEMA_DIR even when another project has both schema files
+    other_repo = tmp_path / "other_project_schemas"
+    other_repo.mkdir()
+    shutil.copy2(REPO_ROOT / "schemas" / "orders-v1.schema.json", other_repo / "orders-v1.schema.json")
+    shutil.copy2(REPO_ROOT / "schemas" / "stream-info-v1.schema.json", other_repo / "stream-info-v1.schema.json")
+    bundled = tmp_path / "bundled_schemas"
+    bundled.mkdir()
+    shutil.copy2(REPO_ROOT / "schemas" / "orders-v1.schema.json", bundled / "orders-v1.schema.json")
+    shutil.copy2(REPO_ROOT / "schemas" / "stream-info-v1.schema.json", bundled / "stream-info-v1.schema.json")
+
+    monkeypatch.setattr(validator_mod, "_REPO_SCHEMA_DIR", other_repo)
+    monkeypatch.setattr(validator_mod, "_BUNDLED_SCHEMA_DIR", bundled)
+    assert validator_mod._default_schema_dir() == bundled
+
+    # When bundled does not exist (editable checkout), falls back to _REPO_SCHEMA_DIR
+    monkeypatch.setattr(validator_mod, "_BUNDLED_SCHEMA_DIR", tmp_path / "missing_bundled")
+    assert validator_mod._default_schema_dir() == other_repo
+
+    # 2. stream-info schema, identity, and cursor errors carry document="stream-info" and prefix
+    bad_info_v = VALIDATOR.validate_stream(
+        b"",
+        stream_info=b'{"v":2,"source":"amazon","store_id":"demo","high_water":0}',
+    )
+    assert bad_info_v.ok is False
+    assert bad_info_v.errors[0].code == "unsupported_version"
+    assert bad_info_v.errors[0].details.get("document") == "stream-info"
+    assert bad_info_v.errors[0].message.startswith("stream-info:")
+
+    bad_info_src = VALIDATOR.validate_stream(
+        b"",
+        stream_info={"v": 1, "source": "other", "store_id": "demo", "high_water": 0},
+        expect_source="amazon",
+    )
+    assert bad_info_src.ok is False
+    assert bad_info_src.errors[0].code == "source_mismatch"
+    assert bad_info_src.errors[0].details.get("document") == "stream-info"
+    assert bad_info_src.errors[0].message.startswith("stream-info")
+
+    # 3. Incremental per-line UTF-8 decoding validates prefix lines before reporting later line invalid_utf8
+    prefix_bad_utf8 = VALIDATOR.validate_stream(b"{}\n\xff\n")
+    assert prefix_bad_utf8.ok is False
+    assert prefix_bad_utf8.errors[0].code == "schema_validation_failed"
+    assert prefix_bad_utf8.errors[0].line == 1
+
+    valid_rec_bytes = (json.dumps(make_order({"seq": 1, "rev": 1})) + "\n").encode("utf-8")
+    valid_prefix_bad_utf8 = VALIDATOR.validate_stream(valid_rec_bytes + b"\xff\n")
+    assert valid_prefix_bad_utf8.ok is False
+    assert valid_prefix_bad_utf8.applied == 1
+    assert len(valid_prefix_bad_utf8.streams) == 1
+    assert valid_prefix_bad_utf8.errors[0].code == "invalid_utf8"
+    assert valid_prefix_bad_utf8.errors[0].line == 2
+
+    prefix_bad_surrogate_str = VALIDATOR.validate_stream('{}\n{"title":"\ud800"}\n')
+    assert prefix_bad_surrogate_str.ok is False
+    assert prefix_bad_surrogate_str.errors[0].code == "schema_validation_failed"
+    assert prefix_bad_surrogate_str.errors[0].line == 1
+
+    # 4. Per-oneOf discriminator selection: empty coverage scope, bad total scope, and bad kind
+    empty_cov_scope = make_order()
+    empty_cov_scope["data"]["coverage"]["lines"]["scope"] = ""
+    res_cov_scope = VALIDATOR.validate_record(empty_cov_scope)
+    assert res_cov_scope.ok is False
+    assert any(e.details["instance_path"] == "/data/coverage/lines/scope" for e in res_cov_scope.errors)
+    assert all("unknown" not in e.message for e in res_cov_scope.errors)
+
+    bad_total_scope = make_order(
+        data_overrides={
+            "totals": [
+                {
+                    "label": "Grand Total",
+                    "value": {"amount": "12.00", "currency": "USD"},
+                    "scope": "Order",
+                    "basis": "before_tenders",
+                }
+            ]
+        }
+    )
+    res_tot_scope = VALIDATOR.validate_record(bad_total_scope)
+    assert res_tot_scope.ok is False
+    assert any(e.details["instance_path"] == "/data/totals/0/scope" for e in res_tot_scope.errors)
+    assert all("delivery_group_id" not in e.message for e in res_tot_scope.errors)
+
+    bad_kind = make_order({"kind": "Order"})
+    res_bad_kind = VALIDATOR.validate_record(bad_kind)
+    assert res_bad_kind.ok is False
+    assert any(e.details["instance_path"] == "/kind" for e in res_bad_kind.errors)
+    assert all("retracted" not in e.message for e in res_bad_kind.errors)
+
+    # 5. Wide cyclic Python list hits MAX_JSON_NODES before scheduling excessive pending frames
+    wide_cyclic: list[Any] = [0] * (MAX_JSON_NODES - 1)
+    wide_cyclic.append(wide_cyclic)
+    res_wide = VALIDATOR.validate_record(make_order(data_overrides={"wide": wide_cyclic}))
+    assert res_wide.ok is False
+    assert res_wide.errors[0].code == "node_limit_exceeded"
+
+    # 6. Direct validate_record_semantics catches oversized integral Decimal cancelled_quantity
+    huge_dec_cancel = validate_record_semantics(
+        {
+            "v": 1,
+            "kind": "order",
+            "data": {"lines": [{"id": "l1", "quantity": 1, "cancelled_quantity": Decimal("1e4001")}]},
+        }
+    )
+    assert huge_dec_cancel[0].code == "cancelled_exceeds_ordered"
+
+    # 7. Replay and revision diagnostics JSON-escape opaque store_id and entity id containing newlines
+    nl_o1 = make_order({"store_id": "store\n1", "id": "ord\n1", "seq": 1, "rev": 1})
+    nl_o1_conflict = make_order(
+        {"store_id": "store\n1", "id": "ord\n1", "seq": 1, "rev": 1},
+        data_overrides={"status": "cancelled"},
+    )
+    res_nl_seq = VALIDATOR.validate_stream(to_jsonl([nl_o1, nl_o1_conflict]))
+    assert res_nl_seq.ok is False
+    assert res_nl_seq.errors[0].code == "conflicting_seq"
+    assert "\n" not in res_nl_seq.errors[0].message
+
+    nl_o1_dup_rev = make_order({"store_id": "store\n1", "id": "ord\n1", "seq": 2, "rev": 1})
+    res_nl_rev = VALIDATOR.validate_stream(to_jsonl([nl_o1, nl_o1_dup_rev]))
+    assert res_nl_rev.ok is False
+    assert res_nl_rev.errors[0].code == "duplicate_rev_new_seq"
+    assert "\n" not in res_nl_rev.errors[0].message
+
+    # 8. CLI malformed JSON on line 3 reports (line 3) and (column ...) without misleading "line 1"
+    malformed_file = tmp_path / "bad-line3.jsonl"
+    malformed_file.write_text(
+        to_jsonl([make_order({"seq": 1, "id": "o1"}), make_order({"seq": 2, "id": "o2"})]) + '{"a":}\n',
+        encoding="utf-8",
+    )
+    proc_mal = subprocess.run(
+        [sys.executable, "-m", "amazon_orders.contract.cli", "--stream", str(malformed_file)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_mal.returncode == 1
+    assert "(line 3)" in proc_mal.stderr
+    assert "column 6" in proc_mal.stderr
+    assert "line 1" not in proc_mal.stderr

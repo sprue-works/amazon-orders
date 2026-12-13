@@ -66,11 +66,17 @@ _HISTORICAL_UTC_LEAP_SECOND_DATES: frozenset[_dt.date] = frozenset(
 )
 
 
+def _has_both_schemas(directory: Path) -> bool:
+    return (
+        (directory / "orders-v1.schema.json").is_file()
+        and (directory / "stream-info-v1.schema.json").is_file()
+    )
+
+
 def _default_schema_dir() -> Path:
-    if (
-        (_REPO_SCHEMA_DIR / "orders-v1.schema.json").is_file()
-        and (_REPO_SCHEMA_DIR / "stream-info-v1.schema.json").is_file()
-    ):
+    if _has_both_schemas(_BUNDLED_SCHEMA_DIR):
+        return _BUNDLED_SCHEMA_DIR
+    if _has_both_schemas(_REPO_SCHEMA_DIR):
         return _REPO_SCHEMA_DIR
     return _BUNDLED_SCHEMA_DIR
 
@@ -204,6 +210,21 @@ def _as_exact_int(value: Any) -> int | None:
             return None
         magnitude = int("".join(str(d) for d in digits[start:end])) * (10**exp)
         return -magnitude if sign else magnitude
+    return None
+
+
+def _as_exact_integral_comparable(value: Any) -> int | Decimal | None:
+    """Return an exact int or integral Decimal for magnitude comparison without expanding huge exponents."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            return int(value)
+        return None
+    if isinstance(value, Decimal):
+        return value if _is_decimal_integral(value) else None
     return None
 
 
@@ -348,16 +369,9 @@ def _check_value_safety(
 ) -> ContractError | None:
     """Iteratively reject excessive depth, huge shared-ref graphs, non-JSON types/keys, surrogates, and non-finite numbers."""
     stack: list[tuple[Any, int]] = [(value, 0)]
-    visited = 0
+    scheduled = 1
     while stack:
         node, depth = stack.pop()
-        visited += 1
-        if visited > max_nodes:
-            return ContractError(
-                code="node_limit_exceeded",
-                message=f"JSON node count exceeds maximum supported limit ({max_nodes})",
-                details={"max_nodes": max_nodes},
-            )
         if isinstance(node, str):
             try:
                 node.encode("utf-8", errors="strict")
@@ -407,6 +421,13 @@ def _check_value_safety(
                         code="invalid_utf8",
                         message="JSON object key contains an unpaired UTF-16 surrogate code point",
                     )
+                scheduled += 1
+                if scheduled > max_nodes:
+                    return ContractError(
+                        code="node_limit_exceeded",
+                        message=f"JSON node count exceeds maximum supported limit ({max_nodes})",
+                        details={"max_nodes": max_nodes},
+                    )
                 stack.append((v, container_depth))
         elif isinstance(node, list):
             container_depth = depth + 1
@@ -417,6 +438,13 @@ def _check_value_safety(
                     details={"max_depth": max_depth},
                 )
             for item in node:
+                scheduled += 1
+                if scheduled > max_nodes:
+                    return ContractError(
+                        code="node_limit_exceeded",
+                        message=f"JSON node count exceeds maximum supported limit ({max_nodes})",
+                        details={"max_nodes": max_nodes},
+                    )
                 stack.append((item, container_depth))
         else:
             return ContractError(
@@ -576,7 +604,16 @@ def parse_json_strict(text: str) -> JsonParseResult:
                 details={"max_depth": MAX_JSON_DEPTH},
             ),
         )
-    except (json.JSONDecodeError, ValueError) as exc:
+    except json.JSONDecodeError as exc:
+        return JsonParseResult(
+            ok=False,
+            error=ContractError(
+                code="malformed_json",
+                message=f"Invalid JSON syntax: {exc.msg} (column {exc.colno})",
+                details={"column": exc.colno},
+            ),
+        )
+    except ValueError as exc:
         return JsonParseResult(
             ok=False,
             error=ContractError(
@@ -594,32 +631,107 @@ def parse_json_lines_strict(data: str | bytes | bytearray | memoryview) -> JsonL
     """Parse a UTF-8 JSON Lines stream per v1 wire framing rules.
 
     Rules enforced:
-    - Valid UTF-8 with no BOM
+    - Valid UTF-8 with no BOM (decoded incrementally per physical LF-delimited line)
     - Every record terminated with LF (\\n); reject CRLF, stray CR, and unterminated partial final records
     - Reject blank lines
     - One JSON object per line with unique member names at every nesting depth
     """
-    ok, text, err = decode_utf8_strict(data)
-    if not ok or text is None:
-        assert err is not None
-        return JsonLinesParseResult(ok=False, errors=(err,))
+    is_bytes = isinstance(data, (bytes, bytearray, memoryview))
+    if not is_bytes and not isinstance(data, str):
+        return JsonLinesParseResult(
+            ok=False,
+            errors=(
+                ContractError(
+                    code="invalid_input",
+                    message="Expected str or bytes-like input",
+                ),
+            ),
+        )
 
-    if len(text) == 0:
-        return JsonLinesParseResult(ok=True, records=(), errors=())
-
-    has_final_lf = text.endswith("\n")
-    if has_final_lf:
-        raw_lines = text[:-1].split("\n")
-        final_line = 0
+    if is_bytes:
+        raw_bytes = bytes(data)
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            return JsonLinesParseResult(
+                ok=False,
+                errors=(
+                    ContractError(
+                        code="utf8_bom",
+                        message="UTF-8 BOM is not permitted on JSON Lines channel",
+                    ),
+                ),
+            )
+        if len(raw_bytes) == 0:
+            return JsonLinesParseResult(ok=True, records=(), errors=())
+        has_final_lf = raw_bytes.endswith(b"\n")
+        if has_final_lf:
+            raw_chunks: list[Any] = raw_bytes[:-1].split(b"\n")
+            trailing_chunk: Any = None
+            final_line = 0
+        else:
+            all_byte_parts = raw_bytes.split(b"\n")
+            raw_chunks = all_byte_parts[:-1]
+            trailing_chunk = all_byte_parts[-1]
+            final_line = len(all_byte_parts)
     else:
-        all_parts = text.split("\n")
-        raw_lines = all_parts[:-1]
-        final_line = len(all_parts)
+        assert isinstance(data, str)
+        if data.startswith("\ufeff"):
+            return JsonLinesParseResult(
+                ok=False,
+                errors=(
+                    ContractError(
+                        code="utf8_bom",
+                        message="UTF-8 BOM is not permitted on JSON Lines channel",
+                    ),
+                ),
+            )
+        if len(data) == 0:
+            return JsonLinesParseResult(ok=True, records=(), errors=())
+        has_final_lf = data.endswith("\n")
+        if has_final_lf:
+            raw_chunks = data[:-1].split("\n")
+            trailing_chunk = None
+            final_line = 0
+        else:
+            all_str_parts = data.split("\n")
+            raw_chunks = all_str_parts[:-1]
+            trailing_chunk = all_str_parts[-1]
+            final_line = len(all_str_parts)
 
     records: list[ParsedLine] = []
 
-    for idx, raw_line in enumerate(raw_lines):
+    for idx, chunk in enumerate(raw_chunks):
         line_number = idx + 1
+        if is_bytes:
+            try:
+                raw_line = chunk.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                return JsonLinesParseResult(
+                    ok=False,
+                    records=tuple(records),
+                    errors=(
+                        ContractError(
+                            code="invalid_utf8",
+                            message=f"Line {line_number}: invalid UTF-8 byte sequence: {exc}",
+                            details={"line": line_number},
+                        ),
+                    ),
+                )
+        else:
+            raw_line = chunk
+            try:
+                raw_line.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                return JsonLinesParseResult(
+                    ok=False,
+                    records=tuple(records),
+                    errors=(
+                        ContractError(
+                            code="invalid_utf8",
+                            message=f"Line {line_number}: invalid UTF-8 string (unpaired surrogate): {exc}",
+                            details={"line": line_number},
+                        ),
+                    ),
+                )
 
         if "\r" in raw_line:
             return JsonLinesParseResult(
@@ -675,6 +787,37 @@ def parse_json_lines_strict(data: str | bytes | bytearray | memoryview) -> JsonL
         records.append(ParsedLine(line=line_number, record=parsed.value))
 
     if not has_final_lf:
+        if trailing_chunk is not None:
+            if is_bytes:
+                try:
+                    trailing_chunk.decode("utf-8", errors="strict")
+                except UnicodeDecodeError as exc:
+                    return JsonLinesParseResult(
+                        ok=False,
+                        records=tuple(records),
+                        errors=(
+                            ContractError(
+                                code="invalid_utf8",
+                                message=f"Line {final_line}: invalid UTF-8 byte sequence: {exc}",
+                                details={"line": final_line},
+                            ),
+                        ),
+                    )
+            else:
+                try:
+                    trailing_chunk.encode("utf-8", errors="strict")
+                except UnicodeEncodeError as exc:
+                    return JsonLinesParseResult(
+                        ok=False,
+                        records=tuple(records),
+                        errors=(
+                            ContractError(
+                                code="invalid_utf8",
+                                message=f"Line {final_line}: invalid UTF-8 string (unpaired surrogate): {exc}",
+                                details={"line": final_line},
+                            ),
+                        ),
+                    )
         return JsonLinesParseResult(
             ok=False,
             records=tuple(records),
@@ -973,8 +1116,8 @@ def validate_record_semantics(
                         )
                     )
                 line_ids.add(lid)
-            qty = _as_exact_int(line.get("quantity"))
-            cancelled = _as_exact_int(line.get("cancelled_quantity"))
+            qty = _as_exact_integral_comparable(line.get("quantity"))
+            cancelled = _as_exact_integral_comparable(line.get("cancelled_quantity"))
             if qty is not None and cancelled is not None and cancelled > qty:
                 safe_cancelled = _safe_error_value(cancelled)
                 safe_qty = _safe_error_value(qty)
@@ -1445,7 +1588,7 @@ class StreamSession:
                     code="conflicting_seq",
                     message=(
                         f"Conflicting record content for existing "
-                        f"({record['source']}, {record['store_id']}, seq={seq})"
+                        f"({json.dumps(record['source'])}, {json.dumps(record['store_id'])}, seq={seq})"
                     ),
                     details={"seq": seq},
                 )
@@ -1460,7 +1603,7 @@ class StreamSession:
                     code="out_of_order_seq",
                     message=(
                         f"Unseen seq {seq} arrived after max seq {stream.max_seq} "
-                        f"in stream ({record['source']}, {record['store_id']})"
+                        f"in stream ({json.dumps(record['source'])}, {json.dumps(record['store_id'])})"
                     ),
                     details={"seq": seq, "max_seq": stream.max_seq},
                 )
@@ -1480,10 +1623,10 @@ class StreamSession:
                     else "conflicting_rev"
                 )
                 msg = (
-                    f"Entity ({record['kind']}, {record['id']}) rev {rev} already assigned "
+                    f"Entity ({json.dumps(record['kind'])}, {json.dumps(record['id'])}) rev {rev} already assigned "
                     f"to seq {existing_seq}; cannot assign to seq {seq}"
                     if code == "duplicate_rev_new_seq"
-                    else f"Conflicting content for entity ({record['kind']}, {record['id']}) rev {rev}"
+                    else f"Conflicting content for entity ({json.dumps(record['kind'])}, {json.dumps(record['id'])}) rev {rev}"
                 )
                 err = ContractError(
                     code=code,
@@ -1506,7 +1649,7 @@ class StreamSession:
                 err = ContractError(
                     code="stale_rev",
                     message=(
-                        f"Entity ({record['kind']}, {record['id']}) rev {rev} "
+                        f"Entity ({json.dumps(record['kind'])}, {json.dumps(record['id'])}) rev {rev} "
                         f"is not greater than latest rev {entity.max_rev}"
                     ),
                     details={
@@ -1529,7 +1672,7 @@ class StreamSession:
             err = ContractError(
                 code="implicit_restoration",
                 message=(
-                    f"Restoring retracted entity ({record['kind']}, {record['id']}) "
+                    f"Restoring retracted entity ({json.dumps(record['kind'])}, {json.dumps(record['id'])}) "
                     f"at rev {rev} requires explicit retracted: false"
                 ),
                 details={"kind": record["kind"], "id": record["id"], "rev": rev},
@@ -1729,14 +1872,32 @@ class ContractValidator:
             for ch in pointer
         )
 
+    @staticmethod
+    def _branch_discriminators(union_branches: Any) -> set[str]:
+        """Derive discriminator property names constrained by const/enum on branches of a single union."""
+        discs: set[str] = set()
+        if not isinstance(union_branches, list):
+            return discs
+        for branch in union_branches:
+            if not isinstance(branch, Mapping):
+                continue
+            props = branch.get("properties")
+            if not isinstance(props, Mapping):
+                continue
+            for prop_name, prop_schema in props.items():
+                if isinstance(prop_name, str) and isinstance(prop_schema, Mapping):
+                    if "const" in prop_schema or "enum" in prop_schema:
+                        discs.add(prop_name)
+        return discs
+
     @classmethod
     def _expand_schema_errors(cls, instance: Any, raw_errors: list[ValidationError]) -> list[ValidationError]:
-        """Unpack root and nested oneOf/anyOf errors to the relevant discriminator-matched branch."""
-        discriminators = {"kind", "retracted", "scope", "state"}
+        """Unpack root and nested oneOf/anyOf errors to the relevant per-union discriminator-matched branch."""
         expanded: list[ValidationError] = []
         for err in raw_errors:
             if err.validator in ("oneOf", "anyOf") and err.context:
                 base_depth = len(err.absolute_path)
+                local_discriminators = cls._branch_discriminators(err.validator_value)
                 branches: dict[Any, list[ValidationError]] = {}
                 for sub in err.context:
                     branch_key = sub.schema_path[0] if len(sub.schema_path) > 0 else None
@@ -1750,7 +1911,7 @@ class ContractValidator:
                         if len(rel_path) == 0 and s.validator == "type":
                             has_disc_mismatch = True
                             break
-                        if len(rel_path) == 1 and rel_path[0] in discriminators:
+                        if len(rel_path) == 1 and rel_path[0] in local_discriminators:
                             has_disc_mismatch = True
                             break
                         if (
@@ -1759,7 +1920,7 @@ class ContractValidator:
                             and isinstance(s.validator_value, list)
                             and isinstance(s.instance, Mapping)
                             and any(
-                                k in discriminators and k not in s.instance
+                                k in local_discriminators and k not in s.instance
                                 for k in s.validator_value
                             )
                         ):
@@ -1774,11 +1935,26 @@ class ContractValidator:
                     )
                     expanded.extend(cls._expand_schema_errors(instance, matched_branches[0]))
                 else:
-                    best = _best_schema_match(err.context)
-                    if best is not None:
-                        expanded.extend(cls._expand_schema_errors(instance, [best]))
+                    # Prefer a direct value error on a present discriminator key over another branch's required error.
+                    disc_value_errors: list[ValidationError] = []
+                    if isinstance(err.instance, Mapping) and local_discriminators:
+                        for sub in err.context:
+                            rel_path = list(sub.absolute_path)[base_depth:]
+                            if (
+                                len(rel_path) == 1
+                                and rel_path[0] in local_discriminators
+                                and rel_path[0] in err.instance
+                                and sub.validator in ("const", "enum", "type")
+                            ):
+                                disc_value_errors.append(sub)
+                    if disc_value_errors:
+                        expanded.append(disc_value_errors[0])
                     else:
-                        expanded.append(err)
+                        best = _best_schema_match(err.context)
+                        if best is not None:
+                            expanded.extend(cls._expand_schema_errors(instance, [best]))
+                        else:
+                            expanded.append(err)
             else:
                 expanded.append(err)
         return expanded
@@ -2005,33 +2181,24 @@ class ContractValidator:
         validated_info: Mapping[str, Any] | None = None
 
         if stream_info is not None:
+            def _tag_stream_info(err: ContractError) -> ContractError:
+                details = dict(err.details)
+                details["document"] = "stream-info"
+                msg = err.message.replace("JSON Lines channel", "stream-info JSON")
+                if not msg.startswith("stream-info"):
+                    msg = f"stream-info: {msg}"
+                return ContractError(code=err.code, message=msg, details=details)
+
             info_obj = stream_info
             if isinstance(info_obj, (str, bytes, bytearray, memoryview)):
                 ok, text, err = decode_utf8_strict(info_obj)
                 if not ok or text is None:
                     assert err is not None
-                    msg = err.message.replace("JSON Lines channel", "stream-info JSON")
-                    info_details = dict(err.details)
-                    info_details["document"] = "stream-info"
-                    return StreamValidationResult(
-                        ok=False,
-                        errors=(ContractError(code=err.code, message=f"stream-info: {msg}", details=info_details),),
-                    )
+                    return StreamValidationResult(ok=False, errors=(_tag_stream_info(err),))
                 parsed = parse_json_strict(text)
                 if not parsed.ok:
                     assert parsed.error is not None
-                    info_details = dict(parsed.error.details)
-                    info_details["document"] = "stream-info"
-                    return StreamValidationResult(
-                        ok=False,
-                        errors=(
-                            ContractError(
-                                code=parsed.error.code,
-                                message=f"stream-info: {parsed.error.message}",
-                                details=info_details,
-                            ),
-                        ),
-                    )
+                    return StreamValidationResult(ok=False, errors=(_tag_stream_info(parsed.error),))
                 info_obj = parsed.value
 
             info_res = self.validate_stream_info(
@@ -2042,7 +2209,10 @@ class ContractValidator:
                 min_available_seq=min_available_seq,
             )
             if not info_res.ok:
-                return StreamValidationResult(ok=False, errors=info_res.errors)
+                return StreamValidationResult(
+                    ok=False,
+                    errors=tuple(_tag_stream_info(e) for e in info_res.errors),
+                )
             validated_info = info_obj
         else:
             cursor_errors = _validate_cursor_constraints(
