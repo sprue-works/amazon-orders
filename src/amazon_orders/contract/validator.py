@@ -22,6 +22,7 @@ from .currencies import ISO_4217_CURRENCIES
 SUPPORTED_VERSION = 1
 MAX_SAFE_INTEGER = 9_007_199_254_740_991
 MAX_JSON_DEPTH = 128
+MAX_JSON_NODES = 100_000
 
 _REPO_SCHEMA_DIR = Path(__file__).resolve().parents[3] / "schemas"
 _BUNDLED_SCHEMA_DIR = Path(__file__).resolve().with_name("_schemas")
@@ -66,7 +67,10 @@ _HISTORICAL_UTC_LEAP_SECOND_DATES: frozenset[_dt.date] = frozenset(
 
 
 def _default_schema_dir() -> Path:
-    if (_REPO_SCHEMA_DIR / "orders-v1.schema.json").is_file():
+    if (
+        (_REPO_SCHEMA_DIR / "orders-v1.schema.json").is_file()
+        and (_REPO_SCHEMA_DIR / "stream-info-v1.schema.json").is_file()
+    ):
         return _REPO_SCHEMA_DIR
     return _BUNDLED_SCHEMA_DIR
 
@@ -336,11 +340,24 @@ def _unique_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _check_value_safety(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> ContractError | None:
-    """Iteratively reject excessive container depth, non-JSON types/keys, surrogates, and non-finite numbers."""
+def _check_value_safety(
+    value: Any,
+    *,
+    max_depth: int = MAX_JSON_DEPTH,
+    max_nodes: int = MAX_JSON_NODES,
+) -> ContractError | None:
+    """Iteratively reject excessive depth, huge shared-ref graphs, non-JSON types/keys, surrogates, and non-finite numbers."""
     stack: list[tuple[Any, int]] = [(value, 0)]
+    visited = 0
     while stack:
         node, depth = stack.pop()
+        visited += 1
+        if visited > max_nodes:
+            return ContractError(
+                code="node_limit_exceeded",
+                message=f"JSON node count exceeds maximum supported limit ({max_nodes})",
+                details={"max_nodes": max_nodes},
+            )
         if isinstance(node, str):
             try:
                 node.encode("utf-8", errors="strict")
@@ -676,13 +693,13 @@ def parse_json_lines_strict(data: str | bytes | bytearray | memoryview) -> JsonL
 def _canonical_number(value: int | float | Decimal) -> str:
     """Serialize any finite JSON number canonically using its exact mathematical value.
 
-    Python `float` values are converted via `Decimal(value)` (exact IEEE 754 binary64
-    value), consistent for both integral and non-integral floats.
+    Python `float` values are converted via `Decimal.from_float(value)` (exact IEEE 754
+    binary64 value, independent of caller thread-local decimal context traps or flags).
     """
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(f"Non-finite float {value!r} cannot be serialized to JSON")
-        dec = Decimal(value)
+        dec = Decimal.from_float(value)
     elif isinstance(value, Decimal):
         if not value.is_finite():
             raise ValueError(f"Non-finite Decimal {value!r} cannot be serialized to JSON")
@@ -959,14 +976,19 @@ def validate_record_semantics(
             qty = _as_exact_int(line.get("quantity"))
             cancelled = _as_exact_int(line.get("cancelled_quantity"))
             if qty is not None and cancelled is not None and cancelled > qty:
+                safe_cancelled = _safe_error_value(cancelled)
+                safe_qty = _safe_error_value(qty)
                 errors.append(
                     ContractError(
                         code="cancelled_exceeds_ordered",
                         message=(
-                            f"cancelled_quantity ({cancelled}) exceeds ordered quantity ({qty}) "
+                            f"cancelled_quantity ({safe_cancelled}) exceeds ordered quantity ({safe_qty}) "
                             f"at /data/lines/{i}"
                         ),
-                        details={"path": f"/data/lines/{i}/cancelled_quantity", "line_id": lid},
+                        details={
+                            "path": f"/data/lines/{i}/cancelled_quantity",
+                            "line_id": _safe_error_value(lid),
+                        },
                     )
                 )
 
@@ -1695,28 +1717,58 @@ class ContractValidator:
         escaped = [str(p).replace("~", "~0").replace("/", "~1") for p in parts]
         return "/" + "/".join(escaped)
 
+    @staticmethod
+    def _sanitize_pointer_for_message(pointer: str) -> str:
+        """Keep machine pointers exact in details while making human-facing diagnostic paths single-line and private-safe."""
+        if not pointer:
+            return ""
+        if pointer.startswith("/extensions/"):
+            return "/extensions/<extension>"
+        return "".join(
+            ch if (32 <= ord(ch) <= 126) else f"\\x{ord(ch):02x}" if ord(ch) < 256 else f"\\u{ord(ch):04x}"
+            for ch in pointer
+        )
+
     @classmethod
     def _expand_schema_errors(cls, instance: Any, raw_errors: list[ValidationError]) -> list[ValidationError]:
-        """Unpack top-level oneOf/anyOf errors to the relevant branch's leaf errors."""
+        """Unpack root and nested oneOf/anyOf errors to the relevant discriminator-matched branch."""
+        discriminators = {"kind", "retracted", "scope", "state"}
         expanded: list[ValidationError] = []
         for err in raw_errors:
             if err.validator in ("oneOf", "anyOf") and err.context:
+                base_depth = len(err.absolute_path)
                 branches: dict[Any, list[ValidationError]] = {}
                 for sub in err.context:
                     branch_key = sub.schema_path[0] if len(sub.schema_path) > 0 else None
                     branches.setdefault(branch_key, []).append(sub)
 
                 matched_branches: list[list[ValidationError]] = []
-                if isinstance(instance, Mapping):
-                    for sub_errs in branches.values():
-                        has_disc_mismatch = any(
-                            list(s.absolute_path) in (["kind"], ["retracted"]) for s in sub_errs
-                        )
-                        if not has_disc_mismatch:
-                            matched_branches.append(sub_errs)
+                for sub_errs in branches.values():
+                    has_disc_mismatch = False
+                    for s in sub_errs:
+                        rel_path = list(s.absolute_path)[base_depth:]
+                        if len(rel_path) == 0 and s.validator == "type":
+                            has_disc_mismatch = True
+                            break
+                        if len(rel_path) == 1 and rel_path[0] in discriminators:
+                            has_disc_mismatch = True
+                            break
+                        if (
+                            len(rel_path) == 0
+                            and s.validator == "required"
+                            and isinstance(s.validator_value, list)
+                            and isinstance(s.instance, Mapping)
+                            and any(
+                                k in discriminators and k not in s.instance
+                                for k in s.validator_value
+                            )
+                        ):
+                            has_disc_mismatch = True
+                            break
+                    if not has_disc_mismatch:
+                        matched_branches.append(sub_errs)
 
                 if matched_branches:
-                    # Pick the branch whose failures are deepest (closest match to the record shape).
                     matched_branches.sort(
                         key=lambda grp: (-max(len(s.absolute_path) for s in grp), len(grp))
                     )
@@ -1731,12 +1783,14 @@ class ContractValidator:
                 expanded.append(err)
         return expanded
 
-    @staticmethod
-    def _format_schema_error_message(err: ValidationError, pointer: str) -> str:
+    @classmethod
+    def _format_schema_error_message(cls, err: ValidationError, pointer: str) -> str:
         """Build a concise, privacy-safe constraint message without echoing raw record objects."""
         validator_name = err.validator
         val = err.validator_value
-        if validator_name == "required" and isinstance(val, list) and isinstance(err.instance, Mapping):
+        if validator_name is None:
+            detail = "property is not allowed"
+        elif validator_name == "required" and isinstance(val, list) and isinstance(err.instance, Mapping):
             missing = [k for k in val if k not in err.instance]
             if len(missing) == 1:
                 detail = f"missing required property {missing[0]!r}"
@@ -1778,7 +1832,8 @@ class ContractValidator:
             detail = "value did not match any allowed schema branch"
         else:
             detail = f"value failed {validator_name!r} schema constraint"
-        return f"{pointer}: {detail}" if pointer else detail
+        display_pointer = cls._sanitize_pointer_for_message(pointer)
+        return f"{display_pointer}: {detail}" if display_pointer else detail
 
     def _run_schema_validator(self, validator: Any, instance: Any) -> ValidationResult:
         safety_err = _check_value_safety(instance)
@@ -1811,6 +1866,7 @@ class ContractValidator:
             return ValidationResult(ok=True)
         leaf_errors = self._expand_schema_errors(instance, raw_errors)
         errors: list[ContractError] = []
+        seen: set[tuple[str, str, str]] = set()
         for err in leaf_errors:
             pointer = self._format_json_pointer(err.absolute_path)
             is_bad_version = (
@@ -1819,12 +1875,18 @@ class ContractValidator:
                 and _as_exact_int(instance["v"]) != SUPPORTED_VERSION
                 and pointer == "/v"
             )
+            code = "unsupported_version" if is_bad_version else "schema_validation_failed"
+            msg = self._format_schema_error_message(err, pointer)
+            dedup_key = (code, pointer, msg)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
             errors.append(
                 ContractError(
-                    code="unsupported_version" if is_bad_version else "schema_validation_failed",
-                    message=self._format_schema_error_message(err, pointer),
+                    code=code,
+                    message=msg,
                     details={
-                        "keyword": err.validator,
+                        "keyword": err.validator if err.validator is not None else "false",
                         "instance_path": pointer,
                         "schema_path": self._format_json_pointer(err.absolute_schema_path),
                     },
@@ -1948,11 +2010,28 @@ class ContractValidator:
                 ok, text, err = decode_utf8_strict(info_obj)
                 if not ok or text is None:
                     assert err is not None
-                    return StreamValidationResult(ok=False, errors=(err,))
+                    msg = err.message.replace("JSON Lines channel", "stream-info JSON")
+                    info_details = dict(err.details)
+                    info_details["document"] = "stream-info"
+                    return StreamValidationResult(
+                        ok=False,
+                        errors=(ContractError(code=err.code, message=f"stream-info: {msg}", details=info_details),),
+                    )
                 parsed = parse_json_strict(text)
                 if not parsed.ok:
                     assert parsed.error is not None
-                    return StreamValidationResult(ok=False, errors=(parsed.error,))
+                    info_details = dict(parsed.error.details)
+                    info_details["document"] = "stream-info"
+                    return StreamValidationResult(
+                        ok=False,
+                        errors=(
+                            ContractError(
+                                code=parsed.error.code,
+                                message=f"stream-info: {parsed.error.message}",
+                                details=info_details,
+                            ),
+                        ),
+                    )
                 info_obj = parsed.value
 
             info_res = self.validate_stream_info(
@@ -1974,10 +2053,10 @@ class ContractValidator:
                 return StreamValidationResult(ok=False, errors=tuple(cursor_errors))
 
         parsed_stream = parse_json_lines_strict(jsonl_input)
-        if not parsed_stream.ok:
+        if not parsed_stream.ok and len(parsed_stream.records) == 0:
             return StreamValidationResult(ok=False, errors=parsed_stream.errors)
 
-        if len(parsed_stream.records) == 0 and validated_info is None:
+        if parsed_stream.ok and len(parsed_stream.records) == 0 and validated_info is None:
             empty_errors: list[ContractError] = []
             if expect_source is not None or expect_store_id is not None:
                 empty_errors.append(
@@ -2034,6 +2113,16 @@ class ContractValidator:
                 applied += 1
             elif res.status == "noop":
                 noops += 1
+
+        if not parsed_stream.ok:
+            return StreamValidationResult(
+                ok=False,
+                errors=parsed_stream.errors,
+                applied=applied,
+                noops=noops,
+                unresolved_references=session.inspect_cross_references(),
+                streams=session.snapshot_summary(),
+            )
 
         return StreamValidationResult(
             ok=True,

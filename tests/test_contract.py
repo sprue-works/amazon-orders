@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import decimal
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -17,7 +18,10 @@ import pytest
 
 from amazon_orders.contract import (
     ContractValidationError,
+    JsonLinesParseResult,
+    JsonParseResult,
     MAX_JSON_DEPTH,
+    MAX_JSON_NODES,
     canonical_json,
     create_contract_validator,
     decode_utf8_strict,
@@ -1936,3 +1940,109 @@ def test_round3_hardening_cursor_stream_binding_retention_floor_exact_floats_sch
     assert earlier_bad.ok is False
     assert earlier_bad.errors[0].code == "malformed_json"
     assert earlier_bad.errors[0].line == 1
+
+
+def test_round4_hardening_oneof_discriminators_decimal_context_dag_prefix_and_exports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Root oneOf keeps active order branch (never suggests tombstone) and deduplicates missing coverage
+    no_cov = make_order()
+    del no_cov["data"]["coverage"]
+    res_no_cov = VALIDATOR.validate_record(no_cov)
+    assert res_no_cov.ok is False
+    assert all("retracted" not in e.message for e in res_no_cov.errors)
+    assert any("coverage" in e.message for e in res_no_cov.errors)
+    assert sum(1 for e in res_no_cov.errors if e.message == "/data: missing required property 'coverage'") == 1
+
+    # 2. Nested oneOf for coverage state and total scope selects the discriminator-matched branch
+    bad_cov = make_order()
+    bad_cov["data"]["coverage"]["lines"] = {"state": "complete"}
+    res_cov = VALIDATOR.validate_record(bad_cov)
+    assert res_cov.ok is False
+    assert all("unknown" not in e.message for e in res_cov.errors)
+    assert any("scope" in e.message and "view" in e.message and "observed_at" in e.message for e in res_cov.errors)
+
+    bad_total = make_order(
+        data_overrides={
+            "totals": [
+                {
+                    "label": "Group Total",
+                    "value": {"amount": "12.00", "currency": "USD"},
+                    "scope": "delivery_group",
+                    "basis": "before_tenders",
+                }
+            ]
+        }
+    )
+    res_tot = VALIDATOR.validate_record(bad_total)
+    assert res_tot.ok is False
+    assert any("delivery_group_id" in e.message for e in res_tot.errors)
+    assert all("must equal 'order'" not in e.message for e in res_tot.errors)
+
+    # 3. Direct validate_record_semantics handles oversized cancelled_quantity without ValueError
+    huge_cancel = validate_record_semantics(
+        {"v": 1, "kind": "order", "data": {"lines": [{"id": "l1", "quantity": 1, "cancelled_quantity": 10**5000}]}}
+    )
+    assert huge_cancel[0].code == "cancelled_exceeds_ordered"
+    assert "<int:" in huge_cancel[0].message
+
+    # 4. Exact float canonicalization does not trip FloatOperation trap or mutate caller decimal flags
+    with decimal.localcontext() as ctx:
+        ctx.traps[decimal.FloatOperation] = True
+        ctx.flags[decimal.FloatOperation] = False
+        encoded = canonical_json({"x": 0.1})
+        assert encoded.startswith('{"x":0.10000000000000000555')
+        assert ctx.flags[decimal.FloatOperation] is False
+
+    # 5. validate_stream reports earlier schema/semantic failure before later partial_final_record
+    prefix_fail = VALIDATOR.validate_stream('{}\n{"v":1')
+    assert prefix_fail.ok is False
+    assert prefix_fail.errors[0].code == "schema_validation_failed"
+    assert prefix_fail.errors[0].line == 1
+
+    # 6. Boolean false subschema reports "property is not allowed" and non-null keyword
+    bad_charge = make_charge()
+    bad_charge["data"]["links"]["charges"] = []
+    res_false = VALIDATOR.validate_record(bad_charge)
+    assert res_false.ok is False
+    assert res_false.errors[0].details["keyword"] == "false"
+    assert "property is not allowed" in res_false.errors[0].message
+
+    # 7. Extension keys with newlines are redacted in human-facing diagnostic message while preserving machine pointer
+    bad_ext = make_order({"extensions": {"PRIVATE_NOTE\nother": "not-an-object"}})
+    res_ext = VALIDATOR.validate_record(bad_ext)
+    assert res_ext.ok is False
+    assert any(e.details["instance_path"] == "/extensions/PRIVATE_NOTE\nother" for e in res_ext.errors)
+    assert all("PRIVATE_NOTE" not in e.message and "\n" not in e.message for e in res_ext.errors)
+
+    # 8. Stream-info decode/parse errors carry document="stream-info" attribution
+    bom_info = VALIDATOR.validate_stream(b"", stream_info=b"\xef\xbb\xbf{}")
+    assert bom_info.ok is False
+    assert bom_info.errors[0].code == "utf8_bom"
+    assert bom_info.errors[0].details.get("document") == "stream-info"
+    assert bom_info.errors[0].message.startswith("stream-info:")
+
+    # 9. Shared-reference DAG hits MAX_JSON_NODES cleanly without exponential hang
+    dag: Any = []
+    for _ in range(30):
+        dag = [dag, dag]
+    res_dag = VALIDATOR.validate_record(make_order(data_overrides={"dag": dag}))
+    assert res_dag.ok is False
+    assert res_dag.errors[0].code == "node_limit_exceeded"
+    assert MAX_JSON_NODES == 100_000
+
+    # 10. Default schema dir requires BOTH schema files before preferring repo dir; result types exported
+    partial_repo = tmp_path / "partial_schemas"
+    partial_repo.mkdir()
+    shutil.copy2(REPO_ROOT / "schemas" / "orders-v1.schema.json", partial_repo / "orders-v1.schema.json")
+    bundled_dir = tmp_path / "bundled_schemas"
+    bundled_dir.mkdir()
+    shutil.copy2(REPO_ROOT / "schemas" / "orders-v1.schema.json", bundled_dir / "orders-v1.schema.json")
+    shutil.copy2(REPO_ROOT / "schemas" / "stream-info-v1.schema.json", bundled_dir / "stream-info-v1.schema.json")
+    monkeypatch.setattr(validator_mod, "_REPO_SCHEMA_DIR", partial_repo)
+    monkeypatch.setattr(validator_mod, "_BUNDLED_SCHEMA_DIR", bundled_dir)
+    assert validator_mod._default_schema_dir() == bundled_dir
+
+    assert isinstance(parse_json_strict("{}"), JsonParseResult)
+    assert isinstance(parse_json_lines_strict(""), JsonLinesParseResult)
