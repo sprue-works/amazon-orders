@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import copy
+from decimal import Decimal
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tomllib
 from typing import Any
 
+import pytest
+
 from amazon_orders.contract import (
+    ContractValidationError,
     canonical_json,
     create_contract_validator,
+    decode_utf8_strict,
     parse_json_lines_strict,
     parse_json_strict,
 )
+import amazon_orders.contract.validator as validator_mod
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VALIDATOR = create_contract_validator()
@@ -1362,3 +1370,363 @@ def test_allows_forward_references_refund_first_and_resolves_once_targets_arrive
     )
     assert full_res.ok is True
     assert full_res.unresolved_references == ()
+
+
+# ---------------------------------------------------------------------------
+# 7. Hardening regressions (exact numbers, session isolation, cursors, CLI, wheel fallback)
+# ---------------------------------------------------------------------------
+
+
+def test_preserves_exact_json_numbers_canonicalizes_equivalent_forms_and_rejects_overflow() -> None:
+    # Large float precision loss does not erase replay conflicts
+    o1_line = json.dumps(make_order({"seq": 1, "rev": 1})).replace(
+        '"status": "placed"',
+        '"status": "placed", "ext_num": 9007199254740992.0',
+    )
+    o2_line = json.dumps(make_order({"seq": 1, "rev": 1})).replace(
+        '"status": "placed"',
+        '"status": "placed", "ext_num": 9007199254740993.0',
+    )
+    conflict = VALIDATOR.validate_stream(f"{o1_line}\n{o2_line}\n")
+    assert conflict.ok is False
+    assert conflict.errors[0].code == "conflicting_seq"
+
+    # Near-1 float version is not rounded to v: 1
+    bad_v_line = json.dumps(make_order()).replace('"v": 1', '"v": 1.00000000000000001', 1)
+    bad_v = VALIDATOR.validate_stream(f"{bad_v_line}\n")
+    assert bad_v.ok is False
+    assert bad_v.errors[0].code == "unsupported_version"
+
+    # Large finite exponent (1e400) does not become Infinity; extreme overflow rejected
+    big1 = json.dumps(make_order({"seq": 1, "rev": 1})).replace(
+        '"status": "placed"',
+        '"status": "placed", "ext_big": 1e400',
+    )
+    big2 = json.dumps(make_order({"seq": 1, "rev": 1})).replace(
+        '"status": "placed"',
+        '"status": "placed", "ext_big": 1e401',
+    )
+    assert VALIDATOR.validate_stream(f"{big1}\n").ok is True
+    big_conflict = VALIDATOR.validate_stream(f"{big1}\n{big2}\n")
+    assert big_conflict.ok is False
+    assert big_conflict.errors[0].code == "conflicting_seq"
+
+    extreme = parse_json_strict('{"x": 1e99999999999999999999}')
+    assert extreme.ok is False
+    assert extreme.error is not None
+    assert extreme.error.code == "malformed_json"
+
+    # Direct Python non-finite floats rejected
+    inf_order = make_order(data_overrides={"ext_inf": float("inf")})
+    nan_order = make_order(data_overrides={"ext_nan": float("nan")})
+    assert VALIDATOR.validate_record(inf_order).errors[0].code == "malformed_json"
+    assert VALIDATOR.validate_record(nan_order).errors[0].code == "malformed_json"
+
+    # Equivalent JSON numbers replay as no-op and preserve type distinctions
+    assert canonical_json({"a": 1, "b": 0, "c": 100}) == canonical_json(
+        {"a": Decimal("1.0"), "b": -0.0, "c": Decimal("1e2")}
+    )
+    assert canonical_json({"a": 1}) != canonical_json({"a": "1"})
+    assert canonical_json({"a": 1}) != canonical_json({"a": True})
+
+    q_int_line = json.dumps(make_order({"seq": 1, "rev": 1}))
+    q_float_line = q_int_line.replace('"quantity": 2', '"quantity": 2.0').replace('"seq": 1', '"seq": 1.0', 1)
+    equiv = VALIDATOR.validate_stream(f"{q_int_line}\n{q_float_line}\n")
+    assert equiv.ok is True, equiv.errors
+    assert equiv.applied == 1
+    assert equiv.noops == 1
+
+
+def test_enforces_cancelled_quantity_bounds_for_integral_float_and_decimal_inputs() -> None:
+    float_qty = make_order(
+        data_overrides={"lines": [{"id": "l1", "title": "Item", "quantity": 1.0, "cancelled_quantity": 2}]}
+    )
+    assert VALIDATOR.validate_record(float_qty).errors[0].code == "cancelled_exceeds_ordered"
+
+    float_cancelled = make_order(
+        data_overrides={"lines": [{"id": "l1", "title": "Item", "quantity": 2, "cancelled_quantity": 3.0}]}
+    )
+    assert VALIDATOR.validate_record(float_cancelled).errors[0].code == "cancelled_exceeds_ordered"
+
+    json_line = json.dumps(
+        make_order(data_overrides={"lines": [{"id": "l1", "title": "Item", "quantity": 1, "cancelled_quantity": 2}]})
+    ).replace('"quantity": 1', '"quantity": 1.0')
+    res = VALIDATOR.validate_stream(f"{json_line}\n")
+    assert res.ok is False
+    assert res.errors[0].code == "cancelled_exceeds_ordered"
+
+
+def test_rejected_records_never_create_phantom_entities_and_snapshots_resist_caller_mutation() -> None:
+    session = VALIDATOR.create_stream_session()
+    o_a = make_order({"seq": 2, "id": "o-a", "rev": 1})
+    o_b_ooo = make_order({"seq": 1, "id": "o-b", "rev": 1})
+    o_c_conflict = make_order({"seq": 2, "id": "o-c", "rev": 1})
+
+    assert session.ingest(o_a).ok is True
+    assert session.ingest(o_b_ooo).errors[0].code == "out_of_order_seq"
+    assert session.ingest(o_c_conflict).errors[0].code == "conflicting_seq"
+
+    summary = session.snapshot_summary()
+    assert len(summary) == 1
+    assert summary[0]["active_entities"] == [{"kind": "order", "id": "o-a", "rev": 1}]
+    assert summary[0]["retracted_entities"] == []
+
+    # Mutating caller dict after ingestion must not alter stored cross-reference state
+    charge = make_charge(
+        {"seq": 3, "id": "c-mut", "rev": 1},
+        data_overrides={
+            "links": {
+                "orders": [{"order_id": "o-missing", "state": "confirmed", "basis": "invoice"}],
+                "lines": None,
+                "delivery_groups": None,
+            }
+        },
+    )
+    assert session.ingest(charge).ok is True
+    assert len(session.inspect_cross_references()) == 1
+    charge["data"]["links"]["orders"].clear()
+    assert len(session.inspect_cross_references()) == 1
+
+
+def test_stream_session_validates_metadata_and_cursors_eagerly_and_bootstrap_truncation_fails() -> None:
+    # Bootstrap cursor 0 fails when history is truncated (min_available_seq > 1), succeeds at 1
+    truncated = VALIDATOR.validate_stream_info(
+        {"v": 1, "source": "amazon", "store_id": "demo", "high_water": 50},
+        after_seq=0,
+        min_available_seq=20,
+    )
+    assert truncated.ok is False
+    assert truncated.errors[0].code == "expired_cursor"
+
+    untruncated = VALIDATOR.validate_stream_info(
+        {"v": 1, "source": "amazon", "store_id": "demo", "high_water": 50},
+        after_seq=0,
+        min_available_seq=1,
+    )
+    assert untruncated.ok is True
+
+    # Invalid min_available_seq values rejected
+    for bad_min in (0, -5, True):
+        bad = VALIDATOR.validate_stream_info(
+            {"v": 1, "source": "amazon", "store_id": "demo", "high_water": 50},
+            after_seq=0,
+            min_available_seq=bad_min,  # type: ignore[arg-type]
+        )
+        assert bad.ok is False
+        assert bad.errors[0].code == "invalid_cursor"
+
+    # StreamSession rejects bad version, missing high_water, conflicting expectations, and bad cursors
+    with pytest.raises(ContractValidationError) as exc_v:
+        VALIDATOR.create_stream_session(
+            stream_info={"v": 2, "source": "amazon", "store_id": "demo", "high_water": 3}
+        )
+    assert exc_v.value.errors[0].code == "unsupported_version"
+
+    with pytest.raises(ContractValidationError) as exc_hw:
+        VALIDATOR.create_stream_session(stream_info={"v": 1, "source": "amazon", "store_id": "demo"})
+    assert exc_hw.value.errors[0].code == "schema_validation_failed"
+
+    with pytest.raises(ContractValidationError) as exc_src:
+        VALIDATOR.create_stream_session(
+            expect_source="amazon",
+            stream_info={"v": 1, "source": "other", "store_id": "demo", "high_water": 3},
+        )
+    assert exc_src.value.errors[0].code == "source_mismatch"
+
+    with pytest.raises(ContractValidationError) as exc_exp:
+        VALIDATOR.create_stream_session(
+            stream_info={"v": 1, "source": "amazon", "store_id": "demo", "high_water": 50},
+            after_seq=0,
+            min_available_seq=20,
+        )
+    assert exc_exp.value.errors[0].code == "expired_cursor"
+
+    # Empty stream with identity expectations and no stream_info fails closed
+    unverified = VALIDATOR.validate_stream(
+        b"",
+        expect_source="amazon",
+        expect_store_id="wrong-store",
+        after_seq=0,
+    )
+    assert unverified.ok is False
+    assert unverified.errors[0].code == "unverified_stream_identity"
+
+
+def test_currency_snapshot_rejects_withdrawn_codes_and_accepts_active_codes() -> None:
+    for withdrawn in ("HRK", "SLL", "ZWL", "ANG", "CUC", "BGN"):
+        rec = make_order(data_overrides={"currency": withdrawn})
+        res = VALIDATOR.validate_record(rec)
+        assert res.ok is False, f"expected withdrawn currency {withdrawn} to be rejected"
+        assert res.errors[0].code == "unknown_currency"
+
+    for active in ("EUR", "SLE", "ZWG", "XCG", "VED", "XAD"):
+        rec = make_order(data_overrides={"currency": active})
+        res = VALIDATOR.validate_record(rec)
+        assert res.ok is True, f"expected active currency {active} to be accepted: {res.errors}"
+
+
+def test_rfc3339_supports_valid_leap_seconds_and_leap_days() -> None:
+    leap_sec = make_order({"observed_at": "2016-12-31T23:59:60Z"})
+    assert VALIDATOR.validate_record(leap_sec).ok is True
+
+    leap_sec_frac = make_order({"observed_at": "2016-12-31T23:59:60.500Z"})
+    assert VALIDATOR.validate_record(leap_sec_frac).ok is True
+
+    bad_leap_sec = make_order({"observed_at": "2016-12-31T12:34:60Z"})
+    assert VALIDATOR.validate_record(bad_leap_sec).ok is False
+
+    bad_leap_date = make_order({"observed_at": "2026-02-29T23:59:60Z"})
+    assert VALIDATOR.validate_record(bad_leap_date).ok is False
+
+    leap_day = make_order({"observed_at": "2024-02-29T00:00:00Z"}, data_overrides={"placed": "2024-02-29"})
+    assert VALIDATOR.validate_record(leap_day).ok is True
+
+
+def test_rejects_deeply_nested_json_and_unpaired_surrogates_without_crashing() -> None:
+    # Extreme nesting returns structured error instead of RecursionError
+    huge_nested = ("[" * 5000) + ("]" * 5000)
+    parsed_huge = parse_json_strict(huge_nested)
+    assert parsed_huge.ok is False
+    assert parsed_huge.error is not None
+    assert parsed_huge.error.code == "nesting_depth_exceeded"
+
+    # Moderate nesting exceeding MAX_JSON_DEPTH under extensions
+    nested_ext: dict[str, Any] = {}
+    cur = nested_ext
+    for _ in range(200):
+        nxt: dict[str, Any] = {}
+        cur["a"] = nxt
+        cur = nxt
+    deep_order = make_order({"extensions": {"deep": nested_ext}})
+    res_deep = VALIDATOR.validate_record(deep_order)
+    assert res_deep.ok is False
+    assert res_deep.errors[0].code == "nesting_depth_exceeded"
+
+    # Unpaired UTF-16 surrogates in Python str and escaped JSON strings
+    ok_sur, _, err_sur = decode_utf8_strict('{"title":"\ud800"}\n')
+    assert ok_sur is False
+    assert err_sur is not None
+    assert err_sur.code == "invalid_utf8"
+
+    escaped_sur = json.dumps(make_order()).replace("Sample notebook", "Bad \\ud800 title")
+    # json.dumps escaped the backslash, so restore a single JSON \ud800 escape
+    escaped_sur = escaped_sur.replace("Bad \\\\ud800 title", "Bad \\ud800 title")
+    res_sur = VALIDATOR.validate_stream(f"{escaped_sur}\n")
+    assert res_sur.ok is False
+    assert res_sur.errors[0].code == "invalid_utf8"
+
+
+def test_cli_reports_line_numbers_enforces_unverified_identity_and_handles_deep_nesting(
+    tmp_path: Path,
+) -> None:
+    # Line number included in stderr for semantic failure on line 2
+    stream_file = tmp_path / "bad-line2.jsonl"
+    stream_file.write_text(
+        to_jsonl(
+            [
+                make_order({"seq": 1, "id": "o1", "rev": 1}),
+                make_order({"seq": 2, "id": "o2", "rev": 1}, data_overrides={"currency": "HRK"}),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    proc_line = subprocess.run(
+        [sys.executable, "-m", "amazon_orders.contract.cli", "--stream", str(stream_file)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_line.returncode == 1
+    assert "unknown_currency" in proc_line.stderr
+    assert "(line 2)" in proc_line.stderr
+
+    # CLI with --expect-source and no --stream / --stream-info fails closed
+    proc_unverified = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "amazon_orders.contract.cli",
+            "--expect-source",
+            "amazon",
+            "--expect-store-id",
+            "demo",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_unverified.returncode == 1
+    assert "unverified_stream_identity" in proc_unverified.stderr
+
+    # CLI --min-available-seq catches truncated bootstrap cursor 0
+    info_file = tmp_path / "info.json"
+    info_file.write_text(
+        json.dumps({"v": 1, "source": "amazon", "store_id": "demo", "high_water": 50}),
+        encoding="utf-8",
+    )
+    proc_trunc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "amazon_orders.contract.cli",
+            "--stream-info",
+            str(info_file),
+            "--after-seq",
+            "0",
+            "--min-available-seq",
+            "20",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_trunc.returncode == 1
+    assert "expired_cursor" in proc_trunc.stderr
+
+    # CLI returns structured error (no Python traceback) on deeply nested JSON
+    nested_file = tmp_path / "deep.jsonl"
+    nested_file.write_text(("[" * 5000) + ("]" * 5000) + "\n", encoding="utf-8")
+    proc_deep = subprocess.run(
+        [sys.executable, "-m", "amazon_orders.contract.cli", "--stream", str(nested_file)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_deep.returncode == 1
+    assert "nesting_depth_exceeded" in proc_deep.stderr
+    assert "Traceback" not in proc_deep.stderr
+
+
+def test_bundled_wheel_schema_fallback_and_force_include_mapping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    force_include = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    assert force_include["schemas/orders-v1.schema.json"] == "amazon_orders/contract/_schemas/orders-v1.schema.json"
+    assert (
+        force_include["schemas/stream-info-v1.schema.json"]
+        == "amazon_orders/contract/_schemas/stream-info-v1.schema.json"
+    )
+
+    bundled_dir = tmp_path / "_schemas"
+    bundled_dir.mkdir()
+    shutil.copy2(REPO_ROOT / "schemas" / "orders-v1.schema.json", bundled_dir / "orders-v1.schema.json")
+    shutil.copy2(REPO_ROOT / "schemas" / "stream-info-v1.schema.json", bundled_dir / "stream-info-v1.schema.json")
+
+    monkeypatch.setattr(validator_mod, "_REPO_SCHEMA_DIR", tmp_path / "nonexistent-schemas")
+    monkeypatch.setattr(validator_mod, "_BUNDLED_SCHEMA_DIR", bundled_dir)
+
+    fallback_validator = create_contract_validator()
+    res = fallback_validator.validate_stream(
+        (REPO_ROOT / "examples" / "reference-stream.jsonl").read_bytes(),
+        stream_info=(REPO_ROOT / "examples" / "reference-stream-info.json").read_bytes(),
+        expect_source="amazon",
+        expect_store_id="demo",
+    )
+    assert res.ok is True, res.errors
+    assert res.applied == 3

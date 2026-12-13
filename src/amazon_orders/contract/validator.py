@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+import copy
 from dataclasses import dataclass, field
 import datetime as _dt
+from decimal import Decimal, InvalidOperation
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -18,10 +21,15 @@ from .currencies import ISO_4217_CURRENCIES
 
 SUPPORTED_VERSION = 1
 MAX_SAFE_INTEGER = 9_007_199_254_740_991
+MAX_JSON_DEPTH = 128
 
 _REPO_SCHEMA_DIR = Path(__file__).resolve().parents[3] / "schemas"
 _BUNDLED_SCHEMA_DIR = Path(__file__).resolve().with_name("_schemas")
-_RFC3339_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
+_RFC3339_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z", re.ASCII)
+_RFC3339_LEAP_SECOND_RE = re.compile(
+    r"\A(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):60(?:\.\d+)?([Zz]|([+-])(\d{2}):(\d{2}))\Z",
+    re.ASCII,
+)
 
 
 def _default_schema_dir() -> Path:
@@ -63,9 +71,59 @@ def _ecma_pattern_validator(validator: Any, pattern: str, instance: Any, schema:
         yield ValidationError(f"{instance!r} does not match {pattern!r}")
 
 
+def _is_decimal_integral(value: Decimal) -> bool:
+    if not value.is_finite():
+        return False
+    _, digits, exp = value.as_tuple()
+    if not isinstance(exp, int):
+        return False
+    if exp >= 0:
+        return True
+    end = len(digits)
+    while end > 0 and digits[end - 1] == 0:
+        end -= 1
+        exp += 1
+    if end == 0:
+        return True
+    return exp >= 0
+
+
+def _is_json_number(_checker: Any, instance: Any) -> bool:
+    if isinstance(instance, bool):
+        return False
+    if isinstance(instance, int):
+        return True
+    if isinstance(instance, float):
+        return math.isfinite(instance)
+    if isinstance(instance, Decimal):
+        return instance.is_finite()
+    return False
+
+
+def _is_json_integer(_checker: Any, instance: Any) -> bool:
+    if isinstance(instance, bool):
+        return False
+    if isinstance(instance, int):
+        return True
+    if isinstance(instance, float):
+        return math.isfinite(instance) and instance.is_integer()
+    if isinstance(instance, Decimal):
+        return _is_decimal_integral(instance)
+    return False
+
+
+_ECMA_TYPE_CHECKER = Draft202012Validator.TYPE_CHECKER.redefine_many(
+    {
+        "number": _is_json_number,
+        "integer": _is_json_integer,
+    }
+)
+
+
 _EcmaDraft202012Validator = _extend_validator(
     Draft202012Validator,
     validators={"pattern": _ecma_pattern_validator},
+    type_checker=_ECMA_TYPE_CHECKER,
 )
 
 
@@ -75,6 +133,56 @@ def _is_int(value: Any) -> bool:
 
 def _is_safe_int(value: Any) -> bool:
     return _is_int(value) and -MAX_SAFE_INTEGER <= value <= MAX_SAFE_INTEGER
+
+
+def _as_exact_int(value: Any) -> int | None:
+    """Convert any Draft 2020-12 integer representation (int, integral float, integral Decimal) to int."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            return int(value)
+        return None
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        sign, digits, exp = value.as_tuple()
+        if not isinstance(exp, int):
+            return None
+        start = 0
+        end = len(digits)
+        while start < end and digits[start] == 0:
+            start += 1
+        while end > start and digits[end - 1] == 0:
+            end -= 1
+            exp += 1
+        if start == end:
+            return 0
+        if exp < 0:
+            return None
+        # Guard against huge exponent allocations (e.g., 1e1000000).
+        if (end - start) + exp > 4000:
+            return None
+        magnitude = int("".join(str(d) for d in digits[start:end])) * (10**exp)
+        return -magnitude if sign else magnitude
+    return None
+
+
+def _safe_error_value(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return str(value)
+    return value
+
+
+class ContractValidationError(ValueError):
+    """Raised when StreamSession is initialized with invalid stream-info or cursor arguments."""
+
+    def __init__(self, errors: tuple[ContractError, ...]) -> None:
+        self.errors = errors
+        summary = "; ".join(f"[{e.code}] {e.message}" for e in errors)
+        super().__init__(summary)
 
 
 @dataclass(frozen=True)
@@ -161,6 +269,16 @@ def _reject_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {token!r} is not permitted")
 
 
+def _parse_json_float(token: str) -> Decimal:
+    try:
+        val = Decimal(token)
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid JSON number {token!r}: {exc}") from exc
+    if not val.is_finite():
+        raise ValueError(f"Non-finite JSON number {token!r} is not permitted")
+    return val
+
+
 def _unique_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, val in pairs:
@@ -170,9 +288,72 @@ def _unique_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _check_value_safety(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> ContractError | None:
+    """Iteratively reject excessive nesting depth, unpaired UTF-16 surrogates, and non-finite numbers."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            return ContractError(
+                code="nesting_depth_exceeded",
+                message=f"JSON nesting depth exceeds maximum supported limit ({max_depth})",
+                details={"max_depth": max_depth},
+            )
+        if isinstance(node, str):
+            try:
+                node.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                return ContractError(
+                    code="invalid_utf8",
+                    message="JSON string contains an unpaired UTF-16 surrogate code point",
+                )
+        elif isinstance(node, bool) or node is None or isinstance(node, int):
+            continue
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                return ContractError(
+                    code="malformed_json",
+                    message=f"Non-finite numeric value {node!r} is not permitted in JSON",
+                )
+        elif isinstance(node, Decimal):
+            if not node.is_finite():
+                return ContractError(
+                    code="malformed_json",
+                    message=f"Non-finite numeric value {node!r} is not permitted in JSON",
+                )
+        elif isinstance(node, Mapping):
+            next_depth = depth + 1
+            for k, v in node.items():
+                if isinstance(k, str):
+                    try:
+                        k.encode("utf-8", errors="strict")
+                    except UnicodeEncodeError:
+                        return ContractError(
+                            code="invalid_utf8",
+                            message="JSON object key contains an unpaired UTF-16 surrogate code point",
+                        )
+                stack.append((v, next_depth))
+        elif isinstance(node, (list, tuple)):
+            next_depth = depth + 1
+            for item in node:
+                stack.append((item, next_depth))
+    return None
+
+
 def decode_utf8_strict(data: str | bytes | bytearray | memoryview) -> tuple[bool, str | None, ContractError | None]:
-    """Decode UTF-8 strictly, rejecting invalid byte sequences and UTF-8 BOM."""
+    """Decode UTF-8 strictly, rejecting invalid byte sequences, unpaired surrogates, and UTF-8 BOM."""
     if isinstance(data, str):
+        try:
+            data.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            return (
+                False,
+                None,
+                ContractError(
+                    code="invalid_utf8",
+                    message=f"Invalid UTF-8 string (unpaired surrogate): {exc}",
+                ),
+            )
         if data.startswith("\ufeff"):
             return (
                 False,
@@ -219,7 +400,7 @@ def decode_utf8_strict(data: str | bytes | bytearray | memoryview) -> tuple[bool
 
 
 def parse_json_strict(text: str) -> JsonParseResult:
-    """Strictly parse a single RFC 8259 JSON value, rejecting duplicate keys and non-standard constants."""
+    """Strictly parse a single RFC 8259 JSON value, preserving exact numeric precision."""
     if not isinstance(text, str):
         return JsonParseResult(
             ok=False,
@@ -231,10 +412,21 @@ def parse_json_strict(text: str) -> JsonParseResult:
             error=ContractError(code="malformed_json", message="Empty JSON input"),
         )
     try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        return JsonParseResult(
+            ok=False,
+            error=ContractError(
+                code="invalid_utf8",
+                message=f"Invalid UTF-8 string (unpaired surrogate): {exc}",
+            ),
+        )
+    try:
         value = json.loads(
             text,
             object_pairs_hook=_unique_object_pairs_hook,
             parse_constant=_reject_constant,
+            parse_float=_parse_json_float,
         )
     except _DuplicateKeyError as exc:
         return JsonParseResult(
@@ -245,6 +437,15 @@ def parse_json_strict(text: str) -> JsonParseResult:
                 details={"key": exc.key},
             ),
         )
+    except RecursionError:
+        return JsonParseResult(
+            ok=False,
+            error=ContractError(
+                code="nesting_depth_exceeded",
+                message=f"JSON nesting depth exceeds maximum supported limit ({MAX_JSON_DEPTH})",
+                details={"max_depth": MAX_JSON_DEPTH},
+            ),
+        )
     except (json.JSONDecodeError, ValueError) as exc:
         return JsonParseResult(
             ok=False,
@@ -253,6 +454,9 @@ def parse_json_strict(text: str) -> JsonParseResult:
                 message=f"Invalid JSON syntax: {exc}",
             ),
         )
+    safety_err = _check_value_safety(value)
+    if safety_err is not None:
+        return JsonParseResult(ok=False, error=safety_err)
     return JsonParseResult(ok=True, value=value)
 
 
@@ -346,9 +550,125 @@ def parse_json_lines_strict(data: str | bytes | bytearray | memoryview) -> JsonL
     return JsonLinesParseResult(ok=True, records=tuple(records), errors=())
 
 
+def _canonical_number(value: int | float | Decimal) -> str:
+    """Serialize any finite JSON number canonically so equal mathematical values match."""
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float {value!r} cannot be serialized to JSON")
+        dec = Decimal(str(value))
+    elif isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"Non-finite Decimal {value!r} cannot be serialized to JSON")
+        dec = value
+    else:
+        dec = Decimal(value)
+
+    sign, digits, exp = dec.as_tuple()
+    assert isinstance(exp, int)
+    start = 0
+    end = len(digits)
+    while start < end and digits[start] == 0:
+        start += 1
+    while end > start and digits[end - 1] == 0:
+        end -= 1
+        exp += 1
+    if start == end:
+        return "0"
+
+    sig = "".join(str(d) for d in digits[start:end])
+    adjusted = exp + len(sig) - 1
+    prefix = "-" if sign else ""
+
+    if -6 <= adjusted <= 20:
+        if exp >= 0:
+            return f"{prefix}{sig}{'0' * exp}"
+        point = len(sig) + exp
+        if point > 0:
+            return f"{prefix}{sig[:point]}.{sig[point:]}"
+        return f"{prefix}0.{'0' * (-point)}{sig}"
+
+    mantissa = sig[0] if len(sig) == 1 else f"{sig[0]}.{sig[1:]}"
+    exp_sign = "+" if adjusted >= 0 else "-"
+    return f"{prefix}{mantissa}e{exp_sign}{abs(adjusted)}"
+
+
 def canonical_json(value: Any) -> str:
-    """Canonical JSON serialization ignoring object key order while preserving arrays and strings."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """Canonical JSON serialization ignoring object key order and normalizing equivalent numbers."""
+    parts: list[str] = []
+    # Explicit stack of (kind, payload): kind in ("val", "raw")
+    stack: list[tuple[str, Any]] = [("val", value)]
+    while stack:
+        kind, item = stack.pop()
+        if kind == "raw":
+            parts.append(item)
+            continue
+        if item is None:
+            parts.append("null")
+        elif isinstance(item, bool):
+            parts.append("true" if item else "false")
+        elif isinstance(item, (int, float, Decimal)):
+            parts.append(_canonical_number(item))
+        elif isinstance(item, str):
+            parts.append(json.dumps(item, ensure_ascii=False))
+        elif isinstance(item, (list, tuple)):
+            parts.append("[")
+            stack.append(("raw", "]"))
+            for idx in range(len(item) - 1, -1, -1):
+                stack.append(("val", item[idx]))
+                if idx > 0:
+                    stack.append(("raw", ","))
+        elif isinstance(item, Mapping):
+            parts.append("{")
+            stack.append(("raw", "}"))
+            items = sorted(item.items(), key=lambda kv: kv[0])
+            for idx in range(len(items) - 1, -1, -1):
+                k, v = items[idx]
+                stack.append(("val", v))
+                stack.append(("raw", f"{json.dumps(k, ensure_ascii=False)}:"))
+                if idx > 0:
+                    stack.append(("raw", ","))
+        else:
+            raise TypeError(f"Object of type {type(item).__name__} is not JSON serializable")
+    return "".join(parts)
+
+
+def _is_valid_rfc3339_leap_second(instance: str) -> bool:
+    """Accept valid RFC 3339 leap-second timestamps at UTC 23:59:60."""
+    match = _RFC3339_LEAP_SECOND_RE.match(instance)
+    if match is None:
+        return False
+    year = int(match.group(1))
+    month = int(match.group(2))
+    day = int(match.group(3))
+    hour = int(match.group(4))
+    minute = int(match.group(5))
+    tz = match.group(6)
+    try:
+        base_date = _dt.date(year, month, day)
+    except ValueError:
+        return False
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return False
+    if tz in ("Z", "z"):
+        offset_minutes = 0
+    else:
+        sign = match.group(7)
+        off_h = int(match.group(8))
+        off_m = int(match.group(9))
+        if not (0 <= off_h <= 23 and 0 <= off_m <= 59):
+            return False
+        offset_minutes = (off_h * 60 + off_m) * (1 if sign == "+" else -1)
+    try:
+        dt_utc = _dt.datetime(
+            base_date.year,
+            base_date.month,
+            base_date.day,
+            hour,
+            minute,
+        ) - _dt.timedelta(minutes=offset_minutes)
+    except OverflowError:
+        return False
+    return dt_utc.hour == 23 and dt_utc.minute == 59
 
 
 def _build_format_checker() -> FormatChecker:
@@ -370,7 +690,9 @@ def _build_format_checker() -> FormatChecker:
             return True
         if "\n" in instance or "\r" in instance:
             return False
-        return bool(validate_rfc3339(instance))
+        if validate_rfc3339(instance):
+            return True
+        return _is_valid_rfc3339_leap_second(instance)
 
     return checker
 
@@ -450,13 +772,15 @@ def validate_record_semantics(
     if not isinstance(record, Mapping):
         return (ContractError(code="invalid_record", message="Record must be a JSON object"),)
 
-    version = record.get("v")
-    if version != SUPPORTED_VERSION or isinstance(version, bool):
+    raw_version = record.get("v")
+    version = _as_exact_int(raw_version)
+    if version != SUPPORTED_VERSION:
+        safe_v = _safe_error_value(raw_version)
         return (
             ContractError(
                 code="unsupported_version",
-                message=f"Unsupported contract version {json.dumps(version)}; expected {SUPPORTED_VERSION}",
-                details={"version": version},
+                message=f"Unsupported contract version {safe_v!r}; expected {SUPPORTED_VERSION}",
+                details={"version": safe_v},
             ),
         )
 
@@ -484,9 +808,9 @@ def validate_record_semantics(
                         )
                     )
                 line_ids.add(lid)
-            qty = line.get("quantity")
-            cancelled = line.get("cancelled_quantity")
-            if _is_int(qty) and _is_int(cancelled) and cancelled > qty:
+            qty = _as_exact_int(line.get("quantity"))
+            cancelled = _as_exact_int(line.get("cancelled_quantity"))
+            if qty is not None and cancelled is not None and cancelled > qty:
                 errors.append(
                     ContractError(
                         code="cancelled_exceeds_ordered",
@@ -678,6 +1002,71 @@ class _StreamState:
     entities: dict[tuple[str, str], _EntityState] = field(default_factory=dict)
 
 
+def _validate_cursor_constraints(
+    *,
+    after_seq: int | None,
+    min_available_seq: int | None,
+    high_water: int | None = None,
+) -> list[ContractError]:
+    """Validate after_seq and min_available_seq bounds against optional high_water."""
+    errors: list[ContractError] = []
+    min_avail_valid: int | None = None
+    if min_available_seq is not None:
+        if not _is_safe_int(min_available_seq) or min_available_seq < 1:
+            errors.append(
+                ContractError(
+                    code="invalid_cursor",
+                    message=(
+                        "min_available_seq must be a positive safe integer; "
+                        f"got {_safe_error_value(min_available_seq)!r}"
+                    ),
+                    details={"min_available_seq": _safe_error_value(min_available_seq)},
+                )
+            )
+        else:
+            min_avail_valid = min_available_seq
+
+    if after_seq is not None:
+        if not _is_safe_int(after_seq) or after_seq < 0:
+            errors.append(
+                ContractError(
+                    code="invalid_cursor",
+                    message=(
+                        "Cursor after_seq must be a non-negative safe integer; "
+                        f"got {_safe_error_value(after_seq)!r}"
+                    ),
+                    details={"after_seq": _safe_error_value(after_seq)},
+                )
+            )
+        elif high_water is not None and after_seq > high_water:
+            errors.append(
+                ContractError(
+                    code="future_cursor",
+                    message=(
+                        f"Cursor after_seq ({after_seq}) exceeds stream "
+                        f"high_water ({high_water})"
+                    ),
+                    details={"after_seq": after_seq, "high_water": high_water},
+                )
+            )
+        elif min_avail_valid is not None and after_seq < min_avail_valid - 1:
+            errors.append(
+                ContractError(
+                    code="expired_cursor",
+                    message=(
+                        f"Cursor after_seq ({after_seq}) is older than retained stream "
+                        f"history (min_available_seq={min_avail_valid})"
+                    ),
+                    details={
+                        "after_seq": after_seq,
+                        "min_available_seq": min_avail_valid,
+                    },
+                )
+            )
+
+    return errors
+
+
 class StreamSession:
     """Stateful stream validator enforcing ordering, immutable replay, revisions, and restoration."""
 
@@ -689,31 +1078,39 @@ class StreamSession:
         expect_store_id: str | None = None,
         stream_info: Mapping[str, Any] | None = None,
         after_seq: int | None = None,
+        min_available_seq: int | None = None,
         currencies: Collection[str] = ISO_4217_CURRENCIES,
     ) -> None:
         self._validator = validator
         self._expect_source = expect_source
         self._expect_store_id = expect_store_id
-        self._stream_info = stream_info
         self._after_seq = after_seq
+        self._min_available_seq = min_available_seq
         self._currencies = currencies
+        self._stream_info: dict[str, Any] | None = None
+        self._high_water: int | None = None
+
+        if stream_info is not None:
+            info_res = validator.validate_stream_info(
+                stream_info,
+                expect_source=expect_source,
+                expect_store_id=expect_store_id,
+                after_seq=after_seq,
+                min_available_seq=min_available_seq,
+            )
+            if not info_res.ok:
+                raise ContractValidationError(info_res.errors)
+            self._stream_info = copy.deepcopy(dict(stream_info))
+            self._high_water = _as_exact_int(self._stream_info["high_water"])
+        else:
+            cursor_errors = _validate_cursor_constraints(
+                after_seq=after_seq,
+                min_available_seq=min_available_seq,
+            )
+            if cursor_errors:
+                raise ContractValidationError(tuple(cursor_errors))
+
         self._streams: dict[tuple[str, str], _StreamState] = {}
-
-    def _get_stream(self, source: str, store_id: str) -> _StreamState:
-        key = (source, store_id)
-        state = self._streams.get(key)
-        if state is None:
-            state = _StreamState(source=source, store_id=store_id)
-            self._streams[key] = state
-        return state
-
-    def _get_entity(self, stream: _StreamState, kind: str, entity_id: str) -> _EntityState:
-        key = (kind, entity_id)
-        entity = stream.entities.get(key)
-        if entity is None:
-            entity = _EntityState(kind=kind, id=entity_id)
-            stream.entities[key] = entity
-        return entity
 
     def ingest(self, record: Any, *, line: int | None = None) -> IngestResult:
         """Validate and ingest one record; never mutates state on rejection."""
@@ -723,15 +1120,19 @@ class StreamSession:
             return IngestResult(ok=False, status="rejected", errors=errs)
 
         assert isinstance(record, Mapping)
+        seq = _as_exact_int(record["seq"])
+        rev = _as_exact_int(record["rev"])
+        assert seq is not None and rev is not None
+
         expected_source = (
             self._expect_source
             if self._expect_source is not None
-            else (self._stream_info.get("source") if self._stream_info is not None else None)
+            else (self._stream_info["source"] if self._stream_info is not None else None)
         )
         expected_store_id = (
             self._expect_store_id
             if self._expect_store_id is not None
-            else (self._stream_info.get("store_id") if self._stream_info is not None else None)
+            else (self._stream_info["store_id"] if self._stream_info is not None else None)
         )
 
         if expected_source is not None and record["source"] != expected_source:
@@ -764,14 +1165,14 @@ class StreamSession:
                 errors=(err.with_line(line) if line is not None else err,),
             )
 
-        if self._stream_info is not None and record["seq"] > self._stream_info["high_water"]:
+        if self._high_water is not None and seq > self._high_water:
             err = ContractError(
                 code="seq_exceeds_high_water",
                 message=(
-                    f"Record seq ({record['seq']}) exceeds stream-info "
-                    f"high_water ({self._stream_info['high_water']})"
+                    f"Record seq ({seq}) exceeds stream-info "
+                    f"high_water ({self._high_water})"
                 ),
-                details={"seq": record["seq"], "high_water": self._stream_info["high_water"]},
+                details={"seq": seq, "high_water": self._high_water},
             )
             return IngestResult(
                 ok=False,
@@ -779,14 +1180,14 @@ class StreamSession:
                 errors=(err.with_line(line) if line is not None else err,),
             )
 
-        if self._after_seq is not None and record["seq"] <= self._after_seq:
+        if self._after_seq is not None and seq <= self._after_seq:
             err = ContractError(
                 code="seq_not_after_cursor",
                 message=(
-                    f"Record seq ({record['seq']}) is not strictly greater than "
+                    f"Record seq ({seq}) is not strictly greater than "
                     f"cursor after_seq ({self._after_seq})"
                 ),
-                details={"seq": record["seq"], "after_seq": self._after_seq},
+                details={"seq": seq, "after_seq": self._after_seq},
             )
             return IngestResult(
                 ok=False,
@@ -794,107 +1195,112 @@ class StreamSession:
                 errors=(err.with_line(line) if line is not None else err,),
             )
 
-        stream = self._get_stream(record["source"], record["store_id"])
-        entity = self._get_entity(stream, record["kind"], record["id"])
+        stream_key = (record["source"], record["store_id"])
+        entity_key = (record["kind"], record["id"])
+        stream = self._streams.get(stream_key)
+        entity = stream.entities.get(entity_key) if stream is not None else None
+
         canonical = canonical_json(record)
         without_seq = {k: v for k, v in record.items() if k != "seq"}
         canonical_without_seq = canonical_json(without_seq)
 
         # Sequence replay and strict monotonicity.
-        if record["seq"] in stream.by_seq:
-            if stream.by_seq[record["seq"]] == canonical:
-                return IngestResult(ok=True, status="noop", errors=())
-            err = ContractError(
-                code="conflicting_seq",
-                message=(
-                    f"Conflicting record content for existing "
-                    f"({record['source']}, {record['store_id']}, seq={record['seq']})"
-                ),
-                details={"seq": record["seq"]},
-            )
-            return IngestResult(
-                ok=False,
-                status="rejected",
-                errors=(err.with_line(line) if line is not None else err,),
-            )
+        if stream is not None:
+            if seq in stream.by_seq:
+                if stream.by_seq[seq] == canonical:
+                    return IngestResult(ok=True, status="noop", errors=())
+                err = ContractError(
+                    code="conflicting_seq",
+                    message=(
+                        f"Conflicting record content for existing "
+                        f"({record['source']}, {record['store_id']}, seq={seq})"
+                    ),
+                    details={"seq": seq},
+                )
+                return IngestResult(
+                    ok=False,
+                    status="rejected",
+                    errors=(err.with_line(line) if line is not None else err,),
+                )
 
-        if record["seq"] <= stream.max_seq:
-            err = ContractError(
-                code="out_of_order_seq",
-                message=(
-                    f"Unseen seq {record['seq']} arrived after max seq {stream.max_seq} "
-                    f"in stream ({record['source']}, {record['store_id']})"
-                ),
-                details={"seq": record["seq"], "max_seq": stream.max_seq},
-            )
-            return IngestResult(
-                ok=False,
-                status="rejected",
-                errors=(err.with_line(line) if line is not None else err,),
-            )
+            if seq <= stream.max_seq:
+                err = ContractError(
+                    code="out_of_order_seq",
+                    message=(
+                        f"Unseen seq {seq} arrived after max seq {stream.max_seq} "
+                        f"in stream ({record['source']}, {record['store_id']})"
+                    ),
+                    details={"seq": seq, "max_seq": stream.max_seq},
+                )
+                return IngestResult(
+                    ok=False,
+                    status="rejected",
+                    errors=(err.with_line(line) if line is not None else err,),
+                )
 
         # Entity revision replay, strict monotonicity, and explicit restoration.
-        if record["rev"] in entity.by_rev:
-            existing_seq, _existing_canonical, existing_without_seq = entity.by_rev[record["rev"]]
-            code = (
-                "duplicate_rev_new_seq"
-                if existing_without_seq == canonical_without_seq
-                else "conflicting_rev"
-            )
-            msg = (
-                f"Entity ({record['kind']}, {record['id']}) rev {record['rev']} already assigned "
-                f"to seq {existing_seq}; cannot assign to seq {record['seq']}"
-                if code == "duplicate_rev_new_seq"
-                else f"Conflicting content for entity ({record['kind']}, {record['id']}) rev {record['rev']}"
-            )
-            err = ContractError(
-                code=code,
-                message=msg,
-                details={
-                    "kind": record["kind"],
-                    "id": record["id"],
-                    "rev": record["rev"],
-                    "existing_seq": existing_seq,
-                    "seq": record["seq"],
-                },
-            )
-            return IngestResult(
-                ok=False,
-                status="rejected",
-                errors=(err.with_line(line) if line is not None else err,),
-            )
+        if entity is not None:
+            if rev in entity.by_rev:
+                existing_seq, _existing_canonical, existing_without_seq = entity.by_rev[rev]
+                code = (
+                    "duplicate_rev_new_seq"
+                    if existing_without_seq == canonical_without_seq
+                    else "conflicting_rev"
+                )
+                msg = (
+                    f"Entity ({record['kind']}, {record['id']}) rev {rev} already assigned "
+                    f"to seq {existing_seq}; cannot assign to seq {seq}"
+                    if code == "duplicate_rev_new_seq"
+                    else f"Conflicting content for entity ({record['kind']}, {record['id']}) rev {rev}"
+                )
+                err = ContractError(
+                    code=code,
+                    message=msg,
+                    details={
+                        "kind": record["kind"],
+                        "id": record["id"],
+                        "rev": rev,
+                        "existing_seq": existing_seq,
+                        "seq": seq,
+                    },
+                )
+                return IngestResult(
+                    ok=False,
+                    status="rejected",
+                    errors=(err.with_line(line) if line is not None else err,),
+                )
 
-        if record["rev"] <= entity.max_rev:
-            err = ContractError(
-                code="stale_rev",
-                message=(
-                    f"Entity ({record['kind']}, {record['id']}) rev {record['rev']} "
-                    f"is not greater than latest rev {entity.max_rev}"
-                ),
-                details={
-                    "kind": record["kind"],
-                    "id": record["id"],
-                    "rev": record["rev"],
-                    "max_rev": entity.max_rev,
-                },
-            )
-            return IngestResult(
-                ok=False,
-                status="rejected",
-                errors=(err.with_line(line) if line is not None else err,),
-            )
+            if rev <= entity.max_rev:
+                err = ContractError(
+                    code="stale_rev",
+                    message=(
+                        f"Entity ({record['kind']}, {record['id']}) rev {rev} "
+                        f"is not greater than latest rev {entity.max_rev}"
+                    ),
+                    details={
+                        "kind": record["kind"],
+                        "id": record["id"],
+                        "rev": rev,
+                        "max_rev": entity.max_rev,
+                    },
+                )
+                return IngestResult(
+                    ok=False,
+                    status="rejected",
+                    errors=(err.with_line(line) if line is not None else err,),
+                )
 
         is_retracted = record.get("retracted") is True
         has_explicit_false_retracted = "retracted" in record and record["retracted"] is False
 
-        if entity.latest_retracted and not is_retracted and not has_explicit_false_retracted:
+        if entity is not None and entity.latest_retracted and not is_retracted and not has_explicit_false_retracted:
             err = ContractError(
                 code="implicit_restoration",
                 message=(
                     f"Restoring retracted entity ({record['kind']}, {record['id']}) "
-                    f"at rev {record['rev']} requires explicit retracted: false"
+                    f"at rev {rev} requires explicit retracted: false"
                 ),
-                details={"kind": record["kind"], "id": record["id"], "rev": record["rev"]},
+                details={"kind": record["kind"], "id": record["id"], "rev": rev},
             )
             return IngestResult(
                 ok=False,
@@ -902,13 +1308,20 @@ class StreamSession:
                 errors=(err.with_line(line) if line is not None else err,),
             )
 
-        # Commit accepted record.
-        stream.by_seq[record["seq"]] = canonical
-        stream.max_seq = record["seq"]
-        entity.by_rev[record["rev"]] = (record["seq"], canonical, canonical_without_seq)
-        entity.max_rev = record["rev"]
+        # Commit accepted record without prior mutation on rejection.
+        if stream is None:
+            stream = _StreamState(source=record["source"], store_id=record["store_id"])
+            self._streams[stream_key] = stream
+        if entity is None:
+            entity = _EntityState(kind=record["kind"], id=record["id"])
+            stream.entities[entity_key] = entity
+
+        stream.by_seq[seq] = canonical
+        stream.max_seq = seq
+        entity.by_rev[rev] = (seq, canonical, canonical_without_seq)
+        entity.max_rev = rev
         entity.latest_retracted = is_retracted
-        entity.latest_record = dict(record)
+        entity.latest_record = copy.deepcopy(dict(record))
         return IngestResult(ok=True, status="applied", errors=())
 
     def inspect_cross_references(self) -> tuple[dict[str, Any], ...]:
@@ -1067,7 +1480,22 @@ class ContractValidator:
 
     def validate_record_schema(self, record: Any) -> ValidationResult:
         """Validate one record against orders-v1.schema.json with format assertions."""
-        raw_errors = list(self._orders_validator.iter_errors(record))
+        safety_err = _check_value_safety(record)
+        if safety_err is not None:
+            return ValidationResult(ok=False, errors=(safety_err,))
+        try:
+            raw_errors = list(self._orders_validator.iter_errors(record))
+        except RecursionError:
+            return ValidationResult(
+                ok=False,
+                errors=(
+                    ContractError(
+                        code="nesting_depth_exceeded",
+                        message=f"JSON nesting depth exceeds maximum supported limit ({MAX_JSON_DEPTH})",
+                        details={"max_depth": MAX_JSON_DEPTH},
+                    ),
+                ),
+            )
         if not raw_errors:
             return ValidationResult(ok=True)
         errors: list[ContractError] = []
@@ -1076,7 +1504,7 @@ class ContractValidator:
             is_bad_version = (
                 isinstance(record, Mapping)
                 and "v" in record
-                and (record["v"] != SUPPORTED_VERSION or isinstance(record["v"], bool))
+                and _as_exact_int(record["v"]) != SUPPORTED_VERSION
                 and pointer == "/v"
             )
             errors.append(
@@ -1094,7 +1522,22 @@ class ContractValidator:
 
     def validate_stream_info_schema(self, info: Any) -> ValidationResult:
         """Validate one stream-info object against stream-info-v1.schema.json."""
-        raw_errors = list(self._stream_info_validator.iter_errors(info))
+        safety_err = _check_value_safety(info)
+        if safety_err is not None:
+            return ValidationResult(ok=False, errors=(safety_err,))
+        try:
+            raw_errors = list(self._stream_info_validator.iter_errors(info))
+        except RecursionError:
+            return ValidationResult(
+                ok=False,
+                errors=(
+                    ContractError(
+                        code="nesting_depth_exceeded",
+                        message=f"JSON nesting depth exceeds maximum supported limit ({MAX_JSON_DEPTH})",
+                        details={"max_depth": MAX_JSON_DEPTH},
+                    ),
+                ),
+            )
         if not raw_errors:
             return ValidationResult(ok=True)
         errors: list[ContractError] = []
@@ -1103,7 +1546,7 @@ class ContractValidator:
             is_bad_version = (
                 isinstance(info, Mapping)
                 and "v" in info
-                and (info["v"] != SUPPORTED_VERSION or isinstance(info["v"], bool))
+                and _as_exact_int(info["v"]) != SUPPORTED_VERSION
                 and pointer == "/v"
             )
             errors.append(
@@ -1149,6 +1592,9 @@ class ContractValidator:
             return schema_res
 
         assert isinstance(info, Mapping)
+        high_water = _as_exact_int(info["high_water"])
+        assert high_water is not None
+
         errors: list[ContractError] = []
         if expect_source is not None and info["source"] != expect_source:
             errors.append(
@@ -1172,47 +1618,14 @@ class ContractValidator:
                     details={"actual": info["store_id"], "expected": expect_store_id},
                 )
             )
-        if after_seq is not None:
-            if not _is_safe_int(after_seq) or after_seq < 0:
-                errors.append(
-                    ContractError(
-                        code="invalid_cursor",
-                        message=(
-                            "Cursor after_seq must be a non-negative safe integer; "
-                            f"got {json.dumps(after_seq)}"
-                        ),
-                        details={"after_seq": after_seq},
-                    )
-                )
-            elif after_seq > info["high_water"]:
-                errors.append(
-                    ContractError(
-                        code="future_cursor",
-                        message=(
-                            f"Cursor after_seq ({after_seq}) exceeds stream "
-                            f"high_water ({info['high_water']})"
-                        ),
-                        details={"after_seq": after_seq, "high_water": info["high_water"]},
-                    )
-                )
-            elif (
-                min_available_seq is not None
-                and after_seq > 0
-                and after_seq < min_available_seq - 1
-            ):
-                errors.append(
-                    ContractError(
-                        code="expired_cursor",
-                        message=(
-                            f"Cursor after_seq ({after_seq}) is older than retained stream "
-                            f"history (min_available_seq={min_available_seq})"
-                        ),
-                        details={
-                            "after_seq": after_seq,
-                            "min_available_seq": min_available_seq,
-                        },
-                    )
-                )
+
+        errors.extend(
+            _validate_cursor_constraints(
+                after_seq=after_seq,
+                min_available_seq=min_available_seq,
+                high_water=high_water,
+            )
+        )
 
         return ValidationResult(ok=len(errors) == 0, errors=tuple(errors))
 
@@ -1223,6 +1636,7 @@ class ContractValidator:
         expect_store_id: str | None = None,
         stream_info: Mapping[str, Any] | None = None,
         after_seq: int | None = None,
+        min_available_seq: int | None = None,
         currencies: Collection[str] = ISO_4217_CURRENCIES,
     ) -> StreamSession:
         """Create a stateful stream session for incremental ingestion and validation."""
@@ -1232,6 +1646,7 @@ class ContractValidator:
             expect_store_id=expect_store_id,
             stream_info=stream_info,
             after_seq=after_seq,
+            min_available_seq=min_available_seq,
             currencies=currencies,
         )
 
@@ -1272,31 +1687,46 @@ class ContractValidator:
             if not info_res.ok:
                 return StreamValidationResult(ok=False, errors=info_res.errors)
             validated_info = info_obj
-        elif after_seq is not None:
-            if not _is_safe_int(after_seq) or after_seq < 0:
-                return StreamValidationResult(
-                    ok=False,
-                    errors=(
-                        ContractError(
-                            code="invalid_cursor",
-                            message=(
-                                "Cursor after_seq must be a non-negative safe integer; "
-                                f"got {json.dumps(after_seq)}"
-                            ),
-                            details={"after_seq": after_seq},
-                        ),
-                    ),
-                )
+        else:
+            cursor_errors = _validate_cursor_constraints(
+                after_seq=after_seq,
+                min_available_seq=min_available_seq,
+            )
+            if cursor_errors:
+                return StreamValidationResult(ok=False, errors=tuple(cursor_errors))
 
         parsed_stream = parse_json_lines_strict(jsonl_input)
         if not parsed_stream.ok:
             return StreamValidationResult(ok=False, errors=parsed_stream.errors)
+
+        if (
+            len(parsed_stream.records) == 0
+            and validated_info is None
+            and (expect_source is not None or expect_store_id is not None)
+        ):
+            return StreamValidationResult(
+                ok=False,
+                errors=(
+                    ContractError(
+                        code="unverified_stream_identity",
+                        message=(
+                            "Cannot verify expected stream identity on an empty stream "
+                            "without stream-info metadata"
+                        ),
+                        details={
+                            "expect_source": expect_source,
+                            "expect_store_id": expect_store_id,
+                        },
+                    ),
+                ),
+            )
 
         session = self.create_stream_session(
             expect_source=expect_source,
             expect_store_id=expect_store_id,
             stream_info=validated_info,
             after_seq=after_seq,
+            min_available_seq=min_available_seq,
             currencies=currencies,
         )
 

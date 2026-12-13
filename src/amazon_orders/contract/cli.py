@@ -9,7 +9,7 @@ from typing import Annotated
 
 import cyclopts
 
-from .validator import create_contract_validator
+from .validator import ContractError, create_contract_validator
 
 app = cyclopts.App(
     name="amazon-orders-validate",
@@ -18,6 +18,12 @@ app = cyclopts.App(
         "validate an optional JSON Lines stream and stream-info document offline."
     ),
 )
+
+
+def _format_error(err: ContractError) -> str:
+    if err.line is not None and f"Line {err.line}:" not in err.message:
+        return f"error [{err.code}] (line {err.line}): {err.message}\n"
+    return f"error [{err.code}]: {err.message}\n"
 
 
 @app.default
@@ -41,7 +47,17 @@ def validate_command(
     ] = None,
     after_seq: Annotated[
         int | None,
-        cyclopts.Parameter(name="--after-seq", help="Verify cursor against stream-info high_water."),
+        cyclopts.Parameter(
+            name="--after-seq",
+            help="Verify cursor against stream-info high_water and emitted record seq values.",
+        ),
+    ] = None,
+    min_available_seq: Annotated[
+        int | None,
+        cyclopts.Parameter(
+            name="--min-available-seq",
+            help="Minimum retained stream sequence number for cursor expiry/resync checks.",
+        ),
     ] = None,
 ) -> None:
     """Validate Draft 2020-12 v1 schemas and optional stream/metadata files offline."""
@@ -60,17 +76,24 @@ def validate_command(
             raise SystemExit(1) from exc
 
     if stream is None:
-        if stream_info_bytes is not None or after_seq is not None:
+        if (
+            stream_info_bytes is not None
+            or expect_source is not None
+            or expect_store_id is not None
+            or after_seq is not None
+            or min_available_seq is not None
+        ):
             res = validator.validate_stream(
                 b"",
                 stream_info=stream_info_bytes,
                 expect_source=expect_source,
                 expect_store_id=expect_store_id,
                 after_seq=after_seq,
+                min_available_seq=min_available_seq,
             )
             if not res.ok:
                 for err in res.errors:
-                    sys.stderr.write(f"error [{err.code}]: {err.message}\n")
+                    sys.stderr.write(_format_error(err))
                 raise SystemExit(1)
         sys.stdout.write(
             json.dumps(
@@ -99,10 +122,11 @@ def validate_command(
         expect_source=expect_source,
         expect_store_id=expect_store_id,
         after_seq=after_seq,
+        min_available_seq=min_available_seq,
     )
     if not result.ok:
         for err in result.errors:
-            sys.stderr.write(f"error [{err.code}]: {err.message}\n")
+            sys.stderr.write(_format_error(err))
         raise SystemExit(1)
 
     sys.stdout.write(

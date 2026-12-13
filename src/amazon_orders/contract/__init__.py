@@ -2,9 +2,11 @@
 
 from .currencies import ISO_4217_CURRENCIES
 from .validator import (
+    MAX_JSON_DEPTH,
     MAX_SAFE_INTEGER,
     SUPPORTED_VERSION,
     ContractError,
+    ContractValidationError,
     ContractValidator,
     IngestResult,
     ParsedLine,
@@ -21,9 +23,11 @@ from .validator import (
 
 __all__ = [
     "ISO_4217_CURRENCIES",
+    "MAX_JSON_DEPTH",
     "MAX_SAFE_INTEGER",
     "SUPPORTED_VERSION",
     "ContractError",
+    "ContractValidationError",
     "ContractValidator",
     "IngestResult",
     "ParsedLine",

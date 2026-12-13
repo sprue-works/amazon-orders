@@ -12,8 +12,8 @@ This document defines the version 1 (`v: 1`) public data contract, JSON Schemas,
 
 ## 1. Wire Format and Schema Compilation
 
-1. **JSON Schema Draft 2020-12 with format assertions enabled.** Both schemas target `https://json-schema.org/draft/2020-12/schema` and must be compiled with explicit `date` and `date-time` format assertions enabled (for example, Python `jsonschema.Draft202012Validator` with an explicit `FormatChecker` backed by strict RFC 3339 date and `rfc3339-validator` date-time checks).
-2. **UTF-8 JSON Lines framing.** Streams are encoded as valid UTF-8 with no BOM, one JSON object per line, with unique member names at every nesting depth (including Unicode escape equivalents such as `"a"` and `"\u0061"`).
+1. **JSON Schema Draft 2020-12 with format assertions enabled.** Both schemas target `https://json-schema.org/draft/2020-12/schema` and must be compiled with explicit `date` and `date-time` format assertions enabled (for example, Python `jsonschema.Draft202012Validator` with an explicit `FormatChecker` backed by strict RFC 3339 date and UTC leap-second-aware RFC 3339 date-time checks).
+2. **UTF-8 JSON Lines framing.** Streams are encoded as valid UTF-8 with no BOM and no unpaired UTF-16 surrogate code points (including escaped lone surrogates such as `\ud800`), one JSON object per line, with unique member names at every nesting depth (including Unicode escape equivalents such as `"a"` and `"\u0061"`).
 3. **Line termination and channel hygiene.** Writers terminate every record with LF (`\n`). Consumers reject CRLF line endings, blank lines, malformed JSON, non-object lines, and unterminated partial final records. Diagnostics go only to `stderr`; `stream-info` metadata is never emitted on the record channel.
 
 ## 2. Namespaces, Identity, and Time
@@ -51,7 +51,7 @@ This document defines the version 1 (`v: 1`) public data contract, JSON Schemas,
   - `adjustment` (`order.adjustments[].amount`): signed decimal (negative, zero, or positive; no `-0`).
   - `debit` (`charge.amount`): strictly negative (`< 0`).
   - `credit` (`refund.amount`): strictly positive (`> 0`).
-- **Currency membership.** JSON Schema enforces 3-letter uppercase syntax (`^[A-Z]{3}$`). Validators additionally verify ISO 4217 currency membership separately from syntax.
+- **Currency membership and cross-field policy.** JSON Schema enforces 3-letter uppercase syntax (`^[A-Z]{3}$`). Validators additionally verify active ISO 4217 currency membership (against a pinned offline ISO 4217 List One snapshot) separately from syntax. Version 1 intentionally does **not** restrict decimal precision to currency-specific minor-unit exponents or require every money object within an order or charge link to share one currency, so fractional unit prices and multi-currency/FX retailer exports remain representable; downstream consumers normalize minor-unit rounding and FX conversion explicitly.
 - **Order totals (`totals[]`).** Each entry carries `label`, nonnegative `value`, `scope`, `basis` (`before_tenders`, `remaining_due`, `refund_total`, or `unknown`), and optional nullable `applied_tender_ids`.
   - `scope: "order"` **forbids** `delivery_group_id`.
   - `scope: "delivery_group"` **requires** a nonempty `delivery_group_id`.
@@ -87,8 +87,8 @@ This document defines the version 1 (`v: 1`) public data contract, JSON Schemas,
 ## 8. Stream Identity, Cursors, and Immutable Replay
 
 - **`stream-info` metadata.** `stream-info-v1.schema.json` requires `v: 1`, `source`, `store_id`, and `high_water` (safe integer `>= 0`). Read stream identity and `high_water` from one consistent snapshot. An empty new stream reports `high_water: 0`.
-- **Expected stream identity checks.** Incremental reads supply `--expect-source` and `--expect-store-id`, verified against the snapshot even when zero records are returned. Replacement stores and divergent clones must assign a fresh unique `store_id` before writing; never resume an older restored history under a reused `(source, store_id)`.
-- **Cursor rules (`--after-seq N`).** Sequence `0` bootstraps the full stream (or fails explicitly with resync required if history is truncated). Incremental reads emit records strictly after `N` (`seq > N`) up to the snapshot's `high_water`. Reject invalid, expired, future (`N > high_water`), or mismatched-identity cursors before emitting records. Filtered reads (`get`, `--since`/`--before`, `--updated-since`) must never advance an incremental checkpoint.
+- **Expected stream identity checks.** Incremental reads supply `--expect-source` and `--expect-store-id`, verified against the snapshot even when zero records are returned (an empty stream with identity expectations and no `stream-info` metadata fails closed as unverifiable). Replacement stores and divergent clones must assign a fresh unique `store_id` before writing; never resume an older restored history under a reused `(source, store_id)`.
+- **Cursor rules (`--after-seq N`).** Sequence `0` bootstraps the full stream (or fails explicitly with `expired_cursor` / resync required when retained history is truncated, i.e., `min_available_seq > 1`). Incremental reads emit records strictly after `N` (`seq > N`) up to the snapshot's `high_water`. Because `stream-info-v1.schema.json` does not carry retention bounds, validators accept `min_available_seq` (CLI `--min-available-seq`) as an out-of-band store retention parameter alongside `stream-info`. Reject invalid, expired, future (`N > high_water`), or mismatched-identity cursors before emitting records. Filtered reads (`get`, `--since`/`--before`, `--updated-since`) must never advance an incremental checkpoint.
 - **Immutable replay:**
   - Within each `(source, store_id)` stream, new `seq` values strictly increase (gaps are permitted).
   - Replaying an already-seen `seq` with semantically identical content (ignoring JSON object key order) is a safe no-op.

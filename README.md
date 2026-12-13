@@ -10,7 +10,7 @@ Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/). Once dependenc
 uv run pytest
 ```
 
-`uv run pytest` compiles [`schemas/orders-v1.schema.json`](schemas/orders-v1.schema.json) and [`schemas/stream-info-v1.schema.json`](schemas/stream-info-v1.schema.json) against JSON Schema Draft 2020-12 with explicit RFC 3339 format assertions (`jsonschema` + `rfc3339-validator`), validates [`examples/reference-stream.jsonl`](examples/reference-stream.jsonl) and [`examples/reference-stream-info.json`](examples/reference-stream-info.json), and executes all 23 positive, negative, wire-framing, semantic, and replay contract tests.
+`uv run pytest` compiles [`schemas/orders-v1.schema.json`](schemas/orders-v1.schema.json) and [`schemas/stream-info-v1.schema.json`](schemas/stream-info-v1.schema.json) against JSON Schema Draft 2020-12 with explicit RFC 3339 format assertions (`jsonschema` + `rfc3339-validator`), validates [`examples/reference-stream.jsonl`](examples/reference-stream.jsonl) and [`examples/reference-stream-info.json`](examples/reference-stream-info.json), and executes the positive, negative, wire-framing, semantic, and replay contract test suite.
 
 To validate an external JSON Lines stream and metadata file offline via the Cyclopts command wrapper:
 
