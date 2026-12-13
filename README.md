@@ -4,24 +4,38 @@ Local, retailer-neutral order history producer and public `v1` JSON Lines data c
 
 ## Local Offline Validation
 
-Requires Node.js `>= 20` and installed devDependencies (`npm ci` or `npm install` once). All validation and tests run completely offline with synthetic data and no account or network access:
+Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/). Once dependencies are synced (`uv sync`), all schema compilation, contract validation, and tests run completely offline with synthetic data and no account or network access:
 
 ```sh
-npm run validate
+uv run pytest
 ```
 
-`npm run validate` performs both checks in one command:
-1. Compiles [`schemas/orders-v1.schema.json`](schemas/orders-v1.schema.json) and [`schemas/stream-info-v1.schema.json`](schemas/stream-info-v1.schema.json) as JSON Schema Draft 2020-12 in strict mode with format assertions enabled, then validates [`examples/reference-stream.jsonl`](examples/reference-stream.jsonl) and [`examples/reference-stream-info.json`](examples/reference-stream-info.json) (wire framing, schema, semantics, stream identity, and cross-record links).
-2. Runs the full positive, negative, and replay/sequence contract test suite (`npm test`).
+`uv run pytest` compiles [`schemas/orders-v1.schema.json`](schemas/orders-v1.schema.json) and [`schemas/stream-info-v1.schema.json`](schemas/stream-info-v1.schema.json) against JSON Schema Draft 2020-12 with explicit RFC 3339 format assertions (`jsonschema` + `rfc3339-validator`), validates [`examples/reference-stream.jsonl`](examples/reference-stream.jsonl) and [`examples/reference-stream-info.json`](examples/reference-stream-info.json), and executes all 23 positive, negative, wire-framing, semantic, and replay contract tests.
 
-To validate an external JSON Lines stream and metadata file offline:
+To validate an external JSON Lines stream and metadata file offline via the Cyclopts command wrapper:
 
 ```sh
-node src/contract/cli.mjs \
+uv run amazon-orders-validate \
   --stream examples/reference-stream.jsonl \
   --stream-info examples/reference-stream-info.json \
   --expect-source amazon \
   --expect-store-id demo
+```
+
+To reuse the validator directly from Python code (for example in fixture suites, normalization, storage, or consumers):
+
+```python
+from pathlib import Path
+from amazon_orders.contract import create_contract_validator
+
+validator = create_contract_validator()
+result = validator.validate_stream(
+    Path("examples/reference-stream.jsonl").read_bytes(),
+    stream_info=Path("examples/reference-stream-info.json").read_bytes(),
+    expect_source="amazon",
+    expect_store_id="demo",
+)
+assert result.ok
 ```
 
 ## Repository Layout
@@ -31,5 +45,5 @@ node src/contract/cli.mjs \
 - [`examples/reference-stream.jsonl`](examples/reference-stream.jsonl) — Three-record synthetic reference stream (`order`, `charge`, `refund`).
 - [`examples/reference-stream-info.json`](examples/reference-stream-info.json) — Matching `stream-info` metadata (`high_water: 3`).
 - [`docs/contract-v1.md`](docs/contract-v1.md) — Normative v1 contract specification, compatibility rules, replay guarantees, and semantic checks beyond JSON Schema.
-- [`src/contract/validator.mjs`](src/contract/validator.mjs) & [`src/contract/cli.mjs`](src/contract/cli.mjs) — Offline schema compiler, strict JSONL framing parser, and semantic/replay validator.
-- [`test/contract.test.mjs`](test/contract.test.mjs) — Executable positive and negative contract test suite.
+- [`src/amazon_orders/contract/`](src/amazon_orders/contract/) — Reusable Python contract validation library (`validator.py`, `currencies.py`) and Cyclopts offline validation wrapper (`cli.py`).
+- [`tests/test_contract.py`](tests/test_contract.py) — Executable pytest suite covering all positive, negative, framing, semantic, and cross-record replay scenarios.

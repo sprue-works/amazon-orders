@@ -8,11 +8,11 @@ This document defines the version 1 (`v: 1`) public data contract, JSON Schemas,
 - Stream metadata schema: [`schemas/stream-info-v1.schema.json`](../schemas/stream-info-v1.schema.json)
 - Reference JSON Lines stream: [`examples/reference-stream.jsonl`](../examples/reference-stream.jsonl)
 - Matching stream metadata: [`examples/reference-stream-info.json`](../examples/reference-stream-info.json)
-- Offline validator and CLI: [`src/contract/validator.mjs`](../src/contract/validator.mjs), [`src/contract/cli.mjs`](../src/contract/cli.mjs)
+- Offline validator library and CLI: [`src/amazon_orders/contract/validator.py`](../src/amazon_orders/contract/validator.py), [`src/amazon_orders/contract/cli.py`](../src/amazon_orders/contract/cli.py)
 
 ## 1. Wire Format and Schema Compilation
 
-1. **JSON Schema Draft 2020-12 with format assertions enabled.** Both schemas target `https://json-schema.org/draft/2020-12/schema` and must be compiled with `date` and `date-time` format assertions enabled (for example, Ajv 2020 in strict mode with `ajv-formats`).
+1. **JSON Schema Draft 2020-12 with format assertions enabled.** Both schemas target `https://json-schema.org/draft/2020-12/schema` and must be compiled with explicit `date` and `date-time` format assertions enabled (for example, Python `jsonschema.Draft202012Validator` with an explicit `FormatChecker` backed by strict RFC 3339 date and `rfc3339-validator` date-time checks).
 2. **UTF-8 JSON Lines framing.** Streams are encoded as valid UTF-8 with no BOM, one JSON object per line, with unique member names at every nesting depth (including Unicode escape equivalents such as `"a"` and `"\u0061"`).
 3. **Line termination and channel hygiene.** Writers terminate every record with LF (`\n`). Consumers reject CRLF line endings, blank lines, malformed JSON, non-object lines, and unterminated partial final records. Diagnostics go only to `stderr`; `stream-info` metadata is never emitted on the record channel.
 
