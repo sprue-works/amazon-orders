@@ -13,6 +13,7 @@ import re
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
+from jsonschema.exceptions import best_match as _best_schema_match
 from jsonschema.validators import extend as _extend_validator
 from rfc3339_validator import validate_rfc3339
 
@@ -203,9 +204,24 @@ def _as_exact_int(value: Any) -> int | None:
 
 
 def _safe_error_value(value: Any) -> Any:
+    """Return a bounded, JSON-safe, non-recursive diagnostic representation of an arbitrary value."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value.bit_length() > 256:
+            return f"<int:{value.bit_length()}b>"
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else repr(value)
     if isinstance(value, Decimal):
-        return str(value)
-    return value
+        if value.is_finite() and len(value.as_tuple().digits) <= 100:
+            return str(value)
+        return "<Decimal>"
+    if isinstance(value, str):
+        if len(value) <= 128:
+            return value
+        return value[:125] + "..."
+    return f"<{type(value).__name__}>"
 
 
 class ContractValidationError(ValueError):
@@ -333,8 +349,14 @@ def _check_value_safety(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> Contr
                     code="invalid_utf8",
                     message="JSON string contains an unpaired UTF-16 surrogate code point",
                 )
-        elif isinstance(node, bool) or node is None or isinstance(node, int):
+        elif isinstance(node, bool) or node is None:
             continue
+        elif isinstance(node, int):
+            if node.bit_length() > 14_000:
+                return ContractError(
+                    code="malformed_json",
+                    message="Integer magnitude exceeds maximum supported digit limit",
+                )
         elif isinstance(node, float):
             if not math.isfinite(node):
                 return ContractError(
@@ -433,12 +455,14 @@ def decode_utf8_strict(data: str | bytes | bytearray | memoryview) -> tuple[bool
         try:
             data.encode("utf-8", errors="strict")
         except UnicodeEncodeError as exc:
+            line_number = data[: exc.start].count("\n") + 1
             return (
                 False,
                 None,
                 ContractError(
                     code="invalid_utf8",
-                    message=f"Invalid UTF-8 string (unpaired surrogate): {exc}",
+                    message=f"Line {line_number}: invalid UTF-8 string (unpaired surrogate): {exc}",
+                    details={"line": line_number},
                 ),
             )
         if data.startswith("\ufeff"):
@@ -466,12 +490,14 @@ def decode_utf8_strict(data: str | bytes | bytearray | memoryview) -> tuple[bool
         try:
             text = raw.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
+            line_number = raw[: exc.start].count(b"\n") + 1
             return (
                 False,
                 None,
                 ContractError(
                     code="invalid_utf8",
-                    message=f"Invalid UTF-8 byte sequence: {exc}",
+                    message=f"Line {line_number}: invalid UTF-8 byte sequence: {exc}",
+                    details={"line": line_number},
                 ),
             )
         return True, text, None
@@ -564,20 +590,15 @@ def parse_json_lines_strict(data: str | bytes | bytearray | memoryview) -> JsonL
     if len(text) == 0:
         return JsonLinesParseResult(ok=True, records=(), errors=())
 
-    if not text.endswith("\n"):
-        final_line = text.count("\n") + 1
-        return JsonLinesParseResult(
-            ok=False,
-            errors=(
-                ContractError(
-                    code="partial_final_record",
-                    message=f"Line {final_line}: JSON Lines stream must terminate every record with LF (\\n)",
-                    details={"line": final_line},
-                ),
-            ),
-        )
+    has_final_lf = text.endswith("\n")
+    if has_final_lf:
+        raw_lines = text[:-1].split("\n")
+        final_line = 0
+    else:
+        all_parts = text.split("\n")
+        raw_lines = all_parts[:-1]
+        final_line = len(all_parts)
 
-    raw_lines = text[:-1].split("\n")
     records: list[ParsedLine] = []
 
     for idx, raw_line in enumerate(raw_lines):
@@ -636,15 +657,32 @@ def parse_json_lines_strict(data: str | bytes | bytearray | memoryview) -> JsonL
 
         records.append(ParsedLine(line=line_number, record=parsed.value))
 
+    if not has_final_lf:
+        return JsonLinesParseResult(
+            ok=False,
+            records=tuple(records),
+            errors=(
+                ContractError(
+                    code="partial_final_record",
+                    message=f"Line {final_line}: JSON Lines stream must terminate every record with LF (\\n)",
+                    details={"line": final_line},
+                ),
+            ),
+        )
+
     return JsonLinesParseResult(ok=True, records=tuple(records), errors=())
 
 
 def _canonical_number(value: int | float | Decimal) -> str:
-    """Serialize any finite JSON number canonically so equal mathematical values match."""
+    """Serialize any finite JSON number canonically using its exact mathematical value.
+
+    Python `float` values are converted via `Decimal(value)` (exact IEEE 754 binary64
+    value), consistent for both integral and non-integral floats.
+    """
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(f"Non-finite float {value!r} cannot be serialized to JSON")
-        dec = Decimal(int(value)) if value.is_integer() else Decimal(str(value))
+        dec = Decimal(value)
     elif isinstance(value, Decimal):
         if not value.is_finite():
             raise ValueError(f"Non-finite Decimal {value!r} cannot be serialized to JSON")
@@ -682,7 +720,17 @@ def _canonical_number(value: int | float | Decimal) -> str:
 
 
 def canonical_json(value: Any) -> str:
-    """Canonical JSON serialization ignoring object key order and normalizing equivalent numbers."""
+    """Canonical JSON serialization ignoring object key order and normalizing exact numeric values.
+
+    Rejects cyclic containers, excessive nesting depth (`MAX_JSON_DEPTH`), unpaired surrogates,
+    non-finite numbers, oversized integers, non-JSON value types, and non-string mapping keys.
+    """
+    safety_err = _check_value_safety(value)
+    if safety_err is not None:
+        if safety_err.code == "invalid_json_value":
+            raise TypeError(safety_err.message)
+        raise ValueError(safety_err.message)
+
     parts: list[str] = []
     # Explicit stack of (kind, payload): kind in ("val", "raw")
     stack: list[tuple[str, Any]] = [("val", value)]
@@ -1208,6 +1256,7 @@ class StreamSession:
         self._currencies = currencies
         self._stream_info: dict[str, Any] | None = None
         self._high_water: int | None = None
+        self._cursor_bound_stream: tuple[str, str] | None = None
 
         if stream_info is not None:
             info_res = validator.validate_stream_info(
@@ -1221,6 +1270,7 @@ class StreamSession:
                 raise ContractValidationError(info_res.errors)
             self._stream_info = _clone_json_value(stream_info)
             self._high_water = _as_exact_int(self._stream_info["high_water"])
+            self._cursor_bound_stream = (self._stream_info["source"], self._stream_info["store_id"])
         else:
             cursor_errors = _validate_cursor_constraints(
                 after_seq=after_seq,
@@ -1314,7 +1364,48 @@ class StreamSession:
                 errors=(err.with_line(line) if line is not None else err,),
             )
 
+        if self._min_available_seq is not None and seq < self._min_available_seq:
+            err = ContractError(
+                code="seq_below_min_available",
+                message=(
+                    f"Record seq ({seq}) is below declared retention floor "
+                    f"min_available_seq ({self._min_available_seq})"
+                ),
+                details={"seq": seq, "min_available_seq": self._min_available_seq},
+            )
+            return IngestResult(
+                ok=False,
+                status="rejected",
+                errors=(err.with_line(line) if line is not None else err,),
+            )
+
         stream_key = (record["source"], record["store_id"])
+        if self._cursor_bound_stream is not None and stream_key != self._cursor_bound_stream:
+            bound_source, bound_store_id = self._cursor_bound_stream
+            if record["source"] != bound_source:
+                err = ContractError(
+                    code="source_mismatch",
+                    message=(
+                        f"Record source {json.dumps(record['source'])} does not match "
+                        f"cursor-bound stream source {json.dumps(bound_source)}"
+                    ),
+                    details={"actual": record["source"], "expected": bound_source},
+                )
+            else:
+                err = ContractError(
+                    code="store_id_mismatch",
+                    message=(
+                        f"Record store_id {json.dumps(record['store_id'])} does not match "
+                        f"cursor-bound stream store_id {json.dumps(bound_store_id)}"
+                    ),
+                    details={"actual": record["store_id"], "expected": bound_store_id},
+                )
+            return IngestResult(
+                ok=False,
+                status="rejected",
+                errors=(err.with_line(line) if line is not None else err,),
+            )
+
         entity_key = (record["kind"], record["id"])
         stream = self._streams.get(stream_key)
         entity = stream.entities.get(entity_key) if stream is not None else None
@@ -1431,6 +1522,10 @@ class StreamSession:
         snapshot = _clone_json_value(record)
 
         # Commit accepted record without prior mutation on rejection.
+        if self._cursor_bound_stream is None and (
+            self._after_seq is not None or self._min_available_seq is not None
+        ):
+            self._cursor_bound_stream = stream_key
         if stream is None:
             stream = _StreamState(source=record["source"], store_id=record["store_id"])
             self._streams[stream_key] = stream
@@ -1600,13 +1695,97 @@ class ContractValidator:
         escaped = [str(p).replace("~", "~0").replace("/", "~1") for p in parts]
         return "/" + "/".join(escaped)
 
-    def validate_record_schema(self, record: Any) -> ValidationResult:
-        """Validate one record against orders-v1.schema.json with format assertions."""
-        safety_err = _check_value_safety(record)
+    @classmethod
+    def _expand_schema_errors(cls, instance: Any, raw_errors: list[ValidationError]) -> list[ValidationError]:
+        """Unpack top-level oneOf/anyOf errors to the relevant branch's leaf errors."""
+        expanded: list[ValidationError] = []
+        for err in raw_errors:
+            if err.validator in ("oneOf", "anyOf") and err.context:
+                branches: dict[Any, list[ValidationError]] = {}
+                for sub in err.context:
+                    branch_key = sub.schema_path[0] if len(sub.schema_path) > 0 else None
+                    branches.setdefault(branch_key, []).append(sub)
+
+                matched_branches: list[list[ValidationError]] = []
+                if isinstance(instance, Mapping):
+                    for sub_errs in branches.values():
+                        has_disc_mismatch = any(
+                            list(s.absolute_path) in (["kind"], ["retracted"]) for s in sub_errs
+                        )
+                        if not has_disc_mismatch:
+                            matched_branches.append(sub_errs)
+
+                if matched_branches:
+                    # Pick the branch whose failures are deepest (closest match to the record shape).
+                    matched_branches.sort(
+                        key=lambda grp: (-max(len(s.absolute_path) for s in grp), len(grp))
+                    )
+                    expanded.extend(cls._expand_schema_errors(instance, matched_branches[0]))
+                else:
+                    best = _best_schema_match(err.context)
+                    if best is not None:
+                        expanded.extend(cls._expand_schema_errors(instance, [best]))
+                    else:
+                        expanded.append(err)
+            else:
+                expanded.append(err)
+        return expanded
+
+    @staticmethod
+    def _format_schema_error_message(err: ValidationError, pointer: str) -> str:
+        """Build a concise, privacy-safe constraint message without echoing raw record objects."""
+        validator_name = err.validator
+        val = err.validator_value
+        if validator_name == "required" and isinstance(val, list) and isinstance(err.instance, Mapping):
+            missing = [k for k in val if k not in err.instance]
+            if len(missing) == 1:
+                detail = f"missing required property {missing[0]!r}"
+            elif missing:
+                detail = f"missing required properties {missing!r}"
+            else:
+                detail = "missing required property"
+        elif validator_name == "type":
+            detail = f"value must have JSON type {val!r}"
+        elif validator_name == "const":
+            detail = f"value must equal {val!r}"
+        elif validator_name == "enum":
+            detail = f"value must be one of {val!r}"
+        elif validator_name == "pattern":
+            detail = "value does not match required pattern"
+        elif validator_name == "format":
+            detail = f"value failed format {val!r} validation"
+        elif validator_name == "minimum":
+            detail = f"value must be >= {val}"
+        elif validator_name == "maximum":
+            detail = f"value must be <= {val}"
+        elif validator_name == "minLength":
+            detail = f"string length must be >= {val}"
+        elif validator_name == "maxLength":
+            detail = f"string length must be <= {val}"
+        elif validator_name == "minItems":
+            detail = f"array length must be >= {val}"
+        elif validator_name == "maxItems":
+            detail = f"array length must be <= {val}"
+        elif validator_name == "uniqueItems":
+            detail = "array items must be unique"
+        elif validator_name == "additionalProperties":
+            detail = "unexpected additional property"
+        elif validator_name == "not":
+            detail = "value matched disallowed schema"
+        elif validator_name == "oneOf":
+            detail = "value did not match exactly one allowed schema branch"
+        elif validator_name == "anyOf":
+            detail = "value did not match any allowed schema branch"
+        else:
+            detail = f"value failed {validator_name!r} schema constraint"
+        return f"{pointer}: {detail}" if pointer else detail
+
+    def _run_schema_validator(self, validator: Any, instance: Any) -> ValidationResult:
+        safety_err = _check_value_safety(instance)
         if safety_err is not None:
             return ValidationResult(ok=False, errors=(safety_err,))
         try:
-            raw_errors = list(self._orders_validator.iter_errors(record))
+            raw_errors = list(validator.iter_errors(instance))
         except RecursionError:
             return ValidationResult(
                 ok=False,
@@ -1618,21 +1797,32 @@ class ContractValidator:
                     ),
                 ),
             )
+        except ValueError as exc:
+            return ValidationResult(
+                ok=False,
+                errors=(
+                    ContractError(
+                        code="malformed_json",
+                        message=f"Schema validation value error: {exc}",
+                    ),
+                ),
+            )
         if not raw_errors:
             return ValidationResult(ok=True)
+        leaf_errors = self._expand_schema_errors(instance, raw_errors)
         errors: list[ContractError] = []
-        for err in raw_errors:
+        for err in leaf_errors:
             pointer = self._format_json_pointer(err.absolute_path)
             is_bad_version = (
-                isinstance(record, Mapping)
-                and "v" in record
-                and _as_exact_int(record["v"]) != SUPPORTED_VERSION
+                isinstance(instance, Mapping)
+                and "v" in instance
+                and _as_exact_int(instance["v"]) != SUPPORTED_VERSION
                 and pointer == "/v"
             )
             errors.append(
                 ContractError(
                     code="unsupported_version" if is_bad_version else "schema_validation_failed",
-                    message=f"{pointer}: {err.message}" if pointer else err.message,
+                    message=self._format_schema_error_message(err, pointer),
                     details={
                         "keyword": err.validator,
                         "instance_path": pointer,
@@ -1642,47 +1832,13 @@ class ContractValidator:
             )
         return ValidationResult(ok=False, errors=tuple(errors))
 
+    def validate_record_schema(self, record: Any) -> ValidationResult:
+        """Validate one record against orders-v1.schema.json with format assertions."""
+        return self._run_schema_validator(self._orders_validator, record)
+
     def validate_stream_info_schema(self, info: Any) -> ValidationResult:
         """Validate one stream-info object against stream-info-v1.schema.json."""
-        safety_err = _check_value_safety(info)
-        if safety_err is not None:
-            return ValidationResult(ok=False, errors=(safety_err,))
-        try:
-            raw_errors = list(self._stream_info_validator.iter_errors(info))
-        except RecursionError:
-            return ValidationResult(
-                ok=False,
-                errors=(
-                    ContractError(
-                        code="nesting_depth_exceeded",
-                        message=f"JSON nesting depth exceeds maximum supported limit ({MAX_JSON_DEPTH})",
-                        details={"max_depth": MAX_JSON_DEPTH},
-                    ),
-                ),
-            )
-        if not raw_errors:
-            return ValidationResult(ok=True)
-        errors: list[ContractError] = []
-        for err in raw_errors:
-            pointer = self._format_json_pointer(err.absolute_path)
-            is_bad_version = (
-                isinstance(info, Mapping)
-                and "v" in info
-                and _as_exact_int(info["v"]) != SUPPORTED_VERSION
-                and pointer == "/v"
-            )
-            errors.append(
-                ContractError(
-                    code="unsupported_version" if is_bad_version else "schema_validation_failed",
-                    message=f"{pointer}: {err.message}" if pointer else err.message,
-                    details={
-                        "keyword": err.validator,
-                        "instance_path": pointer,
-                        "schema_path": self._format_json_pointer(err.absolute_schema_path),
-                    },
-                )
-            )
-        return ValidationResult(ok=False, errors=tuple(errors))
+        return self._run_schema_validator(self._stream_info_validator, info)
 
     def validate_record(
         self,

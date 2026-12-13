@@ -1837,3 +1837,102 @@ def test_round2_hardening_leap_seconds_exact_floats_units_types_depth_pointers_a
     unverified_cur = VALIDATOR.validate_stream(b"", after_seq=999999)
     assert unverified_cur.ok is False
     assert unverified_cur.errors[0].code == "unverified_cursor"
+
+
+def test_round3_hardening_cursor_stream_binding_retention_floor_exact_floats_schema_redaction_and_framing(
+    tmp_path: Path,
+) -> None:
+    # 1. Single cursor binds to one stream identity and rejects records from a second store/source
+    store_a = make_order({"source": "amazon", "store_id": "store-a", "seq": 11, "id": "o1", "rev": 1})
+    store_b = make_order({"source": "amazon", "store_id": "store-b", "seq": 12, "id": "o2", "rev": 1})
+    mixed_cur = VALIDATOR.validate_stream(to_jsonl([store_a, store_b]), after_seq=10)
+    assert mixed_cur.ok is False
+    assert mixed_cur.errors[0].code == "store_id_mismatch"
+
+    # 2. min_available_seq enforces retention floor even when after_seq is omitted
+    below_floor = VALIDATOR.validate_stream(
+        to_jsonl([make_order({"seq": 1, "rev": 1})]),
+        stream_info={"v": 1, "source": "amazon", "store_id": "demo", "high_water": 50},
+        min_available_seq=20,
+    )
+    assert below_floor.ok is False
+    assert below_floor.errors[0].code == "seq_below_min_available"
+
+    at_floor = VALIDATOR.validate_stream(
+        to_jsonl([make_order({"seq": 20, "rev": 1})]),
+        stream_info={"v": 1, "source": "amazon", "store_id": "demo", "high_water": 50},
+        min_available_seq=20,
+    )
+    assert at_floor.ok is True, at_floor.errors
+
+    # 3. Exact float canonicalization is consistent for both integral and non-integral floats
+    session_exact = VALIDATOR.create_stream_session()
+    f_01 = make_order({"seq": 1, "rev": 1}, data_overrides={"x": 0.1})
+    d_exact_01 = make_order({"seq": 1, "rev": 1}, data_overrides={"x": Decimal.from_float(0.1)})
+    d_decimal_01 = make_order({"seq": 1, "rev": 1}, data_overrides={"x": Decimal("0.1")})
+    assert session_exact.ingest(f_01).status == "applied"
+    assert session_exact.ingest(d_exact_01).status == "noop"
+    assert session_exact.ingest(d_decimal_01).errors[0].code == "conflicting_seq"
+
+    # 4. Schema errors descend past root oneOf and never echo private/unrelated record values
+    bad_amt = make_order(
+        data_overrides={
+            "private_note": "TOP_SECRET_NEVER_PRINT_ME",
+            "lines": [
+                {
+                    "id": "l1",
+                    "title": "Sample notebook",
+                    "quantity": 1,
+                    "unit_price": {"amount": "1.", "currency": "USD"},
+                }
+            ],
+        }
+    )
+    res_amt = VALIDATOR.validate_record(bad_amt)
+    assert res_amt.ok is False
+    assert res_amt.errors[0].details["instance_path"] == "/data/lines/0/unit_price/amount"
+    assert "TOP_SECRET_NEVER_PRINT_ME" not in res_amt.errors[0].message
+
+    bad_amt_file = tmp_path / "bad-amt.jsonl"
+    bad_amt_file.write_text(to_jsonl([bad_amt]), encoding="utf-8")
+    proc_amt = subprocess.run(
+        [sys.executable, "-m", "amazon_orders.contract.cli", "--stream", str(bad_amt_file)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_amt.returncode == 1
+    assert "/data/lines/0/unit_price/amount" in proc_amt.stderr
+    assert "TOP_SECRET_NEVER_PRINT_ME" not in proc_amt.stderr
+
+    # 5. Public canonical_json rejects cyclic containers cleanly without infinite looping
+    cyclic: list[Any] = []
+    cyclic.append(cyclic)
+    with pytest.raises(ValueError, match="nesting depth"):
+        canonical_json(cyclic)
+
+    # 6. Oversized Python ints and deeply nested unvalidated values return structured errors without ValueError/RecursionError
+    sem_huge = validate_record_semantics({"v": 10**5000})
+    assert sem_huge[0].code == "unsupported_version"
+
+    deep_bad_v: Any = 1
+    for _ in range(2000):
+        deep_bad_v = [deep_bad_v]
+    sem_deep = validate_record_semantics({"v": deep_bad_v})
+    assert sem_deep[0].code == "unsupported_version"
+
+    huge_seq = VALIDATOR.validate_record(make_order({"seq": 10**5000}))
+    assert huge_seq.ok is False
+    assert huge_seq.errors[0].code == "malformed_json"
+
+    # 7. Invalid UTF-8 bytes carry accurate 1-based physical line number; earlier line errors precede partial_final_record
+    bad_utf8 = parse_json_lines_strict(b"{}\n\xff\n")
+    assert bad_utf8.ok is False
+    assert bad_utf8.errors[0].code == "invalid_utf8"
+    assert bad_utf8.errors[0].line == 2
+
+    earlier_bad = parse_json_lines_strict('not json\n{"v":1')
+    assert earlier_bad.ok is False
+    assert earlier_bad.errors[0].code == "malformed_json"
+    assert earlier_bad.errors[0].line == 1

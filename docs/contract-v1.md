@@ -26,7 +26,7 @@ This document defines the version 1 (`v: 1`) public data contract, JSON Schemas,
   - `seq` (minimum `1`) and `rev` (minimum `1`) are safe JSON integers (`<= 9007199254740991`).
   - Optional order-level `merchant` (`{ "name": "..." }`) describes the retailer when known without conflating retailer with `source`.
 - **Timestamps and date precision.**
-  - `observed_at` (on the envelope and on `partial`/`complete` coverage entries) is an RFC 3339 UTC `date-time` ending in uppercase `Z`.
+  - `observed_at` (on the envelope and on `partial`/`complete` coverage entries) is an RFC 3339 UTC `date-time` using uppercase `T` and ending in uppercase `Z`. Valid UTC leap seconds (`23:59:60Z`) are accepted for pinned historical IERS Bulletin C leap-second dates (through `2026-12-31`) and UTC month-end dates thereafter.
   - Event dates (`order.placed`, `charge.date`, `refund.date`) preserve source calendar precision as RFC 3339 `date` (`YYYY-MM-DD`) or `null` when unknown.
 - **Namespaced product IDs (`product_ids`).** Optional/nullable array on order lines with `{ "namespace", "value" }`. `namespace` follows the same identifier pattern as `source` (for example, `amazon.asin`, `gtin`, or merchant-scoped SKU namespaces). `value` is a nonempty string so leading zeros are preserved. Product identifiers do not identify order lines.
 - **Optional extensions (`extensions`).** Optional top-level object keyed by namespace, with JSON object values. Consumers ignore unknown extensions. Producers must never place required core semantics, raw source captures, or private data in `extensions`.
