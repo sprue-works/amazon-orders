@@ -10,17 +10,20 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from types import MappingProxyType
 from typing import Any
 
 import pytest
 
 from amazon_orders.contract import (
     ContractValidationError,
+    MAX_JSON_DEPTH,
     canonical_json,
     create_contract_validator,
     decode_utf8_strict,
     parse_json_lines_strict,
     parse_json_strict,
+    validate_record_semantics,
 )
 import amazon_orders.contract.validator as validator_mod
 
@@ -1730,3 +1733,107 @@ def test_bundled_wheel_schema_fallback_and_force_include_mapping(
     )
     assert res.ok is True, res.errors
     assert res.applied == 3
+
+
+def test_round2_hardening_leap_seconds_exact_floats_units_types_depth_pointers_and_cursors() -> None:
+    # 1. Leap-second date and separator strictness
+    assert VALIDATOR.validate_record(make_order({"observed_at": "2016-12-31T23:59:60Z"})).ok is True
+    assert VALIDATOR.validate_record(make_order({"observed_at": "2015-06-30T23:59:60Z"})).ok is True
+    for bad_leap in (
+        "2016-12-31 23:59:60Z",
+        "2016-12-31t23:59:60Z",
+        "2016-12-31T23:59:60z",
+        "2026-01-15T23:59:60Z",
+        "2026-01-31T23:59:60Z",
+    ):
+        assert VALIDATOR.validate_record(make_order({"observed_at": bad_leap})).ok is False, bad_leap
+
+    # 2. Exact integral float canonicalization (2**63 vs 9223372036854776000)
+    session_flt = VALIDATOR.create_stream_session()
+    rec_f63 = make_order({"seq": 1, "rev": 1}, data_overrides={"big_num": float(2**63)})
+    rec_i63 = make_order({"seq": 1, "rev": 1}, data_overrides={"big_num": 2**63})
+    rec_rounded = make_order({"seq": 1, "rev": 1}, data_overrides={"big_num": 9223372036854776000})
+    assert session_flt.ingest(rec_f63).status == "applied"
+    assert session_flt.ingest(rec_i63).status == "noop"
+    assert session_flt.ingest(rec_rounded).errors[0].code == "conflicting_seq"
+
+    # 3. ISO 4217 active unit/fund/metal codes accepted; sentinels still rejected
+    for unit_code in ("CLF", "BOV", "CHE", "CHW", "COU", "MXV", "USN", "UYI", "UYW", "XUA", "XAU", "XAG"):
+        assert VALIDATOR.validate_record(make_order(data_overrides={"currency": unit_code})).ok is True, unit_code
+    for sentinel in ("XXX", "XTS"):
+        assert VALIDATOR.validate_record(make_order(data_overrides={"currency": sentinel})).errors[0].code == "unknown_currency"
+
+    # 4. Non-JSON Python values and non-string keys rejected before canonicalization; MappingProxyType cloned safely
+    for bad_rec in (
+        make_order(data_overrides={"future": {1, 2}}),
+        make_order(data_overrides={"future": b"raw"}),
+        make_order(data_overrides={"future": (1, 2)}),
+        make_order(data_overrides={"future": {1: "x"}}),
+    ):
+        res_bad = VALIDATOR.validate_record(bad_rec)
+        assert res_bad.ok is False
+        assert res_bad.errors[0].code == "invalid_json_value"
+
+    session_proxy = VALIDATOR.create_stream_session()
+    proxy_rec = make_order({"seq": 1, "rev": 1}, data_overrides={"ro": MappingProxyType({"x": 1})})
+    assert session_proxy.ingest(proxy_rec).status == "applied"
+    assert session_proxy.ingest(proxy_rec).status == "noop"
+
+    # 5. Direct validate_record_semantics handles unvalidated non-string ref values without TypeError
+    sem_errs = validate_record_semantics(
+        {
+            "v": 1,
+            "kind": "order",
+            "data": {
+                "lines": [],
+                "adjustments": [{"type": "x", "amount": {}, "line_id": ["l1"], "delivery_group_id": {"g": 1}}],
+                "totals": [{"scope": "delivery_group", "delivery_group_id": ["g1"], "applied_tender_ids": [["pt1"]]}],
+            },
+        }
+    )
+    assert [e.code for e in sem_errs] == [
+        "unknown_line_ref",
+        "unknown_delivery_group_ref",
+        "unknown_delivery_group_ref",
+        "unknown_planned_tender_ref",
+    ]
+
+    # 6. RFC 6901 root JSON Pointer is "" (empty string), not "/"
+    missing_v = make_order()
+    del missing_v["v"]
+    res_root = VALIDATOR.validate_record(missing_v)
+    assert res_root.ok is False
+    assert res_root.errors[0].details["instance_path"] == ""
+
+    # 7. Exact container nesting depth boundary (128 accepted, 129 rejected for both empty and scalar-containing)
+    def nest(levels: int, leaf: Any) -> Any:
+        val = leaf
+        for _ in range(levels):
+            val = [val]
+        return val
+
+    # Note: top-level array is itself depth 1; nest(127, []) has 128 nested lists, nest(128, 1) has 128 nested lists
+    assert parse_json_strict(json.dumps(nest(MAX_JSON_DEPTH - 1, []))).ok is True
+    assert parse_json_strict(json.dumps(nest(MAX_JSON_DEPTH, 1))).ok is True
+    assert parse_json_strict(json.dumps(nest(MAX_JSON_DEPTH, []))).error.code == "nesting_depth_exceeded"  # type: ignore[union-attr]
+    assert parse_json_strict(json.dumps(nest(MAX_JSON_DEPTH + 1, 1))).error.code == "nesting_depth_exceeded"  # type: ignore[union-attr]
+
+    # 8. Partial final record carries accurate 1-based line number
+    line1 = json.dumps(make_order({"seq": 1, "id": "o1"}))
+    line2 = json.dumps(make_order({"seq": 2, "id": "o2"}))
+    partial = parse_json_lines_strict(f"{line1}\n{line2}")
+    assert partial.ok is False
+    assert partial.errors[0].code == "partial_final_record"
+    assert partial.errors[0].line == 2
+
+    # 9. Inconsistent min_available_seq > high_water + 1 and empty-stream future cursor without stream-info
+    inconsistent = VALIDATOR.validate_stream_info(
+        {"v": 1, "source": "amazon", "store_id": "demo", "high_water": 10},
+        min_available_seq=12,
+    )
+    assert inconsistent.ok is False
+    assert inconsistent.errors[0].code == "invalid_cursor"
+
+    unverified_cur = VALIDATOR.validate_stream(b"", after_seq=999999)
+    assert unverified_cur.ok is False
+    assert unverified_cur.errors[0].code == "unverified_cursor"

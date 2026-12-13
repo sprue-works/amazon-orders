@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-import copy
 from dataclasses import dataclass, field
 import datetime as _dt
 from decimal import Decimal, InvalidOperation
@@ -27,8 +26,41 @@ _REPO_SCHEMA_DIR = Path(__file__).resolve().parents[3] / "schemas"
 _BUNDLED_SCHEMA_DIR = Path(__file__).resolve().with_name("_schemas")
 _RFC3339_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z", re.ASCII)
 _RFC3339_LEAP_SECOND_RE = re.compile(
-    r"\A(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):60(?:\.\d+)?([Zz]|([+-])(\d{2}):(\d{2}))\Z",
+    r"\A(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):60(?:\.\d+)?(Z|([+-])(\d{2}):(\d{2}))\Z",
     re.ASCII,
+)
+# Pinned IERS Bulletin C positive UTC leap-second dates through 2026-12-31.
+_LEAP_SECOND_TABLE_THROUGH = _dt.date(2026, 12, 31)
+_HISTORICAL_UTC_LEAP_SECOND_DATES: frozenset[_dt.date] = frozenset(
+    {
+        _dt.date(1972, 6, 30),
+        _dt.date(1972, 12, 31),
+        _dt.date(1973, 12, 31),
+        _dt.date(1974, 12, 31),
+        _dt.date(1975, 12, 31),
+        _dt.date(1976, 12, 31),
+        _dt.date(1977, 12, 31),
+        _dt.date(1978, 12, 31),
+        _dt.date(1979, 12, 31),
+        _dt.date(1981, 6, 30),
+        _dt.date(1982, 6, 30),
+        _dt.date(1983, 6, 30),
+        _dt.date(1985, 6, 30),
+        _dt.date(1987, 12, 31),
+        _dt.date(1989, 12, 31),
+        _dt.date(1990, 12, 31),
+        _dt.date(1992, 6, 30),
+        _dt.date(1993, 6, 30),
+        _dt.date(1994, 6, 30),
+        _dt.date(1995, 12, 31),
+        _dt.date(1997, 6, 30),
+        _dt.date(1998, 12, 31),
+        _dt.date(2005, 12, 31),
+        _dt.date(2008, 12, 31),
+        _dt.date(2012, 6, 30),
+        _dt.date(2015, 6, 30),
+        _dt.date(2016, 12, 31),
+    }
 )
 
 
@@ -289,16 +321,10 @@ def _unique_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _check_value_safety(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> ContractError | None:
-    """Iteratively reject excessive nesting depth, unpaired UTF-16 surrogates, and non-finite numbers."""
+    """Iteratively reject excessive container depth, non-JSON types/keys, surrogates, and non-finite numbers."""
     stack: list[tuple[Any, int]] = [(value, 0)]
     while stack:
         node, depth = stack.pop()
-        if depth > max_depth:
-            return ContractError(
-                code="nesting_depth_exceeded",
-                message=f"JSON nesting depth exceeds maximum supported limit ({max_depth})",
-                details={"max_depth": max_depth},
-            )
         if isinstance(node, str):
             try:
                 node.encode("utf-8", errors="strict")
@@ -322,22 +348,83 @@ def _check_value_safety(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> Contr
                     message=f"Non-finite numeric value {node!r} is not permitted in JSON",
                 )
         elif isinstance(node, Mapping):
-            next_depth = depth + 1
+            container_depth = depth + 1
+            if container_depth > max_depth:
+                return ContractError(
+                    code="nesting_depth_exceeded",
+                    message=f"JSON nesting depth exceeds maximum supported limit ({max_depth})",
+                    details={"max_depth": max_depth},
+                )
             for k, v in node.items():
-                if isinstance(k, str):
-                    try:
-                        k.encode("utf-8", errors="strict")
-                    except UnicodeEncodeError:
-                        return ContractError(
-                            code="invalid_utf8",
-                            message="JSON object key contains an unpaired UTF-16 surrogate code point",
-                        )
-                stack.append((v, next_depth))
-        elif isinstance(node, (list, tuple)):
-            next_depth = depth + 1
+                if not isinstance(k, str):
+                    return ContractError(
+                        code="invalid_json_value",
+                        message=f"JSON object keys must be strings; got {type(k).__name__}",
+                    )
+                try:
+                    k.encode("utf-8", errors="strict")
+                except UnicodeEncodeError:
+                    return ContractError(
+                        code="invalid_utf8",
+                        message="JSON object key contains an unpaired UTF-16 surrogate code point",
+                    )
+                stack.append((v, container_depth))
+        elif isinstance(node, list):
+            container_depth = depth + 1
+            if container_depth > max_depth:
+                return ContractError(
+                    code="nesting_depth_exceeded",
+                    message=f"JSON nesting depth exceeds maximum supported limit ({max_depth})",
+                    details={"max_depth": max_depth},
+                )
             for item in node:
-                stack.append((item, next_depth))
+                stack.append((item, container_depth))
+        else:
+            return ContractError(
+                code="invalid_json_value",
+                message=f"Unsupported non-JSON value type {type(node).__name__}",
+            )
     return None
+
+
+def _clone_json_value(value: Any) -> Any:
+    """Iteratively build a detached plain-Python copy (dict/list/scalars) of a validated JSON value."""
+    if isinstance(value, Mapping):
+        root: Any = {}
+        stack: list[tuple[Any, Any]] = [(value, root)]
+    elif isinstance(value, list):
+        root = []
+        stack = [(value, root)]
+    else:
+        return value
+
+    while stack:
+        src, dst = stack.pop()
+        if isinstance(src, Mapping):
+            for k, v in src.items():
+                if isinstance(v, Mapping):
+                    child: Any = {}
+                    dst[k] = child
+                    stack.append((v, child))
+                elif isinstance(v, list):
+                    child = []
+                    dst[k] = child
+                    stack.append((v, child))
+                else:
+                    dst[k] = v
+        else:
+            for item in src:
+                if isinstance(item, Mapping):
+                    child = {}
+                    dst.append(child)
+                    stack.append((item, child))
+                elif isinstance(item, list):
+                    child = []
+                    dst.append(child)
+                    stack.append((item, child))
+                else:
+                    dst.append(item)
+    return root
 
 
 def decode_utf8_strict(data: str | bytes | bytearray | memoryview) -> tuple[bool, str | None, ContractError | None]:
@@ -478,12 +565,14 @@ def parse_json_lines_strict(data: str | bytes | bytearray | memoryview) -> JsonL
         return JsonLinesParseResult(ok=True, records=(), errors=())
 
     if not text.endswith("\n"):
+        final_line = text.count("\n") + 1
         return JsonLinesParseResult(
             ok=False,
             errors=(
                 ContractError(
                     code="partial_final_record",
-                    message="JSON Lines stream must terminate every record with LF (\\n)",
+                    message=f"Line {final_line}: JSON Lines stream must terminate every record with LF (\\n)",
+                    details={"line": final_line},
                 ),
             ),
         )
@@ -555,7 +644,7 @@ def _canonical_number(value: int | float | Decimal) -> str:
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(f"Non-finite float {value!r} cannot be serialized to JSON")
-        dec = Decimal(str(value))
+        dec = Decimal(int(value)) if value.is_integer() else Decimal(str(value))
     elif isinstance(value, Decimal):
         if not value.is_finite():
             raise ValueError(f"Non-finite Decimal {value!r} cannot be serialized to JSON")
@@ -620,6 +709,9 @@ def canonical_json(value: Any) -> str:
         elif isinstance(item, Mapping):
             parts.append("{")
             stack.append(("raw", "}"))
+            for k in item:
+                if not isinstance(k, str):
+                    raise TypeError(f"JSON object keys must be strings; got {type(k).__name__}")
             items = sorted(item.items(), key=lambda kv: kv[0])
             for idx in range(len(items) - 1, -1, -1):
                 k, v = items[idx]
@@ -649,7 +741,7 @@ def _is_valid_rfc3339_leap_second(instance: str) -> bool:
         return False
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         return False
-    if tz in ("Z", "z"):
+    if tz == "Z":
         offset_minutes = 0
     else:
         sign = match.group(7)
@@ -668,7 +760,15 @@ def _is_valid_rfc3339_leap_second(instance: str) -> bool:
         ) - _dt.timedelta(minutes=offset_minutes)
     except OverflowError:
         return False
-    return dt_utc.hour == 23 and dt_utc.minute == 59
+    if not (dt_utc.hour == 23 and dt_utc.minute == 59):
+        return False
+    utc_date = dt_utc.date()
+    if utc_date <= _LEAP_SECOND_TABLE_THROUGH:
+        return utc_date in _HISTORICAL_UTC_LEAP_SECOND_DATES
+    try:
+        return (utc_date + _dt.timedelta(days=1)).day == 1
+    except OverflowError:
+        return True
 
 
 def _build_format_checker() -> FormatChecker:
@@ -891,28 +991,33 @@ def validate_record_semantics(
         for i, adj in enumerate(adjustments):
             if not isinstance(adj, Mapping):
                 continue
-            if "line_id" in adj and adj["line_id"] not in line_ids:
-                errors.append(
-                    ContractError(
-                        code="unknown_line_ref",
-                        message=f"adjustments[{i}] references unknown line_id {json.dumps(adj['line_id'])}",
-                        details={"path": f"/data/adjustments/{i}/line_id", "line_id": adj["line_id"]},
+            if "line_id" in adj:
+                adj_lid = adj["line_id"]
+                if not isinstance(adj_lid, str) or adj_lid not in line_ids:
+                    safe_lid = _safe_error_value(adj_lid)
+                    errors.append(
+                        ContractError(
+                            code="unknown_line_ref",
+                            message=f"adjustments[{i}] references unknown line_id {safe_lid!r}",
+                            details={"path": f"/data/adjustments/{i}/line_id", "line_id": safe_lid},
+                        )
                     )
-                )
-            if "delivery_group_id" in adj and adj["delivery_group_id"] not in group_ids:
-                errors.append(
-                    ContractError(
-                        code="unknown_delivery_group_ref",
-                        message=(
-                            f"adjustments[{i}] references unknown delivery_group_id "
-                            f"{json.dumps(adj['delivery_group_id'])}"
-                        ),
-                        details={
-                            "path": f"/data/adjustments/{i}/delivery_group_id",
-                            "delivery_group_id": adj["delivery_group_id"],
-                        },
+            if "delivery_group_id" in adj:
+                adj_gid = adj["delivery_group_id"]
+                if not isinstance(adj_gid, str) or adj_gid not in group_ids:
+                    safe_gid = _safe_error_value(adj_gid)
+                    errors.append(
+                        ContractError(
+                            code="unknown_delivery_group_ref",
+                            message=(
+                                f"adjustments[{i}] references unknown delivery_group_id {safe_gid!r}"
+                            ),
+                            details={
+                                "path": f"/data/adjustments/{i}/delivery_group_id",
+                                "delivery_group_id": safe_gid,
+                            },
+                        )
                     )
-                )
 
     # 6. Same-snapshot references in totals[].
     totals = data.get("totals")
@@ -920,34 +1025,37 @@ def validate_record_semantics(
         for i, tot in enumerate(totals):
             if not isinstance(tot, Mapping):
                 continue
-            if tot.get("scope") == "delivery_group" and tot.get("delivery_group_id") not in group_ids:
-                errors.append(
-                    ContractError(
-                        code="unknown_delivery_group_ref",
-                        message=(
-                            f"totals[{i}] references unknown delivery_group_id "
-                            f"{json.dumps(tot.get('delivery_group_id'))}"
-                        ),
-                        details={
-                            "path": f"/data/totals/{i}/delivery_group_id",
-                            "delivery_group_id": tot.get("delivery_group_id"),
-                        },
+            if tot.get("scope") == "delivery_group":
+                tot_gid = tot.get("delivery_group_id")
+                if not isinstance(tot_gid, str) or tot_gid not in group_ids:
+                    safe_gid = _safe_error_value(tot_gid)
+                    errors.append(
+                        ContractError(
+                            code="unknown_delivery_group_ref",
+                            message=(
+                                f"totals[{i}] references unknown delivery_group_id {safe_gid!r}"
+                            ),
+                            details={
+                                "path": f"/data/totals/{i}/delivery_group_id",
+                                "delivery_group_id": safe_gid,
+                            },
+                        )
                     )
-                )
             applied_ids = tot.get("applied_tender_ids")
             if isinstance(applied_ids, list):
                 for ti, tid in enumerate(applied_ids):
-                    if tid not in planned_tender_ids:
+                    if not isinstance(tid, str) or tid not in planned_tender_ids:
+                        safe_tid = _safe_error_value(tid)
                         errors.append(
                             ContractError(
                                 code="unknown_planned_tender_ref",
                                 message=(
                                     f"totals[{i}].applied_tender_ids[{ti}] references "
-                                    f"unknown planned_tender id {json.dumps(tid)}"
+                                    f"unknown planned_tender id {safe_tid!r}"
                                 ),
                                 details={
                                     "path": f"/data/totals/{i}/applied_tender_ids/{ti}",
-                                    "tender_id": tid,
+                                    "tender_id": safe_tid,
                                 },
                             )
                         )
@@ -1021,6 +1129,17 @@ def _validate_cursor_constraints(
                         f"got {_safe_error_value(min_available_seq)!r}"
                     ),
                     details={"min_available_seq": _safe_error_value(min_available_seq)},
+                )
+            )
+        elif high_water is not None and min_available_seq > high_water + 1:
+            errors.append(
+                ContractError(
+                    code="invalid_cursor",
+                    message=(
+                        f"min_available_seq ({min_available_seq}) exceeds stream "
+                        f"high_water + 1 ({high_water + 1})"
+                    ),
+                    details={"min_available_seq": min_available_seq, "high_water": high_water},
                 )
             )
         else:
@@ -1100,7 +1219,7 @@ class StreamSession:
             )
             if not info_res.ok:
                 raise ContractValidationError(info_res.errors)
-            self._stream_info = copy.deepcopy(dict(stream_info))
+            self._stream_info = _clone_json_value(stream_info)
             self._high_water = _as_exact_int(self._stream_info["high_water"])
         else:
             cursor_errors = _validate_cursor_constraints(
@@ -1308,6 +1427,9 @@ class StreamSession:
                 errors=(err.with_line(line) if line is not None else err,),
             )
 
+        # Prepare detached snapshot before mutating any session state.
+        snapshot = _clone_json_value(record)
+
         # Commit accepted record without prior mutation on rejection.
         if stream is None:
             stream = _StreamState(source=record["source"], store_id=record["store_id"])
@@ -1321,7 +1443,7 @@ class StreamSession:
         entity.by_rev[rev] = (seq, canonical, canonical_without_seq)
         entity.max_rev = rev
         entity.latest_retracted = is_retracted
-        entity.latest_record = copy.deepcopy(dict(record))
+        entity.latest_record = snapshot
         return IngestResult(ok=True, status="applied", errors=())
 
     def inspect_cross_references(self) -> tuple[dict[str, Any], ...]:
@@ -1474,7 +1596,7 @@ class ContractValidator:
     def _format_json_pointer(path_parts: Any) -> str:
         parts = list(path_parts)
         if not parts:
-            return "/"
+            return ""
         escaped = [str(p).replace("~", "~0").replace("/", "~1") for p in parts]
         return "/" + "/".join(escaped)
 
@@ -1510,7 +1632,7 @@ class ContractValidator:
             errors.append(
                 ContractError(
                     code="unsupported_version" if is_bad_version else "schema_validation_failed",
-                    message=f"{pointer}: {err.message}",
+                    message=f"{pointer}: {err.message}" if pointer else err.message,
                     details={
                         "keyword": err.validator,
                         "instance_path": pointer,
@@ -1552,7 +1674,7 @@ class ContractValidator:
             errors.append(
                 ContractError(
                     code="unsupported_version" if is_bad_version else "schema_validation_failed",
-                    message=f"{pointer}: {err.message}",
+                    message=f"{pointer}: {err.message}" if pointer else err.message,
                     details={
                         "keyword": err.validator,
                         "instance_path": pointer,
@@ -1699,14 +1821,10 @@ class ContractValidator:
         if not parsed_stream.ok:
             return StreamValidationResult(ok=False, errors=parsed_stream.errors)
 
-        if (
-            len(parsed_stream.records) == 0
-            and validated_info is None
-            and (expect_source is not None or expect_store_id is not None)
-        ):
-            return StreamValidationResult(
-                ok=False,
-                errors=(
+        if len(parsed_stream.records) == 0 and validated_info is None:
+            empty_errors: list[ContractError] = []
+            if expect_source is not None or expect_store_id is not None:
+                empty_errors.append(
                     ContractError(
                         code="unverified_stream_identity",
                         message=(
@@ -1717,9 +1835,21 @@ class ContractValidator:
                             "expect_source": expect_source,
                             "expect_store_id": expect_store_id,
                         },
-                    ),
-                ),
-            )
+                    )
+                )
+            if after_seq is not None and after_seq > 0:
+                empty_errors.append(
+                    ContractError(
+                        code="unverified_cursor",
+                        message=(
+                            "Cannot verify cursor after_seq > 0 against stream high_water "
+                            "on an empty stream without stream-info metadata"
+                        ),
+                        details={"after_seq": after_seq},
+                    )
+                )
+            if empty_errors:
+                return StreamValidationResult(ok=False, errors=tuple(empty_errors))
 
         session = self.create_stream_session(
             expect_source=expect_source,
