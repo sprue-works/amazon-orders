@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Orders v1 Fixture Suite Manifest",
+  "description": "Index of all language-neutral offline lifecycle fixture cases for the v1 orders contract.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["suite_version", "contract_version", "synthetic_only", "cases"],
+  "properties": {
+    "suite_version": {
+      "const": 1
+    },
+    "contract_version": {
+      "const": 1
+    },
+    "synthetic_only": {
+      "const": true
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 15,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "number",
+          "id",
+          "title",
+          "evidence_status",
+          "phase0_observed",
+          "table_group",
+          "path"
+        ],
+        "properties": {
+          "number": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9]{2}-[a-z0-9-]+$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidence_status": {
+            "enum": ["observed_pattern", "hypothesis", "contract_invariant"]
+          },
+          "phase0_observed": {
+            "type": "boolean"
+          },
+          "table_group": {
+            "enum": [
+              "observed_pattern",
+              "hypothesis",
+              "operational_and_portability",
+              "consumer_review"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^cases/[0-9]{2}-[a-z0-9-]+/case\\.json$"
+          }
+        }
+      }
+    }
+  }
+}

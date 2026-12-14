@@ -1,0 +1,145 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 2,
+  "id": "02-subscription",
+  "title": "Observed pattern • subscription",
+  "evidence_status": "observed_pattern",
+  "phase0_observed": true,
+  "synthetic_only": true,
+  "table_group": "observed_pattern",
+  "description": "Subscribe & Save order with 20.00 subtotal, -2.00 discount, 1.44 tax, 19.44 grand total, and a masked planned payment method before any signed transaction is visible. Emits the order only.",
+  "hypothesis_notes": null,
+  "observations": [
+    {
+      "observation_id": "obs-02-details",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-02",
+      "view": "order_details",
+      "observed_at": "2026-01-15T08:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "order_snapshot",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        1
+      ],
+      "notes": "Subscribe & Save order details with separate discount and tax adjustments and masked tender.",
+      "payload": {
+        "order_ref": "111-0000002-0000002",
+        "subscribe_and_save": true,
+        "subtotal": "20.00",
+        "discount": "-2.00",
+        "tax": "1.44",
+        "grand_total": "19.44",
+        "masked_tender": {
+          "type": "card",
+          "network": "Mastercard",
+          "last4": "2222"
+        }
+      }
+    },
+    {
+      "observation_id": "obs-02-no-tx",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-02",
+      "view": "related_transactions",
+      "observed_at": "2026-01-15T08:05:00Z",
+      "scope": "o1",
+      "completeness": "unknown",
+      "kind": "payment_events",
+      "expected_effect": "noop",
+      "produces_seqs": [],
+      "notes": "No completed or pending signed transaction visible yet; never infer a charge from the grand total.",
+      "payload": {
+        "transactions": []
+      }
+    }
+  ],
+  "streams": [
+    {
+      "name": "primary",
+      "source": "amazon",
+      "store_id": "fix-02",
+      "stream_file": "expected-stream.jsonl",
+      "stream_info_file": "expected-stream-info.json",
+      "expected_applied": 1,
+      "expected_noops": 0,
+      "expected_unresolved_references": []
+    }
+  ],
+  "expected_snapshots_file": "expected-snapshots.json",
+  "assertions": {
+    "must_stay_unknown": [
+      {
+        "id": "no-inferred-charge",
+        "description": "No visible transaction means zero emitted charges; never create a charge from Grand Total.",
+        "stream": "primary",
+        "check": "entity_count",
+        "kind": "charge",
+        "expected_active": 0,
+        "expected_retracted": 0
+      },
+      {
+        "id": "payments-coverage-unknown",
+        "description": "Payment coverage stays unknown when no signed transaction row is observed.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/coverage/payments/state",
+        "expected": "unknown"
+      },
+      {
+        "id": "planned-tender-amount-null",
+        "description": "Masked card method does not populate a planned contribution amount.",
+        "stream": "primary",
+        "check": "field_is_null",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/planned_tenders/0/amount"
+      },
+      {
+        "id": "grand-total-basis-unknown",
+        "description": "Preserve unknown basis rather than inferring basis from the Grand Total display label.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/totals/1/basis",
+        "expected": "unknown"
+      },
+      {
+        "id": "delivery-groups-null",
+        "description": "Unobserved delivery groups stay null.",
+        "stream": "primary",
+        "check": "field_is_null",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/delivery_groups"
+      }
+    ],
+    "sequence_and_replay_checks": [
+      {
+        "id": "replay-subscription-order",
+        "description": "Replaying the subscription order is an idempotent no-op.",
+        "stream": "primary",
+        "check": "exact_replay_noop",
+        "seqs": [
+          1
+        ],
+        "permute_keys": true
+      }
+    ]
+  }
+}

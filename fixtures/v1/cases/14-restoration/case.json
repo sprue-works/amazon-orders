@@ -1,0 +1,284 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 14,
+  "id": "14-restoration",
+  "title": "Restoration",
+  "evidence_status": "contract_invariant",
+  "phase0_observed": false,
+  "synthetic_only": true,
+  "table_group": "consumer_review",
+  "description": "Demonstrates that a sparse observation preserves a known link, explicit correction withdraws it to [], a tombstone (retracted: true, data: null) deactivates the entity, implicit restoration without retracted: false is rejected, and a higher revision with explicit retracted: false restores the same entity ID.",
+  "hypothesis_notes": null,
+  "observations": [
+    {
+      "observation_id": "obs-14-order",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-14",
+      "view": "order_details",
+      "observed_at": "2026-03-17T08:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "order_snapshot",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        1
+      ],
+      "notes": "Order o1 snapshot.",
+      "payload": {
+        "order_id": "o1",
+        "grand_total": "22.00"
+      }
+    },
+    {
+      "observation_id": "obs-14-charge-linked",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-14",
+      "view": "related_transactions",
+      "observed_at": "2026-03-17T09:00:00Z",
+      "scope": "c1",
+      "completeness": "complete",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        2
+      ],
+      "notes": "Initial charge c1 with confirmed order link to o1.",
+      "payload": {
+        "charge_id": "c1",
+        "order_id": "o1"
+      }
+    },
+    {
+      "observation_id": "obs-14-sparse-preserves-link",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-14",
+      "view": "related_transactions",
+      "observed_at": "2026-03-17T10:00:00Z",
+      "scope": "c1",
+      "completeness": "partial",
+      "kind": "sparse_summary",
+      "expected_effect": "noop",
+      "produces_seqs": [],
+      "notes": "Sparse payment summary omits order links; must preserve existing confirmed link to o1.",
+      "payload": {
+        "charge_id": "c1",
+        "amount": "-22.00",
+        "links_observed": false
+      }
+    },
+    {
+      "observation_id": "obs-14-explicit-withdraw",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-14",
+      "view": "related_transactions",
+      "observed_at": "2026-03-18T08:00:00Z",
+      "scope": "c1",
+      "completeness": "complete",
+      "kind": "link_correction",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        3
+      ],
+      "notes": "Explicit corrective observation withdraws the order link (links.orders = []).",
+      "payload": {
+        "charge_id": "c1",
+        "withdrawn_links": [
+          "o1"
+        ]
+      }
+    },
+    {
+      "observation_id": "obs-14-tombstone",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-14",
+      "view": "related_transactions",
+      "observed_at": "2026-03-19T08:00:00Z",
+      "scope": "c1",
+      "completeness": "complete",
+      "kind": "entity_retraction",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        4
+      ],
+      "notes": "Explicit tombstone retracts c1 at rev 3 (retracted: true, data: null).",
+      "payload": {
+        "charge_id": "c1",
+        "retracted": true
+      }
+    },
+    {
+      "observation_id": "obs-14-restore",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-14",
+      "view": "related_transactions",
+      "observed_at": "2026-03-20T08:00:00Z",
+      "scope": "c1",
+      "completeness": "complete",
+      "kind": "entity_restoration",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        5
+      ],
+      "notes": "Higher revision rev 4 restores the same entity c1 with explicit retracted: false and full snapshot.",
+      "payload": {
+        "charge_id": "c1",
+        "retracted": false,
+        "order_id": "o1"
+      }
+    }
+  ],
+  "streams": [
+    {
+      "name": "primary",
+      "source": "amazon",
+      "store_id": "fix-14",
+      "stream_file": "expected-stream.jsonl",
+      "stream_info_file": "expected-stream-info.json",
+      "expected_applied": 5,
+      "expected_noops": 0,
+      "expected_unresolved_references": [],
+      "intermediate_checks": [
+        {
+          "after_seq": 3,
+          "description": "At seq 3, explicit correction withdrew order links to [] (affirmatively empty, not null).",
+          "entity_assertions": [
+            {
+              "id": "seq3-orders-withdrawn-empty",
+              "description": "links.orders is [] after explicit withdrawal.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/orders",
+              "expected": []
+            }
+          ]
+        },
+        {
+          "after_seq": 4,
+          "description": "At seq 4, tombstone deactivated c1 (0 active charges, 1 retracted).",
+          "entity_assertions": [
+            {
+              "id": "seq4-c1-retracted",
+              "description": "Tombstone removes c1 from active entities.",
+              "stream": "primary",
+              "check": "entity_count",
+              "kind": "charge",
+              "expected_active": 0,
+              "expected_retracted": 1
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "expected_snapshots_file": "expected-snapshots.json",
+  "assertions": {
+    "must_stay_unknown": [
+      {
+        "id": "c1-restored-active",
+        "description": "Final state has c1 active at rev 4 with zero retracted charges.",
+        "stream": "primary",
+        "check": "entity_count",
+        "kind": "charge",
+        "expected_active": 1,
+        "expected_retracted": 0
+      },
+      {
+        "id": "restored-explicit-flag",
+        "description": "Restored rev 4 carries explicit retracted: false.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/retracted",
+        "expected": false
+      },
+      {
+        "id": "restored-lines-still-null",
+        "description": "Restored c1 still leaves line links unknown (null).",
+        "stream": "primary",
+        "check": "field_is_null",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/lines"
+      }
+    ],
+    "sequence_and_replay_checks": [
+      {
+        "id": "reject-implicit-restoration",
+        "description": "Omitting retracted: false after a tombstone is rejected as implicit_restoration.",
+        "stream": "primary",
+        "check": "reject_record_after_stream",
+        "base_seqs": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "record": {
+          "v": 1,
+          "source": "amazon",
+          "store_id": "fix-14",
+          "seq": 5,
+          "kind": "charge",
+          "id": "c1",
+          "rev": 4,
+          "source_id": null,
+          "observed_at": "2026-03-20T08:00:00Z",
+          "data": {
+            "status": "completed",
+            "date": "2026-03-17",
+            "amount": {
+              "amount": "-22.00",
+              "currency": "USD"
+            },
+            "tender": {
+              "type": "card",
+              "network": "Visa",
+              "last4": "8444"
+            },
+            "view": "related_transactions",
+            "links": {
+              "orders": [
+                {
+                  "order_id": "o1",
+                  "state": "confirmed",
+                  "basis": "related_transactions",
+                  "amount": null
+                }
+              ],
+              "lines": null,
+              "delivery_groups": null
+            }
+          }
+        },
+        "expected_error_code": "implicit_restoration"
+      },
+      {
+        "id": "replay-restoration-noop",
+        "description": "Replaying tombstone and explicit restoration is a no-op.",
+        "stream": "primary",
+        "check": "exact_replay_noop",
+        "seqs": [
+          4,
+          5
+        ],
+        "permute_keys": true
+      }
+    ]
+  }
+}

@@ -1,0 +1,142 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "synthetic_only": true,
+  "cases": [
+    {
+      "number": 1,
+      "id": "01-delivery-groups",
+      "title": "Observed pattern • delivery groups",
+      "evidence_status": "observed_pattern",
+      "phase0_observed": true,
+      "table_group": "observed_pattern",
+      "path": "cases/01-delivery-groups/case.json"
+    },
+    {
+      "number": 2,
+      "id": "02-subscription",
+      "title": "Observed pattern • subscription",
+      "evidence_status": "observed_pattern",
+      "phase0_observed": true,
+      "table_group": "observed_pattern",
+      "path": "cases/02-subscription/case.json"
+    },
+    {
+      "number": 3,
+      "id": "03-replacement-vs-refund",
+      "title": "Observed pattern • replacement vs refund",
+      "evidence_status": "observed_pattern",
+      "phase0_observed": true,
+      "table_group": "observed_pattern",
+      "path": "cases/03-replacement-vs-refund/case.json"
+    },
+    {
+      "number": 4,
+      "id": "04-ambiguous-twins",
+      "title": "Hypothesis • ambiguous twins",
+      "evidence_status": "hypothesis",
+      "phase0_observed": false,
+      "table_group": "hypothesis",
+      "path": "cases/04-ambiguous-twins/case.json"
+    },
+    {
+      "number": 5,
+      "id": "05-mixed-coverage",
+      "title": "Hypothesis • mixed coverage",
+      "evidence_status": "hypothesis",
+      "phase0_observed": false,
+      "table_group": "hypothesis",
+      "path": "cases/05-mixed-coverage/case.json"
+    },
+    {
+      "number": 6,
+      "id": "06-changing-quantities",
+      "title": "Hypothesis • changing quantities",
+      "evidence_status": "hypothesis",
+      "phase0_observed": false,
+      "table_group": "hypothesis",
+      "path": "cases/06-changing-quantities/case.json"
+    },
+    {
+      "number": 7,
+      "id": "07-recovery",
+      "title": "Recovery",
+      "evidence_status": "contract_invariant",
+      "phase0_observed": false,
+      "table_group": "operational_and_portability",
+      "path": "cases/07-recovery/case.json"
+    },
+    {
+      "number": 8,
+      "id": "08-privacy",
+      "title": "Privacy",
+      "evidence_status": "contract_invariant",
+      "phase0_observed": false,
+      "table_group": "operational_and_portability",
+      "path": "cases/08-privacy/case.json"
+    },
+    {
+      "number": 9,
+      "id": "09-portability",
+      "title": "Portability",
+      "evidence_status": "contract_invariant",
+      "phase0_observed": false,
+      "table_group": "operational_and_portability",
+      "path": "cases/09-portability/case.json"
+    },
+    {
+      "number": 10,
+      "id": "10-sparse-receipt",
+      "title": "Sparse receipt (contract only)",
+      "evidence_status": "contract_invariant",
+      "phase0_observed": false,
+      "table_group": "operational_and_portability",
+      "path": "cases/10-sparse-receipt/case.json"
+    },
+    {
+      "number": 11,
+      "id": "11-late-correction",
+      "title": "Late correction",
+      "evidence_status": "hypothesis",
+      "phase0_observed": false,
+      "table_group": "consumer_review",
+      "path": "cases/11-late-correction/case.json"
+    },
+    {
+      "number": 12,
+      "id": "12-shared-charge",
+      "title": "Shared charge",
+      "evidence_status": "hypothesis",
+      "phase0_observed": false,
+      "table_group": "consumer_review",
+      "path": "cases/12-shared-charge/case.json"
+    },
+    {
+      "number": 13,
+      "id": "13-refund-first",
+      "title": "Refund first",
+      "evidence_status": "hypothesis",
+      "phase0_observed": false,
+      "table_group": "consumer_review",
+      "path": "cases/13-refund-first/case.json"
+    },
+    {
+      "number": 14,
+      "id": "14-restoration",
+      "title": "Restoration",
+      "evidence_status": "contract_invariant",
+      "phase0_observed": false,
+      "table_group": "consumer_review",
+      "path": "cases/14-restoration/case.json"
+    },
+    {
+      "number": 15,
+      "id": "15-empty-replacement-stream",
+      "title": "Empty replacement stream",
+      "evidence_status": "contract_invariant",
+      "phase0_observed": false,
+      "table_group": "consumer_review",
+      "path": "cases/15-empty-replacement-stream/case.json"
+    }
+  ]
+}

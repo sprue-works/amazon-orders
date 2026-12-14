@@ -1,0 +1,159 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 15,
+  "id": "15-empty-replacement-stream",
+  "title": "Empty replacement stream",
+  "evidence_status": "contract_invariant",
+  "phase0_observed": false,
+  "synthetic_only": true,
+  "table_group": "consumer_review",
+  "description": "An empty replacement store (amazon/store-new, high_water: 0) rejects the old expected store_id (store-old) even at sequence 0, and fails closed if stream-info is absent. Explicit bootstrap with store-new succeeds at high_water 0 while an independent producer stream (receipts/receipts-main) continues unchanged.",
+  "hypothesis_notes": null,
+  "observations": [
+    {
+      "observation_id": "obs-15-init-empty-replacement",
+      "stream": "replacement_empty",
+      "source": "amazon",
+      "store_id": "store-new",
+      "view": "store_bootstrap",
+      "observed_at": "2026-03-21T08:00:00Z",
+      "scope": "store-new",
+      "completeness": "complete",
+      "kind": "empty_store_init",
+      "expected_effect": "noop",
+      "produces_seqs": [],
+      "notes": "Fresh empty replacement store initialized with new unique store_id 'store-new' and high_water 0.",
+      "payload": {
+        "replaced_store_id": "store-old",
+        "new_store_id": "store-new",
+        "high_water": 0
+      }
+    },
+    {
+      "observation_id": "obs-15-independent-receipts",
+      "stream": "independent_producer",
+      "source": "receipts",
+      "store_id": "receipts-main",
+      "view": "receipt_manual",
+      "observed_at": "2026-03-21T08:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "order_snapshot",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        1,
+        2
+      ],
+      "notes": "Independent producer stream continues emitting and checkpointing unaffected by amazon's store replacement.",
+      "payload": {
+        "store_id": "receipts-main",
+        "entities": [
+          "o1",
+          "c1"
+        ]
+      }
+    }
+  ],
+  "streams": [
+    {
+      "name": "replacement_empty",
+      "source": "amazon",
+      "store_id": "store-new",
+      "stream_file": "expected-stream-replacement.jsonl",
+      "stream_info_file": "expected-stream-info-replacement.json",
+      "expected_applied": 0,
+      "expected_noops": 0,
+      "expected_unresolved_references": []
+    },
+    {
+      "name": "independent_producer",
+      "source": "receipts",
+      "store_id": "receipts-main",
+      "stream_file": "expected-stream-receipts.jsonl",
+      "stream_info_file": "expected-stream-info-receipts.json",
+      "expected_applied": 2,
+      "expected_noops": 0,
+      "expected_unresolved_references": []
+    }
+  ],
+  "expected_snapshots_file": "expected-snapshots.json",
+  "assertions": {
+    "must_stay_unknown": [
+      {
+        "id": "empty-replacement-zero-orders",
+        "description": "Empty replacement store has zero active orders.",
+        "stream": "replacement_empty",
+        "check": "entity_count",
+        "kind": "order",
+        "expected_active": 0,
+        "expected_retracted": 0
+      },
+      {
+        "id": "independent-producer-unaffected",
+        "description": "Independent receipts producer retains its active order and charge unchanged.",
+        "stream": "independent_producer",
+        "check": "entity_count",
+        "kind": "charge",
+        "expected_active": 1,
+        "expected_retracted": 0
+      },
+      {
+        "id": "independent-producer-line-links-null",
+        "description": "Independent producer charge leaves line links unknown (null).",
+        "stream": "independent_producer",
+        "check": "field_is_null",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/lines"
+      }
+    ],
+    "sequence_and_replay_checks": [
+      {
+        "id": "reject-old-store-id-at-seq-0",
+        "description": "Empty replacement store rejects old expected store_id 'store-old' even at after_seq=0.",
+        "stream": "replacement_empty",
+        "check": "reject_stream_info",
+        "expect_source": "amazon",
+        "expect_store_id": "store-old",
+        "after_seq": 0,
+        "expected_error_code": "store_id_mismatch"
+      },
+      {
+        "id": "reject-unverified-empty-without-stream-info",
+        "description": "Empty stream with expected store_id and no stream-info fails closed as unverified_stream_identity.",
+        "stream": "replacement_empty",
+        "check": "reject_stream_info",
+        "omit_stream_info": true,
+        "expect_source": "amazon",
+        "expect_store_id": "store-old",
+        "after_seq": 0,
+        "expected_error_code": "unverified_stream_identity"
+      },
+      {
+        "id": "bootstrap-new-store-at-seq-0",
+        "description": "Explicitly bootstrapping replacement store 'store-new' at after_seq=0 succeeds with 0 records.",
+        "stream": "replacement_empty",
+        "check": "cursor_resume",
+        "expect_source": "amazon",
+        "expect_store_id": "store-new",
+        "after_seq": 0,
+        "expected_seqs": []
+      },
+      {
+        "id": "independent-producer-resumes-after-1",
+        "description": "Independent producer resumes cleanly after seq 1 while amazon bootstraps.",
+        "stream": "independent_producer",
+        "check": "cursor_resume",
+        "expect_source": "receipts",
+        "expect_store_id": "receipts-main",
+        "after_seq": 1,
+        "expected_seqs": [
+          2
+        ]
+      }
+    ]
+  }
+}

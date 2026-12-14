@@ -1,0 +1,244 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 4,
+  "id": "04-ambiguous-twins",
+  "title": "Hypothesis • ambiguous twins",
+  "evidence_status": "hypothesis",
+  "phase0_observed": false,
+  "synthetic_only": true,
+  "table_group": "hypothesis",
+  "description": "Two identical units totaling 30.00 with 10.00 gift funding and two identical same-day -10.00 card debits captured in one related_transactions view. Replay and a stale order summary do not duplicate or regress facts, and a late +10.00 credit leaves its parent charge unknown.",
+  "hypothesis_notes": "Phase 0 did not observe multiple debits on one order, gift+card splits, or partial refunds; this case encodes the contract hypothesis until real multi-charge captures verify row identity and multiplicity.",
+  "observations": [
+    {
+      "observation_id": "obs-04-details",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-04",
+      "view": "order_details",
+      "observed_at": "2026-02-01T12:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "order_snapshot",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        1
+      ],
+      "notes": "Two identical units (30.00), 10.00 gift card funding, remaining 20.00 on Visa 4444 (card contribution amount not stated).",
+      "payload": {
+        "order_ref": "111-0000004-0000004",
+        "quantity": 2,
+        "unit_price": "15.00",
+        "gift_funding": "10.00",
+        "remaining_due": "20.00"
+      }
+    },
+    {
+      "observation_id": "obs-04-twin-charges",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-04",
+      "view": "related_transactions",
+      "observed_at": "2026-02-02T18:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        2,
+        3
+      ],
+      "notes": "Single capture contains two identical same-day -10.00 card rows; preserve multiplicity as c1 and c2.",
+      "payload": {
+        "capture_id": "cap-twin-1",
+        "rows": [
+          {
+            "row_index": 0,
+            "date": "2026-02-02",
+            "amount": "-10.00",
+            "last4": "4444"
+          },
+          {
+            "row_index": 1,
+            "date": "2026-02-02",
+            "amount": "-10.00",
+            "last4": "4444"
+          }
+        ]
+      }
+    },
+    {
+      "observation_id": "obs-04-reparse-replay",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-04",
+      "view": "related_transactions",
+      "observed_at": "2026-02-03T09:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "payment_events",
+      "expected_effect": "noop",
+      "produces_seqs": [],
+      "notes": "Reparsing the same twin-charge capture must neither collapse c1/c2 nor emit c3/c4.",
+      "payload": {
+        "replayed_capture_id": "cap-twin-1",
+        "row_count": 2
+      }
+    },
+    {
+      "observation_id": "obs-04-stale-summary",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-04",
+      "view": "order_history",
+      "observed_at": "2026-02-01T10:00:00Z",
+      "scope": "o1",
+      "completeness": "partial",
+      "kind": "sparse_summary",
+      "expected_effect": "noop",
+      "produces_seqs": [],
+      "notes": "Stale summary observed earlier than obs-04-details lacks prices and planned tenders; must preserve newer facts.",
+      "payload": {
+        "order_ref": "111-0000004-0000004",
+        "status": "placed",
+        "grand_total": "30.00"
+      }
+    },
+    {
+      "observation_id": "obs-04-late-refund",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-04",
+      "view": "related_transactions",
+      "observed_at": "2026-02-14T11:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        4
+      ],
+      "notes": "Late +10.00 credit linked to o1 with no parent charge evidence between c1 and c2.",
+      "payload": {
+        "rows": [
+          {
+            "date": "2026-02-14",
+            "amount": "10.00",
+            "last4": "4444",
+            "order_ref": "111-0000004-0000004"
+          }
+        ]
+      }
+    }
+  ],
+  "streams": [
+    {
+      "name": "primary",
+      "source": "amazon",
+      "store_id": "fix-04",
+      "stream_file": "expected-stream.jsonl",
+      "stream_info_file": "expected-stream-info.json",
+      "expected_applied": 4,
+      "expected_noops": 0,
+      "expected_unresolved_references": []
+    }
+  ],
+  "expected_snapshots_file": "expected-snapshots.json",
+  "assertions": {
+    "must_stay_unknown": [
+      {
+        "id": "two-twin-charges-survive",
+        "description": "Both identical same-day debits survive as distinct charge entities c1 and c2.",
+        "stream": "primary",
+        "check": "entity_count",
+        "kind": "charge",
+        "expected_active": 2,
+        "expected_retracted": 0
+      },
+      {
+        "id": "one-refund-survives",
+        "description": "Exactly one late +10.00 refund survives.",
+        "stream": "primary",
+        "check": "entity_count",
+        "kind": "refund",
+        "expected_active": 1,
+        "expected_retracted": 0
+      },
+      {
+        "id": "refund-parent-charge-stays-unknown",
+        "description": "Parent charge between identical twin charges c1 and c2 must stay unknown (null).",
+        "stream": "primary",
+        "check": "field_is_null",
+        "target": {
+          "kind": "refund",
+          "id": "r1"
+        },
+        "path": "/data/links/charges"
+      },
+      {
+        "id": "refund-no-confirmed-link-c1",
+        "description": "r1 must have no confirmed link to c1.",
+        "stream": "primary",
+        "check": "no_confirmed_link_to",
+        "target": {
+          "kind": "refund",
+          "id": "r1"
+        },
+        "link_section": "charges",
+        "target_field": "charge_id",
+        "target_value": "c1"
+      },
+      {
+        "id": "refund-no-confirmed-link-c2",
+        "description": "r1 must have no confirmed link to c2.",
+        "stream": "primary",
+        "check": "no_confirmed_link_to",
+        "target": {
+          "kind": "refund",
+          "id": "r1"
+        },
+        "link_section": "charges",
+        "target_field": "charge_id",
+        "target_value": "c2"
+      },
+      {
+        "id": "stale-summary-did-not-regress-status",
+        "description": "Stale summary did not overwrite newer shipped status or planned tenders.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/status",
+        "expected": "shipped"
+      },
+      {
+        "id": "planned-card-amount-stays-null",
+        "description": "Unstated planned card contribution remains null while 10.00 gift funding is recorded.",
+        "stream": "primary",
+        "check": "field_is_null",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/planned_tenders/1/amount"
+      }
+    ],
+    "sequence_and_replay_checks": [
+      {
+        "id": "reparse-twins-noop",
+        "description": "Replaying twin charges and late refund with permuted keys is a no-op with no duplication.",
+        "stream": "primary",
+        "check": "exact_replay_noop",
+        "seqs": [
+          2,
+          3,
+          4
+        ],
+        "permute_keys": true
+      }
+    ]
+  }
+}

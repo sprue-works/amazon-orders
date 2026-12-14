@@ -1,0 +1,213 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 6,
+  "id": "06-changing-quantities",
+  "title": "Hypothesis • changing quantities",
+  "evidence_status": "hypothesis",
+  "phase0_observed": false,
+  "synthetic_only": true,
+  "table_group": "hypothesis",
+  "description": "Splits a repeated ASIN across two distinct lines (proving product IDs do not identify lines), partially cancels one line while preserving ordered quantity, keeps charge-to-line links unresolved, and transitions a pending charge to completed on the same entity rev rather than creating a second debit.",
+  "hypothesis_notes": "Phase 0 did not observe repeated ASINs split across lines, partial cancellations, or pending-to-completed charge transitions; this fixture defines the contract hypothesis for normalizer and consumer behavior.",
+  "observations": [
+    {
+      "observation_id": "obs-06-initial-order",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-06",
+      "view": "order_details",
+      "observed_at": "2026-02-10T09:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "order_snapshot",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        1
+      ],
+      "notes": "Two distinct lines sharing ASIN B000FIX06A (qty 3 and qty 2).",
+      "payload": {
+        "order_ref": "111-0000006-0000006",
+        "lines": [
+          {
+            "id": "l1",
+            "qty": 3
+          },
+          {
+            "id": "l2",
+            "qty": 2
+          }
+        ]
+      }
+    },
+    {
+      "observation_id": "obs-06-pending-charge",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-06",
+      "view": "related_transactions",
+      "observed_at": "2026-02-10T10:00:00Z",
+      "scope": "o1",
+      "completeness": "partial",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        2
+      ],
+      "notes": "Pending authorization of -40.00 before partial cancellation.",
+      "payload": {
+        "tx_id": "TX-FIX06-01",
+        "status": "pending",
+        "amount": "-40.00"
+      }
+    },
+    {
+      "observation_id": "obs-06-partial-cancel",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-06",
+      "view": "order_details",
+      "observed_at": "2026-02-11T14:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "order_snapshot",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        3
+      ],
+      "notes": "1 unit of l1 cancelled; ordered quantity 3 preserved alongside cancelled_quantity 1.",
+      "payload": {
+        "order_ref": "111-0000006-0000006",
+        "l1_cancelled": 1,
+        "grand_total": "32.00"
+      }
+    },
+    {
+      "observation_id": "obs-06-charge-posted",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-06",
+      "view": "related_transactions",
+      "observed_at": "2026-02-12T08:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        4
+      ],
+      "notes": "Pending charge c1 transitions to completed -32.00 at rev 2; never emits a second debit.",
+      "payload": {
+        "tx_id": "TX-FIX06-01",
+        "status": "completed",
+        "amount": "-32.00"
+      }
+    }
+  ],
+  "streams": [
+    {
+      "name": "primary",
+      "source": "amazon",
+      "store_id": "fix-06",
+      "stream_file": "expected-stream.jsonl",
+      "stream_info_file": "expected-stream-info.json",
+      "expected_applied": 4,
+      "expected_noops": 0,
+      "expected_unresolved_references": [],
+      "intermediate_checks": [
+        {
+          "after_seq": 2,
+          "description": "At seq 2, charge c1 is pending at rev 1 (-40.00).",
+          "entity_assertions": [
+            {
+              "id": "pending-at-seq-2",
+              "description": "c1 starts pending before posting.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/status",
+              "expected": "pending"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "expected_snapshots_file": "expected-snapshots.json",
+  "assertions": {
+    "must_stay_unknown": [
+      {
+        "id": "pending-did-not-become-second-charge",
+        "description": "Pending transaction updated in place on c1 rev 2; total active charges is 1, not 2.",
+        "stream": "primary",
+        "check": "entity_count",
+        "kind": "charge",
+        "expected_active": 1,
+        "expected_retracted": 0
+      },
+      {
+        "id": "ordered-qty-preserved",
+        "description": "l1 preserves original ordered quantity 3 alongside cancelled_quantity 1.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/lines/0/quantity",
+        "expected": 3
+      },
+      {
+        "id": "cancelled-qty-recorded",
+        "description": "l1 records cancelled_quantity 1.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/lines/0/cancelled_quantity",
+        "expected": 1
+      },
+      {
+        "id": "repeated-asin-kept-distinct",
+        "description": "Second line l2 keeps its own distinct identity despite sharing ASIN B000FIX06A.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/lines/1/id",
+        "expected": "l2"
+      },
+      {
+        "id": "charge-line-links-unknown",
+        "description": "Charge-to-line relationship stays null across repeated-ASIN lines.",
+        "stream": "primary",
+        "check": "field_is_null",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/lines"
+      }
+    ],
+    "sequence_and_replay_checks": [
+      {
+        "id": "replay-posted-charge",
+        "description": "Replaying posted charge rev 2 is a no-op.",
+        "stream": "primary",
+        "check": "exact_replay_noop",
+        "seqs": [
+          3,
+          4
+        ],
+        "permute_keys": true
+      }
+    ]
+  }
+}
