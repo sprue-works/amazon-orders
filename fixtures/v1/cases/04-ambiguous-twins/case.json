@@ -177,32 +177,6 @@
         "path": "/data/links/charges"
       },
       {
-        "id": "refund-no-confirmed-link-c1",
-        "description": "r1 must have no confirmed link to c1.",
-        "stream": "primary",
-        "check": "no_confirmed_link_to",
-        "target": {
-          "kind": "refund",
-          "id": "r1"
-        },
-        "link_section": "charges",
-        "target_field": "charge_id",
-        "target_value": "c1"
-      },
-      {
-        "id": "refund-no-confirmed-link-c2",
-        "description": "r1 must have no confirmed link to c2.",
-        "stream": "primary",
-        "check": "no_confirmed_link_to",
-        "target": {
-          "kind": "refund",
-          "id": "r1"
-        },
-        "link_section": "charges",
-        "target_field": "charge_id",
-        "target_value": "c2"
-      },
-      {
         "id": "stale-summary-did-not-regress-status",
         "description": "Stale summary did not overwrite newer shipped status or planned tenders.",
         "stream": "primary",

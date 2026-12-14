@@ -222,6 +222,11 @@
       "retracted": [],
       "reconsidered_order_ids": [
         "oA",
+        "oB",
+        "oC"
+      ],
+      "invalidated_order_ids": [
+        "oA",
         "oB"
       ]
     }

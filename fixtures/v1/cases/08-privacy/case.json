@@ -212,7 +212,8 @@
             "amazon": "742 Synthetic Maple Ave, Testville, ZZ 00000 | 4111-1111-1111-4242 | session-token=CANARY_SYNTH_SESS_99887766 | <div class=\"a-box-inner\">CANARY_RAW_HTML_FRAGMENT</div>"
           }
         },
-        "expected_error_code": "schema_validation_failed"
+        "expected_error_code": "schema_validation_failed",
+        "expected_instance_path": "/extensions/amazon"
       },
       {
         "id": "validator-diagnostics-redact-amount-canaries",
@@ -294,7 +295,8 @@
             }
           }
         },
-        "expected_error_code": "schema_validation_failed"
+        "expected_error_code": "schema_validation_failed",
+        "expected_instance_path": "/data/totals/0/value/amount"
       }
     ]
   }

@@ -172,6 +172,18 @@
               },
               "path": "/data/links/orders/0/order_id",
               "expected": "oB"
+            },
+            {
+              "id": "seq5-confirmed-b-state",
+              "description": "c1 rev 2 link to oB is confirmed (not candidate).",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/orders/0/state",
+              "expected": "confirmed"
             }
           ]
         }

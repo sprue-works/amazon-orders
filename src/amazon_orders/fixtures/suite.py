@@ -2,22 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-import datetime as _dt
 from decimal import Decimal
 import json
 from pathlib import Path
 import re
 from typing import Any
 
-from jsonschema import Draft202012Validator, FormatChecker
-from rfc3339_validator import validate_rfc3339
-
 from amazon_orders.contract import (
+    ContractError,
     ContractValidator,
-    StreamSession,
     canonical_json,
+    compile_draft_2020_12_schema,
     create_contract_validator,
     parse_json_lines_strict,
     parse_json_strict,
@@ -26,61 +23,48 @@ from amazon_orders.contract import (
 EXPECTED_CASE_COUNT = 15
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_FIXTURES_DIR = _REPO_ROOT / "fixtures" / "v1"
-_RFC3339_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z", re.ASCII)
+_RFC6901_ARRAY_INDEX_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\Z", re.ASCII)
+_RFC6901_BAD_ESCAPE_RE = re.compile(r"~(?![01])")
 
 
 def default_fixtures_dir() -> Path:
-    """Return the default repository path to the language-neutral v1 fixtures."""
+    """Return the default repository path to the language-neutral v1 fixtures.
+
+    Resolves from a source checkout or editable install; callers using a wheel
+    install should pass `fixtures_dir` explicitly.
+    """
     return _DEFAULT_FIXTURES_DIR
 
 
-def _build_fixture_format_checker() -> FormatChecker:
-    checker = FormatChecker()
-
-    @checker.checks("date", ValueError)
-    def _check_date(instance: Any) -> bool:
-        if not isinstance(instance, str):
-            return True
-        if not _RFC3339_DATE_RE.match(instance):
-            return False
-        _dt.date.fromisoformat(instance)
-        return True
-
-    @checker.checks("date-time", ValueError)
-    def _check_date_time(instance: Any) -> bool:
-        if not isinstance(instance, str):
-            return True
-        if "\n" in instance or "\r" in instance or "T" not in instance:
-            return False
-        return bool(validate_rfc3339(instance))
-
-    return checker
-
-
-def _compile_json_schema(path: Path) -> Draft202012Validator:
+def _compile_json_schema(path: Path) -> Any:
     schema = json.loads(path.read_text(encoding="utf-8"))
-    Draft202012Validator.check_schema(schema)
-    return Draft202012Validator(schema, format_checker=_build_fixture_format_checker())
+    return compile_draft_2020_12_schema(schema)
 
 
 def _resolve_pointer(doc: Any, pointer: str) -> tuple[bool, Any]:
-    """Resolve an RFC 6901 JSON Pointer; returns (exists, value)."""
+    """Resolve an RFC 6901 JSON Pointer; returns (exists, value) or raises ValueError on invalid syntax."""
     if pointer == "":
         return True, doc
     if not pointer.startswith("/"):
-        raise ValueError(f"Invalid JSON pointer {pointer!r}")
+        raise ValueError(f"Invalid JSON pointer {pointer!r}: must start with '/'")
     cur = doc
     for raw_token in pointer[1:].split("/"):
+        if _RFC6901_BAD_ESCAPE_RE.search(raw_token):
+            raise ValueError(
+                f"Invalid RFC 6901 escape in pointer {pointer!r} token {raw_token!r}"
+            )
         token = raw_token.replace("~1", "/").replace("~0", "~")
         if isinstance(cur, Mapping):
             if token not in cur:
                 return False, None
             cur = cur[token]
         elif isinstance(cur, list):
-            if not token.isdigit():
-                return False, None
+            if not _RFC6901_ARRAY_INDEX_RE.fullmatch(token):
+                raise ValueError(
+                    f"Invalid RFC 6901 array index {token!r} in pointer {pointer!r}"
+                )
             idx = int(token)
-            if idx < 0 or idx >= len(cur):
+            if idx >= len(cur):
                 return False, None
             cur = cur[idx]
         else:
@@ -97,6 +81,82 @@ def _reverse_keys(value: Any) -> Any:
     return value
 
 
+def _iter_decoded_strings(value: Any) -> Iterator[str]:
+    """Yield every decoded string key and string value recursively from parsed JSON data."""
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            yield node
+        elif isinstance(node, Mapping):
+            for k, v in node.items():
+                if isinstance(k, str):
+                    yield k
+                stack.append(v)
+        elif isinstance(node, list):
+            stack.extend(node)
+
+
+def _derive_link_reconsideration(
+    records: list[dict[str, Any]],
+    active_map: Mapping[tuple[str, str], dict[str, Any]],
+) -> tuple[set[str], set[str]]:
+    """Return (reconsidered_order_ids, invalidated_order_ids) across link replacements in a stream.
+
+    Per docs/contract-v1.md, when an entity replaces its order links on a higher revision,
+    prior associations are invalidated and consumers must reconsider both old and new targets.
+    """
+    per_entity_revs: dict[tuple[str, str], list[set[str]]] = {}
+    for rec in records:
+        if rec["kind"] not in ("charge", "refund"):
+            continue
+        key = (rec["kind"], rec["id"])
+        if rec.get("retracted") is True:
+            per_entity_revs.setdefault(key, []).append(set())
+        else:
+            orders = rec["data"]["links"].get("orders") or []
+            per_entity_revs.setdefault(key, []).append({lnk["order_id"] for lnk in orders})
+
+    reconsidered: set[str] = set()
+    invalidated: set[str] = set()
+    for entity_key, rev_order_sets in per_entity_revs.items():
+        if len(rev_order_sets) < 2:
+            continue
+        replaced = False
+        all_seen: set[str] = set()
+        for idx, current in enumerate(rev_order_sets):
+            all_seen.update(current)
+            if idx > 0 and current != rev_order_sets[idx - 1]:
+                replaced = True
+        if not replaced:
+            continue
+        reconsidered.update(all_seen)
+        final_rec = active_map.get(entity_key)
+        if final_rec is None:
+            invalidated.update(all_seen)
+        else:
+            final_orders = final_rec["data"]["links"].get("orders") or []
+            final_linked = {lnk["order_id"] for lnk in final_orders}
+            invalidated.update(all_seen - final_linked)
+
+    return reconsidered, invalidated
+
+
+def _matches_expected_error(
+    errors: tuple[ContractError, ...],
+    expected_code: str,
+    expected_instance_path: str | None = None,
+) -> bool:
+    for err in errors:
+        if err.code != expected_code:
+            continue
+        if expected_instance_path is None:
+            return True
+        if err.details.get("instance_path") == expected_instance_path:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class FixtureCase:
     """Loaded language-neutral fixture case."""
@@ -110,7 +170,8 @@ class FixtureCase:
     case_dir: Path
     manifest_entry: dict[str, Any]
     definition: dict[str, Any]
-    expected_snapshots: dict[str, Any]
+    expected_snapshots: dict[str, Any] | None
+    load_errors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -129,7 +190,11 @@ class FixtureSuite:
 
 
 def load_fixture_suite(fixtures_dir: Path | str | None = None) -> FixtureSuite:
-    """Load manifest.json and all fixture cases from disk without network access."""
+    """Load manifest.json and all fixture cases from disk without network access.
+
+    Defer case-level schema/key failures to `FixtureCase.load_errors` / `validate_fixture_case`
+    so `validate_fixture_suite` returns error tuples instead of crashing with KeyError.
+    """
     base_dir = Path(fixtures_dir) if fixtures_dir is not None else default_fixtures_dir()
     manifest_parsed = parse_json_strict((base_dir / "manifest.json").read_text(encoding="utf-8"))
     if not manifest_parsed.ok or not isinstance(manifest_parsed.value, dict):
@@ -137,29 +202,44 @@ def load_fixture_suite(fixtures_dir: Path | str | None = None) -> FixtureSuite:
     manifest = manifest_parsed.value
 
     loaded: list[FixtureCase] = []
-    for entry in manifest["cases"]:
+    for entry in manifest.get("cases", []):
         case_path = base_dir / entry["path"]
+        case_dir = case_path.parent
+        case_load_errors: list[str] = []
+
         case_parsed = parse_json_strict(case_path.read_text(encoding="utf-8"))
         if not case_parsed.ok or not isinstance(case_parsed.value, dict):
-            raise ValueError(f"Invalid case file {case_path}: {case_parsed.error}")
-        definition = case_parsed.value
-        case_dir = case_path.parent
-        snap_path = case_dir / definition["expected_snapshots_file"]
-        snap_parsed = parse_json_strict(snap_path.read_text(encoding="utf-8"))
-        if not snap_parsed.ok or not isinstance(snap_parsed.value, dict):
-            raise ValueError(f"Invalid snapshots file {snap_path}: {snap_parsed.error}")
+            case_load_errors.append(f"Invalid case file {case_path}: {case_parsed.error}")
+            definition: dict[str, Any] = {}
+        else:
+            definition = case_parsed.value
+
+        expected_snapshots: dict[str, Any] | None = None
+        snap_file = definition.get("expected_snapshots_file")
+        if isinstance(snap_file, str) and snap_file:
+            snap_path = case_dir / snap_file
+            if not snap_path.is_file():
+                case_load_errors.append(f"Missing expected snapshots file {snap_path}")
+            else:
+                snap_parsed = parse_json_strict(snap_path.read_text(encoding="utf-8"))
+                if not snap_parsed.ok or not isinstance(snap_parsed.value, dict):
+                    case_load_errors.append(f"Invalid snapshots file {snap_path}: {snap_parsed.error}")
+                else:
+                    expected_snapshots = snap_parsed.value
+
         loaded.append(
             FixtureCase(
-                number=definition["number"],
-                id=definition["id"],
-                title=definition["title"],
-                evidence_status=definition["evidence_status"],
-                phase0_observed=definition["phase0_observed"],
-                table_group=definition["table_group"],
+                number=definition.get("number", entry.get("number", 0)),
+                id=definition.get("id", entry.get("id", case_dir.name)),
+                title=definition.get("title", entry.get("title", "")),
+                evidence_status=definition.get("evidence_status", entry.get("evidence_status", "")),
+                phase0_observed=bool(definition.get("phase0_observed", entry.get("phase0_observed", False))),
+                table_group=definition.get("table_group", entry.get("table_group", "")),
                 case_dir=case_dir,
                 manifest_entry=entry,
                 definition=definition,
-                expected_snapshots=snap_parsed.value,
+                expected_snapshots=expected_snapshots,
+                load_errors=tuple(case_load_errors),
             )
         )
 
@@ -215,7 +295,7 @@ def validate_fixture_manifest(fixtures_dir: Path | str | None = None) -> tuple[s
 def _snapshot_state_from_records(
     records: list[dict[str, Any]],
 ) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
-    """Reconstruct active and retracted entity maps from an ordered list of validated records."""
+    """Reconstruct active and retracted entity maps from an ordered list of applied records."""
     active: dict[tuple[str, str], dict[str, Any]] = {}
     retracted: dict[tuple[str, str], dict[str, Any]] = {}
     for rec in records:
@@ -241,6 +321,8 @@ def _evaluate_assertion(
     retracted_by_stream: Mapping[str, dict[tuple[str, str], dict[str, Any]]],
     case: FixtureCase,
     stream_texts: Mapping[str, tuple[str, str]],
+    parsed_records_by_stream: Mapping[str, list[dict[str, Any]]],
+    stream_info_by_stream: Mapping[str, dict[str, Any]],
 ) -> list[str]:
     """Evaluate one declarative assertion against active/retracted stream state."""
     errors: list[str] = []
@@ -259,11 +341,16 @@ def _evaluate_assertion(
         path = assertion.get("path")
         if not isinstance(target, Mapping) or not isinstance(path, str):
             return [f"Assertion {aid} ({check}): missing target or path"]
+        if check == "field_equals" and "expected" not in assertion:
+            return [f"Assertion {aid} (field_equals): missing 'expected' operand"]
         key = (target["kind"], target["id"])
         rec = active.get(key)
         if rec is None:
             return [f"Assertion {aid}: target entity {key} is not active in stream {stream_name!r}"]
-        exists, val = _resolve_pointer(rec, path)
+        try:
+            exists, val = _resolve_pointer(rec, path)
+        except ValueError as exc:
+            return [f"Assertion {aid}: {exc}"]
         if check == "field_is_null":
             if not exists or val is not None:
                 errors.append(
@@ -275,7 +362,7 @@ def _evaluate_assertion(
                     f"Assertion {aid}: expected {key} {path} to be absent; got {val!r}"
                 )
         elif check == "field_equals":
-            expected = assertion.get("expected")
+            expected = assertion["expected"]
             if not exists or canonical_json(val) != canonical_json(expected):
                 errors.append(
                     f"Assertion {aid}: expected {key} {path} == {expected!r}; got exists={exists}, value={val!r}"
@@ -285,6 +372,8 @@ def _evaluate_assertion(
     if check == "entity_count":
         kind = assertion.get("kind")
         exp_active = assertion.get("expected_active")
+        if not isinstance(kind, str) or not isinstance(exp_active, int):
+            return [f"Assertion {aid} (entity_count): missing kind or expected_active"]
         exp_retracted = assertion.get("expected_retracted", 0)
         act_count = sum(1 for k, _ in active if k == kind)
         ret_count = sum(1 for k, _ in retracted if k == kind)
@@ -305,25 +394,32 @@ def _evaluate_assertion(
         if rec is None:
             return [f"Assertion {aid}: target entity {key} is not active in stream {stream_name!r}"]
         links = rec["data"]["links"].get(section)
+        if not isinstance(links, list):
+            return [
+                f"Assertion {aid} ({check}): {key} links.{section} must be a list "
+                f"(got {type(links).__name__}; use field_is_null for unknown sections)"
+            ]
         if check in ("no_link_to", "no_confirmed_link_to"):
-            target_field = assertion["target_field"]
-            target_value = assertion["target_value"]
-            if isinstance(links, list):
-                for lnk in links:
-                    if lnk.get(target_field) == target_value:
-                        if check == "no_link_to" or lnk.get("state") == "confirmed":
-                            errors.append(
-                                f"Assertion {aid}: {key} unexpectedly links to {target_field}={target_value!r} "
-                                f"(state={lnk.get('state')!r})"
-                            )
+            target_field = assertion.get("target_field")
+            target_value = assertion.get("target_value")
+            if not isinstance(target_field, str) or not isinstance(target_value, str):
+                return [f"Assertion {aid} ({check}): missing target_field or target_value"]
+            for lnk in links:
+                if lnk.get(target_field) == target_value:
+                    if check == "no_link_to" or lnk.get("state") == "confirmed":
+                        errors.append(
+                            f"Assertion {aid}: {key} unexpectedly links to {target_field}={target_value!r} "
+                            f"(state={lnk.get('state')!r})"
+                        )
         elif check == "link_count":
             state_filter = assertion.get("state", "any")
-            exp_count = assertion["expected_count"]
-            actual_list = links if isinstance(links, list) else []
+            exp_count = assertion.get("expected_count")
+            if not isinstance(exp_count, int):
+                return [f"Assertion {aid} (link_count): missing expected_count"]
             if state_filter == "any":
-                matched = len(actual_list)
+                matched = len(links)
             else:
-                matched = sum(1 for lnk in actual_list if lnk.get("state") == state_filter)
+                matched = sum(1 for lnk in links if lnk.get("state") == state_filter)
             if matched != exp_count:
                 errors.append(
                     f"Assertion {aid}: {key} links.{section} (state={state_filter}) expected {exp_count}; got {matched}"
@@ -361,11 +457,22 @@ def _evaluate_assertion(
                 f"Assertion {aid}: remaining_due currency {rem_tot['value']['currency']!r} != gross currency {gross_ccy!r}"
             )
         applied_ids = rem_tot.get("applied_tender_ids")
+        expected_applied_ids = assertion["expected_applied_tender_ids"]
         if not isinstance(applied_ids, list) or len(applied_ids) != len(set(applied_ids)):
             errors.append(
                 f"Assertion {aid}: applied_tender_ids must be a list of unique tender IDs; got {applied_ids!r}"
             )
         else:
+            if applied_ids != expected_applied_ids:
+                errors.append(
+                    f"Assertion {aid}: applied_tender_ids {applied_ids!r} != expected {expected_applied_ids!r}"
+                )
+            expected_amounts = assertion.get("expected_applied_tender_amounts")
+            if expected_amounts is not None and set(expected_amounts.keys()) != set(expected_applied_ids):
+                errors.append(
+                    f"Assertion {aid}: expected_applied_tender_amounts keys {sorted(expected_amounts.keys())} "
+                    f"!= expected_applied_tender_ids {sorted(expected_applied_ids)}"
+                )
             applied_sum = Decimal("0")
             for tid in applied_ids:
                 pt = planned_by_id.get(tid)
@@ -379,7 +486,14 @@ def _evaluate_assertion(
                             f"Assertion {aid}: applied tender {tid!r} currency "
                             f"{pt['amount']['currency']!r} != gross currency {gross_ccy!r}"
                         )
-                    applied_sum += Decimal(pt["amount"]["amount"])
+                    pt_amt = Decimal(pt["amount"]["amount"])
+                    if expected_amounts is not None and tid in expected_amounts:
+                        exp_tid_amt = Decimal(expected_amounts[tid])
+                        if pt_amt != exp_tid_amt:
+                            errors.append(
+                                f"Assertion {aid}: applied tender {tid!r} amount {pt_amt} != expected {exp_tid_amt}"
+                            )
+                    applied_sum += pt_amt
             exp_gross = Decimal(assertion["expected_gross"])
             exp_applied = Decimal(assertion["expected_applied_tenders_sum"])
             exp_rem = Decimal(assertion["expected_remaining_due"])
@@ -415,7 +529,7 @@ def _evaluate_assertion(
         if not isinstance(canaries, Mapping):
             return [f"Assertion {aid}: case lacks privacy_canaries section"]
         forbidden = canaries["forbidden_substrings"]
-        # Verify raw samples actually contain the canaries (prevents vacuous test!).
+        # Verify raw samples actually contain every canary (prevents vacuous test).
         raw_blob = "\n".join(s["raw_text"] for s in canaries["raw_capture_samples"])
         for token in forbidden:
             if token not in raw_blob:
@@ -423,20 +537,34 @@ def _evaluate_assertion(
                     f"Assertion {aid}: canary {token!r} is missing from raw_capture_samples (vacuous check)"
                 )
 
-        sanitized_surfaces: list[tuple[str, str]] = [
-            ("observations", json.dumps(case.definition["observations"], ensure_ascii=False)),
-            ("expected_snapshots", json.dumps(case.expected_snapshots, ensure_ascii=False)),
+        # Scan BOTH decoded JSON keys/string values (catches \" and \uXXXX escapes and handles Decimal)
+        # AND raw wire text for streams and stream-info.
+        decoded_surfaces: list[tuple[str, Any]] = [
+            ("observations", case.definition["observations"]),
+            ("expected_snapshots", case.expected_snapshots),
         ]
-        for s_name, (jsonl_text, info_text) in stream_texts.items():
-            sanitized_surfaces.append((f"stream:{s_name}", jsonl_text))
-            sanitized_surfaces.append((f"stream_info:{s_name}", info_text))
+        for s_name, recs in parsed_records_by_stream.items():
+            decoded_surfaces.append((f"stream:{s_name}", recs))
+        for s_name, info_obj in stream_info_by_stream.items():
+            decoded_surfaces.append((f"stream_info:{s_name}", info_obj))
 
-        for surface_name, text in sanitized_surfaces:
-            for token in forbidden:
-                if token in text:
-                    errors.append(
-                        f"Assertion {aid}: privacy canary {token!r} leaked into {surface_name}"
-                    )
+        for surface_name, obj in decoded_surfaces:
+            leaked_tokens: set[str] = set()
+            for decoded_str in _iter_decoded_strings(obj):
+                for token in forbidden:
+                    if token in decoded_str and token not in leaked_tokens:
+                        leaked_tokens.add(token)
+                        errors.append(
+                            f"Assertion {aid}: privacy canary {token!r} leaked into {surface_name}"
+                        )
+
+        for s_name, (jsonl_text, info_text) in stream_texts.items():
+            for surface_name, text in ((f"stream_raw:{s_name}", jsonl_text), (f"stream_info_raw:{s_name}", info_text)):
+                for token in forbidden:
+                    if token in text:
+                        errors.append(
+                            f"Assertion {aid}: privacy canary {token!r} leaked into {surface_name}"
+                        )
         return errors
 
     return [f"Assertion {aid}: unsupported check {check!r}"]
@@ -452,9 +580,9 @@ def validate_fixture_case(
     contract = validator or create_contract_validator()
     root = repo_root or _REPO_ROOT
     fixtures_dir = case.case_dir.parents[1]
-    errors: list[str] = []
+    errors: list[str] = list(case.load_errors)
 
-    # 1. Validate case.json against fixture-case.schema.json with format assertions.
+    # 1. Validate case.json against fixture-case.schema.json with ECMA + RFC 3339 format assertions.
     case_schema = _compile_json_schema(fixtures_dir / "fixture-case.schema.json")
     for err in case_schema.iter_errors(case.definition):
         errors.append(f"{case.id}: case.json schema error at {list(err.absolute_path)}: {err.message}")
@@ -477,7 +605,9 @@ def validate_fixture_case(
         stream_specs[s_name] = spec
     if errors:
         return tuple(errors)
+
     parsed_records_by_stream: dict[str, list[dict[str, Any]]] = {}
+    applied_records_by_stream: dict[str, list[dict[str, Any]]] = {}
     stream_info_by_stream: dict[str, dict[str, Any]] = {}
     stream_bytes_by_stream: dict[str, tuple[bytes, bytes]] = {}
     stream_texts: dict[str, tuple[str, str]] = {}
@@ -553,13 +683,13 @@ def validate_fixture_case(
         assert info_parsed.ok and isinstance(info_parsed.value, dict)
         stream_info_by_stream[s_name] = info_parsed.value
 
-        expected_hw = records[-1]["seq"] if records else 0
+        expected_hw = max((r["seq"] for r in records), default=0)
         if info_parsed.value["high_water"] != expected_hw:
             errors.append(
                 f"{case.id}/{s_name}: stream-info high_water={info_parsed.value['high_water']} != {expected_hw}"
             )
 
-        # Step-by-step replay with intermediate checks.
+        # Step-by-step replay with intermediate checks (handles contract-valid no-ops cleanly).
         intermediate_by_seq: dict[int, dict[str, Any]] = {}
         for ic in spec.get("intermediate_checks", []):
             seq_key = ic["after_seq"]
@@ -573,18 +703,30 @@ def validate_fixture_case(
             expect_store_id=spec["store_id"],
             stream_info=info_parsed.value,
         )
-        ingested_so_far: list[dict[str, Any]] = []
+        applied_so_far: list[dict[str, Any]] = []
         seen_intermediate: set[int] = set()
+        step_applied = 0
+        step_noops = 0
         for idx, rec in enumerate(records, start=1):
             ing = session.ingest(rec, line=idx)
-            if not ing.ok or ing.status != "applied":
+            if not ing.ok:
                 errors.append(
                     f"{case.id}/{s_name}: step replay failed at seq={rec['seq']}: {ing.errors}"
                 )
                 break
-            ingested_so_far.append(rec)
+            if ing.status == "applied":
+                step_applied += 1
+                applied_so_far.append(rec)
+            elif ing.status == "noop":
+                step_noops += 1
+            else:
+                errors.append(
+                    f"{case.id}/{s_name}: unexpected ingest status {ing.status!r} at seq={rec['seq']}"
+                )
+                break
+
             ic = intermediate_by_seq.get(rec["seq"])
-            if ic is not None:
+            if ic is not None and ing.status == "applied":
                 seen_intermediate.add(rec["seq"])
                 if "expected_unresolved_references" in ic:
                     actual_unres = list(session.inspect_cross_references())
@@ -594,7 +736,7 @@ def validate_fixture_case(
                             f"unresolved={actual_unres} != expected={ic['expected_unresolved_references']}"
                         )
                 if "entity_assertions" in ic:
-                    cur_active, cur_retracted = _snapshot_state_from_records(ingested_so_far)
+                    cur_active, cur_retracted = _snapshot_state_from_records(applied_so_far)
                     for sub_assert in ic["entity_assertions"]:
                         errors.extend(
                             _evaluate_assertion(
@@ -603,14 +745,23 @@ def validate_fixture_case(
                                 retracted_by_stream={s_name: cur_retracted},
                                 case=case,
                                 stream_texts=stream_texts,
+                                parsed_records_by_stream={s_name: applied_so_far},
+                                stream_info_by_stream={s_name: info_parsed.value},
                             )
                         )
+
+        if step_applied != spec["expected_applied"] or step_noops != spec["expected_noops"]:
+            errors.append(
+                f"{case.id}/{s_name}: step replay counts applied={step_applied}, noops={step_noops} "
+                f"!= expected applied={spec['expected_applied']}, noops={spec['expected_noops']}"
+            )
 
         missing_ic = sorted(set(intermediate_by_seq) - seen_intermediate)
         if missing_ic:
             errors.append(f"{case.id}/{s_name}: intermediate_checks never reached seqs {missing_ic}")
 
-        active_map, retracted_map = _snapshot_state_from_records(records)
+        active_map, retracted_map = _snapshot_state_from_records(applied_so_far)
+        applied_records_by_stream[s_name] = applied_so_far
         active_by_stream[s_name] = active_map
         retracted_by_stream[s_name] = retracted_map
 
@@ -653,107 +804,99 @@ def validate_fixture_case(
                 f"!= actual stream seqs {actual_seqs}"
             )
 
-    # 5. Validate expected-snapshots.json against reconstructed final snapshots.
-    snap_streams = case.expected_snapshots.get("streams")
-    if not isinstance(snap_streams, Mapping):
-        errors.append(f"{case.id}: expected-snapshots.json must contain a 'streams' object")
+    # 5. Validate expected-snapshots.json against expected-snapshots.schema.json and reconstructed state.
+    if case.expected_snapshots is None:
+        errors.append(f"{case.id}: expected-snapshots.json was not loaded")
     else:
-        if set(snap_streams.keys()) != set(stream_specs.keys()):
-            errors.append(
-                f"{case.id}: expected-snapshots.json stream keys {sorted(snap_streams.keys())} "
-                f"!= case streams {sorted(stream_specs.keys())}"
-            )
-        for s_name, spec in stream_specs.items():
-            if s_name not in snap_streams:
-                continue
-            snap_doc = snap_streams[s_name]
-            expected_hw = stream_info_by_stream[s_name]["high_water"]
-            if snap_doc.get("source") != spec["source"] or snap_doc.get("store_id") != spec["store_id"]:
-                errors.append(f"{case.id}/{s_name}: snapshot stream identity mismatch")
-            if snap_doc.get("high_water") != expected_hw:
+        snap_schema = _compile_json_schema(fixtures_dir / "expected-snapshots.schema.json")
+        snap_schema_errors = [
+            f"{case.id}: expected-snapshots.json schema error at {list(err.absolute_path)}: {err.message}"
+            for err in snap_schema.iter_errors(case.expected_snapshots)
+        ]
+        if snap_schema_errors:
+            errors.extend(snap_schema_errors)
+        else:
+            snap_streams = case.expected_snapshots["streams"]
+            if set(snap_streams.keys()) != set(stream_specs.keys()):
                 errors.append(
-                    f"{case.id}/{s_name}: snapshot high_water={snap_doc.get('high_water')} != {expected_hw}"
+                    f"{case.id}: expected-snapshots.json stream keys {sorted(snap_streams.keys())} "
+                    f"!= case streams {sorted(stream_specs.keys())}"
                 )
-            exp_active_list = snap_doc.get("active", [])
-            if not isinstance(exp_active_list, list):
-                errors.append(f"{case.id}/{s_name}: expected-snapshots active must be a list")
-                continue
-            # Validate each expected snapshot record against the v1 contract too.
-            exp_active_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-            valid_active_records = True
-            for exp_rec in exp_active_list:
-                r_res = contract.validate_record(exp_rec)
-                if not r_res.ok:
-                    valid_active_records = False
-                    errors.append(
-                        f"{case.id}/{s_name}: expected snapshot record failed v1 contract: {r_res.errors}"
-                    )
+            for s_name, spec in stream_specs.items():
+                if s_name not in snap_streams:
                     continue
-                assert isinstance(exp_rec, Mapping)
-                key = (exp_rec["kind"], exp_rec["id"])
-                if key in exp_active_by_key:
-                    errors.append(f"{case.id}/{s_name}: duplicate (kind, id) {key} in expected-snapshots active")
-                exp_active_by_key[key] = dict(exp_rec)
-            if valid_active_records:
-                if set(exp_active_by_key.keys()) != set(active_by_stream[s_name].keys()):
+                snap_doc = snap_streams[s_name]
+                expected_hw = stream_info_by_stream[s_name]["high_water"]
+                if snap_doc["source"] != spec["source"] or snap_doc["store_id"] != spec["store_id"]:
+                    errors.append(f"{case.id}/{s_name}: snapshot stream identity mismatch")
+                if snap_doc["high_water"] != expected_hw:
                     errors.append(
-                        f"{case.id}/{s_name}: expected active keys {sorted(exp_active_by_key.keys())} "
-                        f"!= actual {sorted(active_by_stream[s_name].keys())}"
+                        f"{case.id}/{s_name}: snapshot high_water={snap_doc['high_water']} != {expected_hw}"
                     )
-                else:
-                    for k, actual_rec in active_by_stream[s_name].items():
-                        if canonical_json(exp_active_by_key[k]) != canonical_json(actual_rec):
-                            errors.append(
-                                f"{case.id}/{s_name}: expected snapshot for {k} differs from replayed final record"
-                            )
-            exp_retracted_list = sorted(
-                snap_doc.get("retracted", []),
-                key=lambda item: (item["kind"], item["id"]),
-            )
-            actual_retracted_list = [
-                retracted_by_stream[s_name][k] for k in sorted(retracted_by_stream[s_name].keys())
-            ]
-            if canonical_json(exp_retracted_list) != canonical_json(actual_retracted_list):
-                errors.append(
-                    f"{case.id}/{s_name}: expected retracted {exp_retracted_list} != actual {actual_retracted_list}"
-                )
-            if "reconsidered_order_ids" in snap_doc:
-                raw_reconsidered = snap_doc["reconsidered_order_ids"]
-                if (
-                    not isinstance(raw_reconsidered, list)
-                    or not all(isinstance(item, str) for item in raw_reconsidered)
-                    or len(raw_reconsidered) != len(set(raw_reconsidered))
-                ):
-                    errors.append(
-                        f"{case.id}/{s_name}: reconsidered_order_ids must be a list of unique strings; "
-                        f"got {raw_reconsidered!r}"
-                    )
-                else:
-                    # Verify reconsidered_order_ids equals order IDs previously linked on an entity
-                    # that are no longer linked on that entity's final active revision.
-                    records = parsed_records_by_stream[s_name]
-                    historical_links: dict[tuple[str, str], set[str]] = {}
-                    for rec in records:
-                        if rec.get("retracted") is True or rec["kind"] not in ("charge", "refund"):
-                            continue
-                        orders = rec["data"]["links"].get("orders") or []
-                        historical_links.setdefault((rec["kind"], rec["id"]), set()).update(
-                            lnk["order_id"] for lnk in orders
-                        )
-                    derived_reconsidered: set[str] = set()
-                    for entity_key, all_linked in historical_links.items():
-                        final_rec = active_by_stream[s_name].get(entity_key)
-                        if final_rec is None:
-                            derived_reconsidered.update(all_linked)
-                        else:
-                            final_orders = final_rec["data"]["links"].get("orders") or []
-                            final_linked = {lnk["order_id"] for lnk in final_orders}
-                            derived_reconsidered.update(all_linked - final_linked)
-                    expected_reconsidered = sorted(raw_reconsidered)
-                    if expected_reconsidered != sorted(derived_reconsidered):
+                exp_active_list = snap_doc["active"]
+                exp_active_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+                valid_active_records = True
+                for exp_rec in exp_active_list:
+                    r_res = contract.validate_record(exp_rec)
+                    if not r_res.ok:
+                        valid_active_records = False
                         errors.append(
-                            f"{case.id}/{s_name}: expected reconsidered_order_ids={expected_reconsidered} "
+                            f"{case.id}/{s_name}: expected snapshot record failed v1 contract: {r_res.errors}"
+                        )
+                        continue
+                    key = (exp_rec["kind"], exp_rec["id"])
+                    if key in exp_active_by_key:
+                        errors.append(f"{case.id}/{s_name}: duplicate (kind, id) {key} in expected-snapshots active")
+                    exp_active_by_key[key] = dict(exp_rec)
+                if valid_active_records:
+                    if set(exp_active_by_key.keys()) != set(active_by_stream[s_name].keys()):
+                        errors.append(
+                            f"{case.id}/{s_name}: expected active keys {sorted(exp_active_by_key.keys())} "
+                            f"!= actual {sorted(active_by_stream[s_name].keys())}"
+                        )
+                    else:
+                        for k, actual_rec in active_by_stream[s_name].items():
+                            if canonical_json(exp_active_by_key[k]) != canonical_json(actual_rec):
+                                errors.append(
+                                    f"{case.id}/{s_name}: expected snapshot for {k} differs from replayed final record"
+                                )
+                exp_retracted_list = sorted(
+                    snap_doc["retracted"],
+                    key=lambda item: (item["kind"], item["id"]),
+                )
+                actual_retracted_list = [
+                    retracted_by_stream[s_name][k] for k in sorted(retracted_by_stream[s_name].keys())
+                ]
+                if canonical_json(exp_retracted_list) != canonical_json(actual_retracted_list):
+                    errors.append(
+                        f"{case.id}/{s_name}: expected retracted {exp_retracted_list} != actual {actual_retracted_list}"
+                    )
+
+                derived_reconsidered, derived_invalidated = _derive_link_reconsideration(
+                    applied_records_by_stream[s_name],
+                    active_by_stream[s_name],
+                )
+                if derived_reconsidered or "reconsidered_order_ids" in snap_doc:
+                    if "reconsidered_order_ids" not in snap_doc:
+                        errors.append(
+                            f"{case.id}/{s_name}: stream replaced order links across revisions; "
+                            f"expected-snapshots.json must declare reconsidered_order_ids={sorted(derived_reconsidered)}"
+                        )
+                    elif sorted(snap_doc["reconsidered_order_ids"]) != sorted(derived_reconsidered):
+                        errors.append(
+                            f"{case.id}/{s_name}: expected reconsidered_order_ids={sorted(snap_doc['reconsidered_order_ids'])} "
                             f"!= derived={sorted(derived_reconsidered)}"
+                        )
+                if derived_invalidated or "invalidated_order_ids" in snap_doc:
+                    if "invalidated_order_ids" not in snap_doc:
+                        errors.append(
+                            f"{case.id}/{s_name}: stream invalidated prior order links; "
+                            f"expected-snapshots.json must declare invalidated_order_ids={sorted(derived_invalidated)}"
+                        )
+                    elif sorted(snap_doc["invalidated_order_ids"]) != sorted(derived_invalidated):
+                        errors.append(
+                            f"{case.id}/{s_name}: expected invalidated_order_ids={sorted(snap_doc['invalidated_order_ids'])} "
+                            f"!= derived={sorted(derived_invalidated)}"
                         )
 
     # 6. Evaluate every must_stay_unknown / invariant assertion.
@@ -765,6 +908,8 @@ def validate_fixture_case(
                 retracted_by_stream=retracted_by_stream,
                 case=case,
                 stream_texts=stream_texts,
+                parsed_records_by_stream=parsed_records_by_stream,
+                stream_info_by_stream=stream_info_by_stream,
             )
         )
 
@@ -779,6 +924,7 @@ def validate_fixture_case(
             "checkpoint_convergence",
             "reject_record_after_stream",
             "reject_stream_info",
+            "privacy_diagnostic_redaction",
         ):
             s_name_check = chk.get("stream")
             if not isinstance(s_name_check, str) or s_name_check not in stream_specs:
@@ -827,9 +973,7 @@ def validate_fixture_case(
                     f"{case.id}/{cid}: cursor after_seq={after_seq} produced seqs {actual_seqs} "
                     f"!= expected {chk['expected_seqs']}"
                 )
-            sliced_jsonl = (
-                "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in sliced)
-            ).encode("utf-8")
+            sliced_jsonl = "".join(canonical_json(r) + "\n" for r in sliced).encode("utf-8")
             res = contract.validate_stream(
                 sliced_jsonl,
                 stream_info=stream_info_by_stream[s_name],
@@ -850,6 +994,8 @@ def validate_fixture_case(
             spec = stream_specs[s_name]
             records = parsed_records_by_stream[s_name]
             by_seq = {r["seq"]: r for r in records}
+            all_stream_seqs = set(by_seq.keys())
+            hw = stream_info_by_stream[s_name]["high_water"]
             expected_final_active = canonical_json(
                 [active_by_stream[s_name][k] for k in sorted(active_by_stream[s_name].keys())]
             )
@@ -867,6 +1013,11 @@ def validate_fixture_case(
                 seen_seqs: set[int] = set()
                 for batch in reader["batches"]:
                     batch_after = batch.get("after_seq")
+                    if batch_after is not None and batch_after > hw:
+                        errors.append(
+                            f"{case.id}/{cid}: reader {reader['name']!r} batch after_seq={batch_after} > high_water={hw}"
+                        )
+                    prev_in_batch: int | None = None
                     for seq in batch["seqs"]:
                         if seq not in by_seq:
                             errors.append(
@@ -877,6 +1028,11 @@ def validate_fixture_case(
                             errors.append(
                                 f"{case.id}/{cid}: reader {reader['name']!r} batch seq={seq} <= after_seq={batch_after}"
                             )
+                        if prev_in_batch is not None and seq <= prev_in_batch:
+                            errors.append(
+                                f"{case.id}/{cid}: reader {reader['name']!r} batch seqs are not strictly increasing"
+                            )
+                        prev_in_batch = seq
                         rec = by_seq[seq]
                         ing = session.ingest(rec)
                         if not ing.ok:
@@ -897,6 +1053,11 @@ def validate_fixture_case(
                                 )
                             seen_seqs.add(seq)
                             reconstructed.append(rec)
+                if seen_seqs != all_stream_seqs:
+                    missing_seqs = sorted(all_stream_seqs - seen_seqs)
+                    errors.append(
+                        f"{case.id}/{cid}: reader {reader['name']!r} missed published sequences {missing_seqs}"
+                    )
                 r_active, r_retracted = _snapshot_state_from_records(reconstructed)
                 r_canon = canonical_json([r_active[k] for k in sorted(r_active.keys())])
                 r_ret_canon = canonical_json([r_retracted[k] for k in sorted(r_retracted.keys())])
@@ -911,11 +1072,14 @@ def validate_fixture_case(
         elif kind == "reject_stream_bytes":
             raw_bytes = chk["raw_jsonl"].encode("utf-8")
             res = contract.validate_stream(raw_bytes)
-            codes = [e.code for e in res.errors]
-            if res.ok or chk["expected_error_code"] not in codes:
+            if res.ok or not _matches_expected_error(
+                res.errors,
+                chk["expected_error_code"],
+                chk.get("expected_instance_path"),
+            ):
                 errors.append(
-                    f"{case.id}/{cid}: expected rejection code {chk['expected_error_code']!r}; "
-                    f"got ok={res.ok}, codes={codes}"
+                    f"{case.id}/{cid}: expected rejection code={chk['expected_error_code']!r} "
+                    f"path={chk.get('expected_instance_path')!r}; got ok={res.ok}, errors={res.errors}"
                 )
 
         elif kind == "reject_record_after_stream":
@@ -938,11 +1102,14 @@ def validate_fixture_case(
                     errors.append(f"{case.id}/{cid}: base priming failed at seq={seq}: {ing.errors}")
             before_summary = canonical_json(list(session.snapshot_summary()))
             res = session.ingest(chk["record"])
-            codes = [e.code for e in res.errors]
-            if res.ok or res.status != "rejected" or chk["expected_error_code"] not in codes:
+            if res.ok or res.status != "rejected" or not _matches_expected_error(
+                res.errors,
+                chk["expected_error_code"],
+                chk.get("expected_instance_path"),
+            ):
                 errors.append(
-                    f"{case.id}/{cid}: expected rejected with {chk['expected_error_code']!r}; "
-                    f"got ok={res.ok}, status={res.status}, codes={codes}"
+                    f"{case.id}/{cid}: expected rejected code={chk['expected_error_code']!r} "
+                    f"path={chk.get('expected_instance_path')!r}; got ok={res.ok}, status={res.status}, errors={res.errors}"
                 )
             after_summary = canonical_json(list(session.snapshot_summary()))
             if before_summary != after_summary:
@@ -959,11 +1126,14 @@ def validate_fixture_case(
                 after_seq=chk.get("after_seq"),
                 min_available_seq=chk.get("min_available_seq"),
             )
-            codes = [e.code for e in res.errors]
-            if res.ok or chk["expected_error_code"] not in codes:
+            if res.ok or not _matches_expected_error(
+                res.errors,
+                chk["expected_error_code"],
+                chk.get("expected_instance_path"),
+            ):
                 errors.append(
-                    f"{case.id}/{cid}: expected rejection code {chk['expected_error_code']!r}; "
-                    f"got ok={res.ok}, codes={codes}"
+                    f"{case.id}/{cid}: expected rejection code={chk['expected_error_code']!r} "
+                    f"path={chk.get('expected_instance_path')!r}; got ok={res.ok}, errors={res.errors}"
                 )
 
         elif kind == "cross_stream_isolation":
@@ -972,29 +1142,96 @@ def validate_fixture_case(
                 errors.append(f"{case.id}/{cid}: unknown streams {unknown_streams}")
                 continue
             session = contract.create_stream_session()
-            for s_name in chk["streams"]:
-                for rec in parsed_records_by_stream[s_name]:
+            # Interleave records round-robin across streams at differing progress points to prove
+            # advancing one stream never shifts another stream's max_seq, active entities, or retractions.
+            stream_names = list(chk["streams"])
+            cursors = {s: 0 for s in stream_names}
+            expected_max_seq: dict[tuple[str, str], int] = {}
+            while any(cursors[s] < len(parsed_records_by_stream[s]) for s in stream_names):
+                for s_name in stream_names:
+                    recs = parsed_records_by_stream[s_name]
+                    pos = cursors[s_name]
+                    if pos >= len(recs):
+                        continue
+                    rec = recs[pos]
+                    spec = stream_specs[s_name]
+                    key = (spec["source"], spec["store_id"])
+                    before_other = {
+                        (s["source"], s["store_id"]): canonical_json(s)
+                        for s in session.snapshot_summary()
+                        if (s["source"], s["store_id"]) != key
+                    }
                     ing = session.ingest(rec)
-                    if not ing.ok or ing.status != "applied":
+                    if not ing.ok or ing.status not in ("applied", "noop"):
                         errors.append(
-                            f"{case.id}/{cid}: cross-stream ingest failed on {s_name} seq={rec['seq']}: {ing.errors}"
+                            f"{case.id}/{cid}: interleaved ingest failed on {s_name} seq={rec['seq']}: {ing.errors}"
                         )
+                    cursors[s_name] = pos + 1
+                    expected_max_seq[key] = max(expected_max_seq.get(key, 0), rec["seq"])
+                    after_summaries = {(s["source"], s["store_id"]): s for s in session.snapshot_summary()}
+                    if after_summaries.get(key, {}).get("max_seq") != expected_max_seq[key]:
+                        errors.append(
+                            f"{case.id}/{cid}: stream {key} max_seq={after_summaries.get(key, {}).get('max_seq')} "
+                            f"!= expected {expected_max_seq[key]}"
+                        )
+                    after_other = {
+                        k: canonical_json(v)
+                        for k, v in after_summaries.items()
+                        if k != key
+                    }
+                    if after_other != before_other:
+                        errors.append(
+                            f"{case.id}/{cid}: advancing stream {key} to seq={rec['seq']} mutated another stream's state"
+                        )
+
             summaries = {(s["source"], s["store_id"]): s for s in session.snapshot_summary()}
-            if len(summaries) != len(chk["streams"]):
+            if len(summaries) != len(stream_names):
                 errors.append(
-                    f"{case.id}/{cid}: expected {len(chk['streams'])} isolated streams; got {len(summaries)}"
+                    f"{case.id}/{cid}: expected {len(stream_names)} isolated streams; got {len(summaries)}"
                 )
-            for s_name in chk["streams"]:
+            for s_name in stream_names:
                 spec = stream_specs[s_name]
                 key = (spec["source"], spec["store_id"])
                 if key not in summaries:
                     errors.append(f"{case.id}/{cid}: missing isolated stream summary for {key}")
                     continue
-                expected_active_count = len(active_by_stream[s_name])
-                if len(summaries[key]["active_entities"]) != expected_active_count:
+                summary = summaries[key]
+                expected_hw = stream_info_by_stream[s_name]["high_water"]
+                if summary["max_seq"] != expected_hw:
                     errors.append(
-                        f"{case.id}/{cid}: stream {key} active_entities={len(summaries[key]['active_entities'])} "
-                        f"!= expected {expected_active_count}"
+                        f"{case.id}/{cid}: stream {key} final max_seq={summary['max_seq']} != {expected_hw}"
+                    )
+                expected_active_entries = sorted(
+                    [
+                        {"kind": r["kind"], "id": r["id"], "rev": r["rev"]}
+                        for r in active_by_stream[s_name].values()
+                    ],
+                    key=lambda e: (e["kind"], e["id"]),
+                )
+                actual_active_entries = sorted(
+                    summary["active_entities"],
+                    key=lambda e: (e["kind"], e["id"]),
+                )
+                if actual_active_entries != expected_active_entries:
+                    errors.append(
+                        f"{case.id}/{cid}: stream {key} active_entities={actual_active_entries} "
+                        f"!= expected {expected_active_entries}"
+                    )
+                expected_ret_entries = sorted(
+                    [
+                        {"kind": r["kind"], "id": r["id"], "rev": r["rev"]}
+                        for r in retracted_by_stream[s_name].values()
+                    ],
+                    key=lambda e: (e["kind"], e["id"]),
+                )
+                actual_ret_entries = sorted(
+                    summary["retracted_entities"],
+                    key=lambda e: (e["kind"], e["id"]),
+                )
+                if actual_ret_entries != expected_ret_entries:
+                    errors.append(
+                        f"{case.id}/{cid}: stream {key} retracted_entities={actual_ret_entries} "
+                        f"!= expected {expected_ret_entries}"
                     )
             if len(session.inspect_cross_references()) != 0:
                 errors.append(
@@ -1007,18 +1244,24 @@ def validate_fixture_case(
                 errors.append(f"{case.id}/{cid}: missing privacy_canaries")
                 continue
             res = contract.validate_record(chk["record"])
-            codes = [e.code for e in res.errors]
-            if res.ok or chk["expected_error_code"] not in codes:
+            if res.ok or not _matches_expected_error(
+                res.errors,
+                chk["expected_error_code"],
+                chk.get("expected_instance_path"),
+            ):
                 errors.append(
-                    f"{case.id}/{cid}: expected record validation failure {chk['expected_error_code']!r}; "
-                    f"got ok={res.ok}, codes={codes}"
+                    f"{case.id}/{cid}: expected record validation failure code={chk['expected_error_code']!r} "
+                    f"path={chk.get('expected_instance_path')!r}; got ok={res.ok}, errors={res.errors}"
                 )
             else:
-                diag_text = "\n".join(e.message for e in res.errors)
+                diag_strings: list[str] = []
+                for err in res.errors:
+                    diag_strings.append(err.message)
+                    diag_strings.extend(_iter_decoded_strings(err.details))
                 for token in canaries["forbidden_substrings"]:
-                    if token in diag_text:
+                    if any(token in text for text in diag_strings):
                         errors.append(
-                            f"{case.id}/{cid}: privacy canary {token!r} leaked into diagnostic message: {diag_text!r}"
+                            f"{case.id}/{cid}: privacy canary {token!r} leaked into validator error diagnostics"
                         )
         else:
             errors.append(f"{case.id}/{cid}: unsupported sequence check {kind!r}")

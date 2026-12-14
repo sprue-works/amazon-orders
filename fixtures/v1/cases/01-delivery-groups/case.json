@@ -32,6 +32,7 @@
         "line_count": 3,
         "delivery_group_count": 3,
         "grand_total": "43.20",
+        "total_basis": "before_tenders",
         "currency": "USD",
         "masked_tender": {
           "type": "card",

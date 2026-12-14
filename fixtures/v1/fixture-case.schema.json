@@ -289,10 +289,57 @@
         "gross_total_label": { "type": "string", "minLength": 1 },
         "remaining_due_label": { "type": "string", "minLength": 1 },
         "expected_gross": { "type": "string", "minLength": 1 },
+        "expected_applied_tender_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "expected_applied_tender_amounts": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
         "expected_applied_tenders_sum": { "type": "string", "minLength": 1 },
         "expected_remaining_due": { "type": "string", "minLength": 1 },
         "expected_charge_count_for_order": { "type": "integer", "minimum": 0 }
-      }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "check": { "enum": ["field_is_null", "field_absent"] } } },
+          "then": { "required": ["target", "path"] }
+        },
+        {
+          "if": { "properties": { "check": { "const": "field_equals" } } },
+          "then": { "required": ["target", "path", "expected"] }
+        },
+        {
+          "if": { "properties": { "check": { "const": "entity_count" } } },
+          "then": { "required": ["kind", "expected_active"] }
+        },
+        {
+          "if": { "properties": { "check": { "enum": ["no_link_to", "no_confirmed_link_to"] } } },
+          "then": { "required": ["target", "link_section", "target_field", "target_value"] }
+        },
+        {
+          "if": { "properties": { "check": { "const": "link_count" } } },
+          "then": { "required": ["target", "link_section", "expected_count"] }
+        },
+        {
+          "if": { "properties": { "check": { "const": "no_double_deduction" } } },
+          "then": {
+            "required": [
+              "order_id",
+              "gross_total_label",
+              "remaining_due_label",
+              "expected_gross",
+              "expected_applied_tender_ids",
+              "expected_applied_tenders_sum",
+              "expected_remaining_due"
+            ]
+          }
+        }
+      ]
     },
     "sequence_check": {
       "type": "object",
@@ -316,6 +363,7 @@
         },
         "seqs": {
           "type": "array",
+          "minItems": 1,
           "items": { "type": "integer", "minimum": 1 }
         },
         "permute_keys": { "type": "boolean" },
@@ -348,6 +396,7 @@
                     "after_seq": { "type": "integer", "minimum": 0 },
                     "seqs": {
                       "type": "array",
+                      "minItems": 1,
                       "items": { "type": "integer", "minimum": 1 }
                     }
                   }
@@ -363,12 +412,48 @@
         },
         "record": { "type": "object" },
         "expected_error_code": { "type": "string", "minLength": 1 },
+        "expected_instance_path": { "type": "string", "pattern": "^/" },
         "streams": {
           "type": "array",
           "minItems": 2,
+          "uniqueItems": true,
           "items": { "type": "string", "minLength": 1 }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "check": { "const": "exact_replay_noop" } } },
+          "then": { "required": ["stream", "seqs"] }
+        },
+        {
+          "if": { "properties": { "check": { "const": "cursor_resume" } } },
+          "then": { "required": ["stream", "after_seq", "expected_seqs"] }
+        },
+        {
+          "if": { "properties": { "check": { "const": "checkpoint_convergence" } } },
+          "then": { "required": ["stream", "readers"] }
+        },
+        {
+          "if": { "properties": { "check": { "const": "reject_stream_bytes" } } },
+          "then": { "required": ["raw_jsonl", "expected_error_code"] }
+        },
+        {
+          "if": { "properties": { "check": { "const": "reject_record_after_stream" } } },
+          "then": { "required": ["stream", "record", "expected_error_code"] }
+        },
+        {
+          "if": { "properties": { "check": { "const": "reject_stream_info" } } },
+          "then": { "required": ["stream", "expected_error_code"] }
+        },
+        {
+          "if": { "properties": { "check": { "const": "cross_stream_isolation" } } },
+          "then": { "required": ["streams"] }
+        },
+        {
+          "if": { "properties": { "check": { "const": "privacy_diagnostic_redaction" } } },
+          "then": { "required": ["stream", "record", "expected_error_code"] }
+        }
+      ]
     }
   }
 }

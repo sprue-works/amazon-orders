@@ -2411,6 +2411,12 @@ class ContractValidator:
         )
 
 
+def compile_draft_2020_12_schema(schema: Mapping[str, Any]) -> Any:
+    """Compile a Draft 2020-12 JSON Schema with ECMA pattern, numeric, and RFC 3339 format checks."""
+    Draft202012Validator.check_schema(schema)
+    return _EcmaDraft202012Validator(schema, format_checker=_build_format_checker())
+
+
 def create_contract_validator(*, schema_dir: Path | str | None = None) -> ContractValidator:
     """Compile both Draft 2020-12 v1 schemas with format assertions enabled."""
     return ContractValidator(schema_dir=schema_dir)
