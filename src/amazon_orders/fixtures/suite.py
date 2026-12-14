@@ -469,7 +469,14 @@ def validate_fixture_case(
                 f"case={case.definition[field_name]!r}, manifest={case.manifest_entry[field_name]!r}"
             )
 
-    stream_specs = {spec["name"]: spec for spec in case.definition["streams"]}
+    stream_specs: dict[str, dict[str, Any]] = {}
+    for spec in case.definition["streams"]:
+        s_name = spec["name"]
+        if s_name in stream_specs:
+            errors.append(f"{case.id}: duplicate stream name {s_name!r}")
+        stream_specs[s_name] = spec
+    if errors:
+        return tuple(errors)
     parsed_records_by_stream: dict[str, list[dict[str, Any]]] = {}
     stream_info_by_stream: dict[str, dict[str, Any]] = {}
     stream_bytes_by_stream: dict[str, tuple[bytes, bytes]] = {}
@@ -492,10 +499,6 @@ def validate_fixture_case(
         stream_bytes = stream_path.read_bytes()
         info_bytes = info_path.read_bytes()
         stream_bytes_by_stream[s_name] = (stream_bytes, info_bytes)
-        stream_texts[s_name] = (
-            stream_bytes.decode("utf-8", errors="strict"),
-            info_bytes.decode("utf-8", errors="strict"),
-        )
 
         # Optional byte-exact reference artifact check (e.g., Case 09 reusing #2 reference stream).
         if "matches_repo_file" in spec:
@@ -521,6 +524,11 @@ def validate_fixture_case(
             for e in res.errors:
                 errors.append(f"{case.id}/{s_name}: contract error [{e.code}] {e.message}")
             continue
+
+        stream_texts[s_name] = (
+            stream_bytes.decode("utf-8", errors="strict"),
+            info_bytes.decode("utf-8", errors="strict"),
+        )
 
         if res.applied != spec["expected_applied"]:
             errors.append(
@@ -552,9 +560,14 @@ def validate_fixture_case(
             )
 
         # Step-by-step replay with intermediate checks.
-        intermediate_by_seq = {
-            ic["after_seq"]: ic for ic in spec.get("intermediate_checks", [])
-        }
+        intermediate_by_seq: dict[int, dict[str, Any]] = {}
+        for ic in spec.get("intermediate_checks", []):
+            seq_key = ic["after_seq"]
+            if seq_key in intermediate_by_seq:
+                errors.append(
+                    f"{case.id}/{s_name}: duplicate intermediate_checks entry for after_seq={seq_key}"
+                )
+            intermediate_by_seq[seq_key] = ic
         session = contract.create_stream_session(
             expect_source=spec["source"],
             expect_store_id=spec["store_id"],
@@ -662,30 +675,37 @@ def validate_fixture_case(
                     f"{case.id}/{s_name}: snapshot high_water={snap_doc.get('high_water')} != {expected_hw}"
                 )
             exp_active_list = snap_doc.get("active", [])
-            actual_active_list = [
-                active_by_stream[s_name][k] for k in sorted(active_by_stream[s_name].keys())
-            ]
+            if not isinstance(exp_active_list, list):
+                errors.append(f"{case.id}/{s_name}: expected-snapshots active must be a list")
+                continue
             # Validate each expected snapshot record against the v1 contract too.
+            exp_active_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+            valid_active_records = True
             for exp_rec in exp_active_list:
                 r_res = contract.validate_record(exp_rec)
                 if not r_res.ok:
+                    valid_active_records = False
                     errors.append(
                         f"{case.id}/{s_name}: expected snapshot record failed v1 contract: {r_res.errors}"
                     )
-            exp_active_by_key = {(r["kind"], r["id"]): r for r in exp_active_list}
-            if len(exp_active_by_key) != len(exp_active_list):
-                errors.append(f"{case.id}/{s_name}: duplicate (kind, id) in expected-snapshots active")
-            if set(exp_active_by_key.keys()) != set(active_by_stream[s_name].keys()):
-                errors.append(
-                    f"{case.id}/{s_name}: expected active keys {sorted(exp_active_by_key.keys())} "
-                    f"!= actual {sorted(active_by_stream[s_name].keys())}"
-                )
-            else:
-                for k, actual_rec in active_by_stream[s_name].items():
-                    if canonical_json(exp_active_by_key[k]) != canonical_json(actual_rec):
-                        errors.append(
-                            f"{case.id}/{s_name}: expected snapshot for {k} differs from replayed final record"
-                        )
+                    continue
+                assert isinstance(exp_rec, Mapping)
+                key = (exp_rec["kind"], exp_rec["id"])
+                if key in exp_active_by_key:
+                    errors.append(f"{case.id}/{s_name}: duplicate (kind, id) {key} in expected-snapshots active")
+                exp_active_by_key[key] = dict(exp_rec)
+            if valid_active_records:
+                if set(exp_active_by_key.keys()) != set(active_by_stream[s_name].keys()):
+                    errors.append(
+                        f"{case.id}/{s_name}: expected active keys {sorted(exp_active_by_key.keys())} "
+                        f"!= actual {sorted(active_by_stream[s_name].keys())}"
+                    )
+                else:
+                    for k, actual_rec in active_by_stream[s_name].items():
+                        if canonical_json(exp_active_by_key[k]) != canonical_json(actual_rec):
+                            errors.append(
+                                f"{case.id}/{s_name}: expected snapshot for {k} differs from replayed final record"
+                            )
             exp_retracted_list = sorted(
                 snap_doc.get("retracted", []),
                 key=lambda item: (item["kind"], item["id"]),
@@ -698,32 +718,43 @@ def validate_fixture_case(
                     f"{case.id}/{s_name}: expected retracted {exp_retracted_list} != actual {actual_retracted_list}"
                 )
             if "reconsidered_order_ids" in snap_doc:
-                # Verify reconsidered_order_ids equals order IDs previously linked on an entity
-                # that are no longer linked on that entity's final active revision.
-                records = parsed_records_by_stream[s_name]
-                historical_links: dict[tuple[str, str], set[str]] = {}
-                for rec in records:
-                    if rec.get("retracted") is True or rec["kind"] not in ("charge", "refund"):
-                        continue
-                    orders = rec["data"]["links"].get("orders") or []
-                    historical_links.setdefault((rec["kind"], rec["id"]), set()).update(
-                        lnk["order_id"] for lnk in orders
-                    )
-                derived_reconsidered: set[str] = set()
-                for entity_key, all_linked in historical_links.items():
-                    final_rec = active_by_stream[s_name].get(entity_key)
-                    if final_rec is None:
-                        derived_reconsidered.update(all_linked)
-                    else:
-                        final_orders = final_rec["data"]["links"].get("orders") or []
-                        final_linked = {lnk["order_id"] for lnk in final_orders}
-                        derived_reconsidered.update(all_linked - final_linked)
-                expected_reconsidered = sorted(snap_doc["reconsidered_order_ids"])
-                if expected_reconsidered != sorted(derived_reconsidered):
+                raw_reconsidered = snap_doc["reconsidered_order_ids"]
+                if (
+                    not isinstance(raw_reconsidered, list)
+                    or not all(isinstance(item, str) for item in raw_reconsidered)
+                    or len(raw_reconsidered) != len(set(raw_reconsidered))
+                ):
                     errors.append(
-                        f"{case.id}/{s_name}: expected reconsidered_order_ids={expected_reconsidered} "
-                        f"!= derived={sorted(derived_reconsidered)}"
+                        f"{case.id}/{s_name}: reconsidered_order_ids must be a list of unique strings; "
+                        f"got {raw_reconsidered!r}"
                     )
+                else:
+                    # Verify reconsidered_order_ids equals order IDs previously linked on an entity
+                    # that are no longer linked on that entity's final active revision.
+                    records = parsed_records_by_stream[s_name]
+                    historical_links: dict[tuple[str, str], set[str]] = {}
+                    for rec in records:
+                        if rec.get("retracted") is True or rec["kind"] not in ("charge", "refund"):
+                            continue
+                        orders = rec["data"]["links"].get("orders") or []
+                        historical_links.setdefault((rec["kind"], rec["id"]), set()).update(
+                            lnk["order_id"] for lnk in orders
+                        )
+                    derived_reconsidered: set[str] = set()
+                    for entity_key, all_linked in historical_links.items():
+                        final_rec = active_by_stream[s_name].get(entity_key)
+                        if final_rec is None:
+                            derived_reconsidered.update(all_linked)
+                        else:
+                            final_orders = final_rec["data"]["links"].get("orders") or []
+                            final_linked = {lnk["order_id"] for lnk in final_orders}
+                            derived_reconsidered.update(all_linked - final_linked)
+                    expected_reconsidered = sorted(raw_reconsidered)
+                    if expected_reconsidered != sorted(derived_reconsidered):
+                        errors.append(
+                            f"{case.id}/{s_name}: expected reconsidered_order_ids={expected_reconsidered} "
+                            f"!= derived={sorted(derived_reconsidered)}"
+                        )
 
     # 6. Evaluate every must_stay_unknown / invariant assertion.
     for assertion in case.definition["assertions"]["must_stay_unknown"]:
@@ -741,6 +772,18 @@ def validate_fixture_case(
     for chk in case.definition["assertions"]["sequence_and_replay_checks"]:
         cid = chk["id"]
         kind = chk["check"]
+
+        if kind in (
+            "exact_replay_noop",
+            "cursor_resume",
+            "checkpoint_convergence",
+            "reject_record_after_stream",
+            "reject_stream_info",
+        ):
+            s_name_check = chk.get("stream")
+            if not isinstance(s_name_check, str) or s_name_check not in stream_specs:
+                errors.append(f"{case.id}/{cid}: unknown or missing stream {s_name_check!r}")
+                continue
 
         if kind == "exact_replay_noop":
             s_name = chk["stream"]
@@ -810,6 +853,9 @@ def validate_fixture_case(
             expected_final_active = canonical_json(
                 [active_by_stream[s_name][k] for k in sorted(active_by_stream[s_name].keys())]
             )
+            expected_final_retracted = canonical_json(
+                [retracted_by_stream[s_name][k] for k in sorted(retracted_by_stream[s_name].keys())]
+            )
             reader_summaries: list[str] = []
             for reader in chk["readers"]:
                 session = contract.create_stream_session(
@@ -851,9 +897,10 @@ def validate_fixture_case(
                                 )
                             seen_seqs.add(seq)
                             reconstructed.append(rec)
-                r_active, _ = _snapshot_state_from_records(reconstructed)
+                r_active, r_retracted = _snapshot_state_from_records(reconstructed)
                 r_canon = canonical_json([r_active[k] for k in sorted(r_active.keys())])
-                if r_canon != expected_final_active:
+                r_ret_canon = canonical_json([r_retracted[k] for k in sorted(r_retracted.keys())])
+                if r_canon != expected_final_active or r_ret_canon != expected_final_retracted:
                     errors.append(
                         f"{case.id}/{cid}: reader {reader['name']!r} did not converge to expected snapshots"
                     )
@@ -920,6 +967,10 @@ def validate_fixture_case(
                 )
 
         elif kind == "cross_stream_isolation":
+            unknown_streams = [s for s in chk["streams"] if s not in stream_specs]
+            if unknown_streams:
+                errors.append(f"{case.id}/{cid}: unknown streams {unknown_streams}")
+                continue
             session = contract.create_stream_session()
             for s_name in chk["streams"]:
                 for rec in parsed_records_by_stream[s_name]:
