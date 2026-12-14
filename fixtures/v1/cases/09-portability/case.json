@@ -12,7 +12,7 @@
   "hypothesis_notes": null,
   "observations": [
     {
-      "observation_id": "obs-09-amazon-ref",
+      "observation_id": "obs-09-amazon-ref-order",
       "stream": "amazon_reference",
       "source": "amazon",
       "store_id": "demo",
@@ -23,17 +23,68 @@
       "kind": "order_snapshot",
       "expected_effect": "emit",
       "produces_seqs": [
-        1,
-        2,
-        3
+        1
       ],
-      "notes": "Reuses the canonical #2 reference stream (order o1, charge c1, refund r1).",
+      "notes": "Reuses the canonical #2 reference order record (seq 1).",
       "payload": {
-        "reference_artifact": "examples/reference-stream.jsonl"
+        "reference_artifact": "examples/reference-stream.jsonl",
+        "placed": "2026-01-01",
+        "status": "placed",
+        "grand_total": "12.00"
       }
     },
     {
-      "observation_id": "obs-09-receipts-colliding",
+      "observation_id": "obs-09-amazon-ref-charge",
+      "stream": "amazon_reference",
+      "source": "amazon",
+      "store_id": "demo",
+      "view": "related_transactions",
+      "observed_at": "2026-01-03T12:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        2
+      ],
+      "notes": "Reuses the canonical #2 reference charge record (seq 2).",
+      "payload": {
+        "transactions": [
+          {
+            "status": "completed",
+            "date": "2026-01-02",
+            "amount": "-12.00"
+          }
+        ]
+      }
+    },
+    {
+      "observation_id": "obs-09-amazon-ref-refund",
+      "stream": "amazon_reference",
+      "source": "amazon",
+      "store_id": "demo",
+      "view": "related_transactions",
+      "observed_at": "2026-02-01T12:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        3
+      ],
+      "notes": "Reuses the canonical #2 reference refund record (seq 3).",
+      "payload": {
+        "transactions": [
+          {
+            "status": "completed",
+            "date": "2026-01-30",
+            "amount": "6.00"
+          }
+        ]
+      }
+    },
+    {
+      "observation_id": "obs-09-receipts-order",
       "stream": "receipts_colliding",
       "source": "receipts",
       "store_id": "demo",
@@ -44,15 +95,66 @@
       "kind": "order_snapshot",
       "expected_effect": "emit",
       "produces_seqs": [
-        1,
-        2,
-        3
+        1
       ],
-      "notes": "Independent second source with identical store_id 'demo', entity IDs, and seq 1..3; leading-zero GTIN and no Amazon extensions.",
+      "notes": "Independent second source order with colliding store_id 'demo' and id 'o1'; leading-zero GTIN and no Amazon extensions.",
       "payload": {
         "merchant": "Corner Hardware Co.",
+        "placed": "2026-01-01",
+        "status": "placed",
+        "grand_total": "12.00",
         "gtin": "00012345678905",
         "extensions_removed": true
+      }
+    },
+    {
+      "observation_id": "obs-09-receipts-charge",
+      "stream": "receipts_colliding",
+      "source": "receipts",
+      "store_id": "demo",
+      "view": "related_transactions",
+      "observed_at": "2026-01-03T12:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        2
+      ],
+      "notes": "Independent second source charge colliding on id 'c1' and seq 2.",
+      "payload": {
+        "transactions": [
+          {
+            "status": "completed",
+            "date": "2026-01-02",
+            "amount": "-12.00"
+          }
+        ]
+      }
+    },
+    {
+      "observation_id": "obs-09-receipts-refund",
+      "stream": "receipts_colliding",
+      "source": "receipts",
+      "store_id": "demo",
+      "view": "related_transactions",
+      "observed_at": "2026-02-01T12:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        3
+      ],
+      "notes": "Independent second source refund colliding on id 'r1' and seq 3.",
+      "payload": {
+        "transactions": [
+          {
+            "status": "completed",
+            "date": "2026-01-30",
+            "amount": "6.00"
+          }
+        ]
       }
     }
   ],

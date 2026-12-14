@@ -173,7 +173,11 @@
           }
         }
       ],
-      "retracted": []
+      "retracted": [],
+      "reconsidered_order_ids": [
+        "oA",
+        "oB"
+      ]
     }
   }
 }
