@@ -305,7 +305,19 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
     c05_stream.write_bytes(orig_c05_stream)
     c05_snaps.write_bytes(orig_c05_snaps)
 
-    # 5. Dropping a case from manifest.json must fail manifest validation.
+    # 5. Invalid UTF-8 bytes in a stream file must return a clean contract error, not raise.
+    c02_stream = copied / "cases" / "02-subscription" / "expected-stream.jsonl"
+    orig_c02 = c02_stream.read_bytes()
+    c02_stream.write_bytes(b"\xff\xfe\n")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("02-subscription"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("invalid_utf8" in e for e in errs), errs
+    c02_stream.write_bytes(orig_c02)
+
+    # 6. Dropping a case from manifest.json must fail manifest validation.
     manifest_path = copied / "manifest.json"
     manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest_doc["cases"] = manifest_doc["cases"][:-1]
