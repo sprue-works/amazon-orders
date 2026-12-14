@@ -178,14 +178,13 @@ class ObservedOrderInput(_StrictInputModel):
             ("totals", self.totals, self.totals_coverage),
             ("planned_tenders", self.planned_tenders, self.planned_tenders_coverage),
         ]
-        for field_name, val, cov in section_checks:
+        for _, val, cov in section_checks:
             if cov is None:
                 continue
-            if field_name in self.model_fields_set:
-                if val is None and cov != "unknown":
-                    raise PydanticCustomError("coverage_mismatch", "Coverage mismatch")
-                if val is not None and cov == "unknown":
-                    raise PydanticCustomError("coverage_mismatch", "Coverage mismatch")
+            if val is None and cov != "unknown":
+                raise PydanticCustomError("coverage_mismatch", "Coverage mismatch")
+            if val is not None and cov == "unknown":
+                raise PydanticCustomError("coverage_mismatch", "Coverage mismatch")
         if self.lines is not None:
             seen_row_indices: set[int] = set()
             for idx, ln in enumerate(self.lines):
@@ -472,14 +471,14 @@ def _check_json_limits(root: Any) -> None:
         nodes += 1
         if nodes > MAX_JSON_NODES:
             raise single_issue_error("node_limit_exceeded")
-        if isinstance(val, dict):
+        if isinstance(val, Mapping):
             if depth + 1 > MAX_JSON_DEPTH:
                 raise single_issue_error("nesting_depth_exceeded")
             for k, v in val.items():
                 if isinstance(k, str) and _contains_surrogate(k):
                     raise single_issue_error("invalid_string")
                 stack.append((v, depth + 1))
-        elif isinstance(val, list):
+        elif isinstance(val, (list, tuple)):
             if depth + 1 > MAX_JSON_DEPTH:
                 raise single_issue_error("nesting_depth_exceeded")
             for item in val:

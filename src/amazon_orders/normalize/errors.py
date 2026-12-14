@@ -170,6 +170,20 @@ _CUSTOM_SAFE_CODES: dict[str, str] = {
 }
 
 
+_INTERNAL_UNION_TAGS: frozenset[str] = frozenset(
+    {
+        "empty_store_init",
+        "entity_restoration",
+        "entity_retraction",
+        "link_correction",
+        "order_snapshot",
+        "payment_events",
+        "return_status",
+        "sparse_summary",
+    }
+)
+
+
 def _escape_pointer_token(token: str) -> str:
     return token.replace("~", "~0").replace("/", "~1")
 
@@ -200,11 +214,15 @@ def format_redacted_pointer(
         if part in ALLOWLISTED_DIAGNOSTIC_FIELDS:
             tokens.append(_escape_pointer_token(part))
             continue
-        # Pydantic inserts internal union branch class names (e.g. "OrderSnapshotObservation",
-        # "function-after[...]") that are not JSON object keys; skip obvious internal branch labels
-        # when not the terminal key, and mask any unknown dict key.
+        # Pydantic inserts internal union branch class/tag names (e.g. "order_snapshot",
+        # "OrderSnapshotObservation", "function-after[...]") that are not JSON object keys;
+        # skip known internal branch labels when not the terminal key, and mask any unknown key.
         if idx < last_idx and (
-            part[:1].isupper() or "[" in part or "(" in part or " " in part
+            part in _INTERNAL_UNION_TAGS
+            or part[:1].isupper()
+            or "[" in part
+            or "(" in part
+            or " " in part
         ):
             continue
         tokens.append("<redacted_key>")

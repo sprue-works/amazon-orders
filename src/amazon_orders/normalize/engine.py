@@ -405,14 +405,15 @@ def _make_coverage(
 
 def _mint_local_id(stream: _StreamState, kind: EntityKind) -> str:
     prefix = _KIND_PREFIX[kind]
+    indexed_for_kind = {lid for (k, _), lid in stream.source_id_index.items() if k == kind}
     while True:
         stream.local_id_counters[kind] += 1
         candidate = f"{prefix}{stream.local_id_counters[kind]}"
         if kind == "order":
-            if candidate not in stream.orders and candidate not in stream.source_id_index.values():
+            if candidate not in stream.orders and candidate not in indexed_for_kind:
                 return candidate
         else:
-            if (kind, candidate) not in stream.payments and candidate not in stream.source_id_index.values():
+            if (kind, candidate) not in stream.payments and candidate not in indexed_for_kind:
                 return candidate
 
 
@@ -478,6 +479,13 @@ def _resolve_order_link(
     if link_in.order_id is not None and link_in.order_source_id is not None:
         by_source = stream.source_id_index.get(("order", link_in.order_source_id))
         if by_source is not None and by_source != link_in.order_id:
+            raise single_issue_error("ambiguous_entity_identity")
+        existing_order = stream.orders.get(link_in.order_id)
+        if (
+            existing_order is not None
+            and existing_order.source_id is not None
+            and existing_order.source_id != link_in.order_source_id
+        ):
             raise single_issue_error("ambiguous_entity_identity")
         order_id = link_in.order_id
     elif link_in.order_id is not None:
@@ -726,7 +734,6 @@ class NormalizationEngine:
                     obs,
                     order_in,
                     multi_order=multi,
-                    is_sparse_summary=False,
                     changes=changes,
                     unresolved=unresolved,
                     review_flags=review_flags,
@@ -738,7 +745,6 @@ class NormalizationEngine:
                     obs,
                     obs.order,
                     multi_order=False,
-                    is_sparse_summary=True,
                     changes=changes,
                     unresolved=unresolved,
                     review_flags=review_flags,
@@ -836,7 +842,6 @@ class NormalizationEngine:
         order_in: ObservedOrderInput,
         *,
         multi_order: bool,
-        is_sparse_summary: bool,
         changes: list[NormalizedChange],
         unresolved: list[UnresolvedObservation],
         review_flags: list[ReviewFlag],
@@ -862,6 +867,7 @@ class NormalizationEngine:
             if order_in.status is None or order_in.currency is None:
                 raise single_issue_error("missing_order_required_fields")
             unknown_cov = CoverageEntry(state="unknown")
+            initial_placed = order_in.placed if "placed" in fset else obs.event_date
             state = _OrderEntityState(
                 local_id=local_id,
                 source_id=order_in.source_id,
@@ -869,12 +875,8 @@ class NormalizationEngine:
                 retracted=False,
                 retracted_at=None,
                 observed_at=obs.observed_at,
-                placed=order_in.placed if "placed" in fset else obs.event_date,
-                placed_prov=(
-                    scalar_prov
-                    if (("placed" in fset and order_in.placed is not None) or obs.event_date is not None)
-                    else None
-                ),
+                placed=initial_placed,
+                placed_prov=scalar_prov if initial_placed is not None else None,
                 status=order_in.status,
                 status_prov=scalar_prov,
                 currency=order_in.currency,
@@ -1515,9 +1517,14 @@ class NormalizationEngine:
         prev_fingerprint = _strip_observed_at_for_fingerprint(existing.last_record)
         prev_links_canon, prev_orders, prev_charges = _extract_links_ids(existing.last_record)
 
-        if (
-            not tx_in.explicit_correction
-            and utc_datetime_sort_key(obs.observed_at) < utc_datetime_sort_key(existing.observed_at)
+        in_ts = utc_datetime_sort_key(obs.observed_at)
+        cur_ts = utc_datetime_sort_key(existing.observed_at)
+        if not tx_in.explicit_correction and (
+            in_ts < cur_ts
+            or (
+                in_ts == cur_ts
+                and _COVERAGE_RANK[obs.completeness] < _COVERAGE_RANK[existing.completeness]
+            )
         ):
             existing.replay_ids.add(obs.replay_id)
             return
@@ -1629,7 +1636,12 @@ class NormalizationEngine:
         prev_fingerprint = _strip_observed_at_for_fingerprint(entity.last_record)
         prev_links_canon, prev_orders, prev_charges = _extract_links_ids(entity.last_record)
 
-        if utc_datetime_sort_key(obs.observed_at) < utc_datetime_sort_key(entity.observed_at):
+        in_ts = utc_datetime_sort_key(obs.observed_at)
+        cur_ts = utc_datetime_sort_key(entity.observed_at)
+        if in_ts < cur_ts or (
+            in_ts == cur_ts
+            and _COVERAGE_RANK[obs.completeness] < _COVERAGE_RANK[entity.completeness]
+        ):
             entity.replay_ids.add(obs.replay_id)
             return
 
@@ -1647,8 +1659,15 @@ class NormalizationEngine:
                 if working.kind == "charge"
                 else summary.amount.to_credit()
             )
-        if summary.tender is not None and working.tender is None:
-            working.tender = summary.tender
+        if summary.tender is not None:
+            if working.tender is None:
+                working.tender = summary.tender
+            elif working.tender.type == summary.tender.type:
+                working.tender = TenderHint(
+                    type=working.tender.type,
+                    network=working.tender.network or summary.tender.network,
+                    last4=working.tender.last4 or summary.tender.last4,
+                )
         if summary.links is not None:
             working.links = self._resolve_tx_links(
                 stream,
@@ -1853,6 +1872,19 @@ class NormalizationEngine:
             order_in = obs.order
             if order_in.local_id is not None and order_in.local_id != target_id:
                 raise single_issue_error("ambiguous_entity_identity")
+            if (
+                obs.source_id is not None
+                and order_in.source_id is not None
+                and order_in.source_id != obs.source_id
+            ):
+                raise single_issue_error("ambiguous_entity_identity")
+            restored_source_id = (
+                order_in.source_id if "source_id" in order_in.model_fields_set else entity.source_id
+            )
+            if restored_source_id is not None:
+                owner = stream.source_id_index.get(("order", restored_source_id))
+                if owner is not None and owner != target_id:
+                    raise single_issue_error("ambiguous_entity_identity")
             if order_in.status is None or order_in.currency is None:
                 raise single_issue_error("missing_order_required_fields")
             section_scope = order_in.section_scope or obs.scope
@@ -1862,15 +1894,18 @@ class NormalizationEngine:
                 parser_version=obs.parser_version,
             )
             unknown_cov = CoverageEntry(state="unknown")
+            restored_placed = (
+                order_in.placed if "placed" in order_in.model_fields_set else obs.event_date
+            )
             restored = _OrderEntityState(
                 local_id=target_id,
-                source_id=order_in.source_id if "source_id" in order_in.model_fields_set else entity.source_id,
+                source_id=restored_source_id,
                 rev=entity.rev + 1,
                 retracted=False,
                 retracted_at=None,
                 observed_at=obs.observed_at,
-                placed=order_in.placed if "placed" in order_in.model_fields_set else obs.event_date,
-                placed_prov=scalar_prov if order_in.placed is not None else None,
+                placed=restored_placed,
+                placed_prov=scalar_prov if restored_placed is not None else None,
                 status=order_in.status,
                 status_prov=scalar_prov,
                 currency=order_in.currency,
@@ -1914,8 +1949,15 @@ class NormalizationEngine:
                 ):
                     return
                 raise single_issue_error("entity_not_retracted")
+            old_source_id = entity.source_id
             restored.last_record = record
             stream.orders[target_id] = restored
+            if (
+                old_source_id is not None
+                and old_source_id != restored.source_id
+                and stream.source_id_index.get(("order", old_source_id)) == target_id
+            ):
+                del stream.source_id_index[("order", old_source_id)]
             if restored.source_id is not None:
                 stream.source_id_index[("order", restored.source_id)] = target_id
             changes.append(
@@ -1931,6 +1973,19 @@ class NormalizationEngine:
         tx_in = obs.transaction
         if tx_in.local_id is not None and tx_in.local_id != target_id:
             raise single_issue_error("ambiguous_entity_identity")
+        if (
+            obs.source_id is not None
+            and tx_in.source_id is not None
+            and tx_in.source_id != obs.source_id
+        ):
+            raise single_issue_error("ambiguous_entity_identity")
+        restored_tx_source_id = (
+            tx_in.source_id if "source_id" in tx_in.model_fields_set else entity.source_id
+        )
+        if restored_tx_source_id is not None:
+            owner = stream.source_id_index.get((entity.kind, restored_tx_source_id))
+            if owner is not None and owner != target_id:
+                raise single_issue_error("ambiguous_entity_identity")
         working = copy.deepcopy(entity)
         links = self._resolve_tx_links(
             stream,
@@ -1947,8 +2002,7 @@ class NormalizationEngine:
         working.observed_at = obs.observed_at
         working.completeness = obs.completeness
         working.parser_version = obs.parser_version
-        if "source_id" in tx_in.model_fields_set:
-            working.source_id = tx_in.source_id
+        working.source_id = restored_tx_source_id
         working.status = tx_in.status
         working.date = tx_date
         working.amount_obj = amount_obj
@@ -1973,8 +2027,15 @@ class NormalizationEngine:
             ):
                 return
             raise single_issue_error("entity_not_retracted")
+        old_tx_source_id = entity.source_id
         working.last_record = record
         stream.payments[(working.kind, target_id)] = working
+        if (
+            old_tx_source_id is not None
+            and old_tx_source_id != working.source_id
+            and stream.source_id_index.get((working.kind, old_tx_source_id)) == target_id
+        ):
+            del stream.source_id_index[(working.kind, old_tx_source_id)]
         if working.source_id is not None:
             stream.source_id_index[(working.kind, working.source_id)] = target_id
         _, new_orders, new_charges = _extract_links_ids(record)

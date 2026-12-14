@@ -7,6 +7,7 @@ from decimal import Decimal
 import json
 import subprocess
 import sys
+from types import MappingProxyType
 
 import pytest
 
@@ -1125,3 +1126,256 @@ def test_total_scope_duplicate_tenders_timestamps_and_mixed_capture_ambiguity() 
     with pytest.raises(NormalizationError) as exc_info:
         engine2.ingest(conflicting_rest)
     assert exc_info.value.issues[0].code == "entity_not_retracted"
+
+
+def test_self_review_regressions_pointers_coverage_provenance_restoration_and_ties() -> None:
+    """Verify pointer redaction, container limits, coverage validation, provenance, restoration index, and tie-breaking."""
+    # 1. Redacted pointer skips Pydantic tagged-union discriminator tag ("order_snapshot")
+    with pytest.raises(NormalizationError) as exc_info:
+        parse_observation(
+            {
+                **_base_meta("obs-ptr-1"),
+                "kind": "order_snapshot",
+                "orders": [{"local_id": "o1", "status": "placed", "currency": "XXX"}],
+            }
+        )
+    assert exc_info.value.issues[0].code == "invalid_currency"
+    assert exc_info.value.issues[0].path == "/orders/0/currency"
+
+    # 2. MappingProxyType and nested tuples still trigger surrogate/NaN limits
+    with pytest.raises(NormalizationError) as exc_info:
+        parse_observation(
+            MappingProxyType(
+                {
+                    **_base_meta("obs-proxy-1"),
+                    "kind": "order_snapshot",
+                    "orders": (
+                        MappingProxyType(
+                            {
+                                "local_id": "o1",
+                                "status": "placed\ud800",
+                                "currency": "USD",
+                            }
+                        ),
+                    ),
+                }
+            )
+        )
+    assert exc_info.value.issues[0].code == "invalid_string"
+
+    # 3. Declaring complete/partial section coverage while omitting the section raises coverage_mismatch
+    with pytest.raises(NormalizationError) as exc_info:
+        parse_observation(
+            {
+                **_base_meta("obs-cov-omit"),
+                "kind": "order_snapshot",
+                "orders": [
+                    {
+                        "local_id": "o1",
+                        "status": "placed",
+                        "currency": "USD",
+                        "totals_coverage": "complete",
+                    }
+                ],
+            }
+        )
+    assert exc_info.value.issues[0].code == "coverage_mismatch"
+
+    # 4. Explicit placed=None with non-null event_date keeps placed=None and placed_prov=None
+    engine = NormalizationEngine()
+    o_init = engine.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-pl-1", observed_at="2026-01-10T12:00:00Z", event_date="2026-01-10"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    source_id="SRC-O1",
+                    placed=None,
+                    status="placed",
+                    currency="USD",
+                ),
+            ),
+        )
+    )
+    assert o_init.changes[0].record.data.placed is None  # type: ignore[union-attr]
+    # Earlier observation with placed="2026-01-09" fills the missing placed date cleanly
+    o_fill = engine.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-pl-2", observed_at="2026-01-09T12:00:00Z", replay_id="cap-2"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    source_id="SRC-O1",
+                    placed="2026-01-09",
+                    status="placed",
+                    currency="USD",
+                ),
+            ),
+        )
+    )
+    assert o_fill.effect == "emit"
+    assert o_fill.changes[0].record.data.placed == "2026-01-09"  # type: ignore[union-attr]
+
+    # 5. OrderLinkInput with conflicting order_id + order_source_id against existing order is rejected
+    with pytest.raises(NormalizationError) as exc_info:
+        engine.ingest(
+            PaymentEventsObservation(
+                **_base_meta("obs-bad-link", view="transactions_list", scope="tx-1"),
+                transactions=(
+                    ObservedTransactionInput(
+                        local_id="c_bad",
+                        status="completed",
+                        amount=SignedMoneyInput(amount=Decimal("-5.00"), currency="USD"),
+                        links=ObservedTransactionLinksInput(
+                            orders=(
+                                OrderLinkInput(
+                                    order_id="o1",
+                                    order_source_id="SRC-DIFFERENT",
+                                    state="confirmed",
+                                    basis="transactions_row",
+                                ),
+                            )
+                        ),
+                    ),
+                ),
+            )
+        )
+    assert exc_info.value.issues[0].code == "ambiguous_entity_identity"
+
+    # 6. Restoration source_id collision & stale index cleanup
+    engine.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-o2", observed_at="2026-01-10T12:00:00Z", scope="o2"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o2",
+                    source_id="SRC-O2",
+                    status="placed",
+                    currency="USD",
+                ),
+            ),
+        )
+    )
+    engine.ingest(
+        EntityRetractionObservation(
+            **_base_meta("obs-ret-o1", observed_at="2026-01-11T12:00:00Z"),
+            target_kind="order",
+            local_id="o1",
+        )
+    )
+    # Restoring o1 with o2's source_id must fail
+    with pytest.raises(NormalizationError) as exc_info:
+        engine.ingest(
+            EntityRestorationObservation(
+                **_base_meta("obs-res-o1-dup", observed_at="2026-01-12T12:00:00Z"),
+                target_kind="order",
+                local_id="o1",
+                order=ObservedOrderInput(
+                    local_id="o1",
+                    source_id="SRC-O2",
+                    status="placed",
+                    currency="USD",
+                ),
+            )
+        )
+    assert exc_info.value.issues[0].code == "ambiguous_entity_identity"
+
+    # Restoring o1 with a new source_id frees SRC-O1 from source_id_index
+    res_o1 = engine.ingest(
+        EntityRestorationObservation(
+            **_base_meta("obs-res-o1-new", observed_at="2026-01-12T12:00:00Z", event_date="2026-01-10"),
+            target_kind="order",
+            local_id="o1",
+            order=ObservedOrderInput(
+                local_id="o1",
+                source_id="SRC-O1-NEW",
+                status="delivered",
+                currency="USD",
+            ),
+        )
+    )
+    assert res_o1.effect == "emit"
+    assert res_o1.changes[0].record.data.placed == "2026-01-10"  # type: ignore[union-attr]
+    # A new order claiming freed SRC-O1 gets its own fresh local_id (not o1)
+    o3 = engine.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-o3", observed_at="2026-01-13T12:00:00Z", scope="o3"),
+            orders=(
+                ObservedOrderInput(
+                    source_id="SRC-O1",
+                    status="placed",
+                    currency="USD",
+                ),
+            ),
+        )
+    )
+    assert o3.changes[0].record.id != "o1"
+
+    # 7. Tied observed_at: partial payment update / sparse summary must not overwrite complete payment
+    engine.ingest(
+        PaymentEventsObservation(
+            **_base_meta(
+                "obs-pay-complete",
+                view="transactions_list",
+                scope="tx-tie",
+                observed_at="2026-01-15T10:00:00Z",
+                completeness="complete",
+            ),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c_tie",
+                    source_id="TX-TIE",
+                    status="completed",
+                    date="2026-01-15",
+                    amount=SignedMoneyInput(amount=Decimal("-20.00"), currency="USD"),
+                    tender=TenderHint(type="card"),
+                ),
+            ),
+        )
+    )
+    tie_partial = engine.ingest(
+        PaymentEventsObservation(
+            **_base_meta(
+                "obs-pay-partial-tie",
+                view="summary",
+                scope="tx-tie",
+                observed_at="2026-01-15T10:00:00Z",
+                completeness="partial",
+                replay_id="cap-partial",
+            ),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c_tie",
+                    source_id="TX-TIE",
+                    status="pending",
+                    amount=SignedMoneyInput(amount=Decimal("-20.00"), currency="USD"),
+                ),
+            ),
+        )
+    )
+    assert tie_partial.effect == "noop"
+    snap = engine.current_snapshot("amazon", "test-store", "charge", "c_tie")
+    assert snap is not None and snap.data.status == "completed"  # type: ignore[union-attr]
+
+    # Fresher sparse summary fills missing tender last4 while preserving type & status
+    fresher_sum = engine.ingest(
+        SparseSummaryObservation(
+            **_base_meta(
+                "obs-pay-sum-fresh",
+                view="summary",
+                scope="tx-tie",
+                observed_at="2026-01-16T10:00:00Z",
+                completeness="partial",
+                replay_id="cap-sum-fresh",
+            ),
+            payment=ObservedPaymentSummaryInput(
+                target_kind="charge",
+                local_id="c_tie",
+                tender=TenderHint(type="card", network="Visa", last4="4242"),
+            ),
+        )
+    )
+    assert fresher_sum.effect == "emit"
+    assert fresher_sum.changes[0].record.data.tender == TenderHint(  # type: ignore[union-attr]
+        type="card", network="Visa", last4="4242"
+    )
