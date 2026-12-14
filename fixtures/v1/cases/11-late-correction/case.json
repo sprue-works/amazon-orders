@@ -55,7 +55,17 @@
       "payload": {
         "charge_id": "c1",
         "order_id": "oA",
-        "state": "candidate"
+        "state": "candidate",
+        "basis": "amount_date_heuristic",
+        "status": "completed",
+        "date": "2026-03-07",
+        "amount": "-29.99",
+        "currency": "USD",
+        "tender": {
+          "type": "card",
+          "network": "Visa",
+          "last4": "8111"
+        }
       }
     },
     {
@@ -76,7 +86,17 @@
       "payload": {
         "charge_id": "c1",
         "order_id": "oB",
-        "state": "confirmed"
+        "state": "confirmed",
+        "basis": "related_transactions",
+        "status": "completed",
+        "date": "2026-03-07",
+        "amount": "-29.99",
+        "currency": "USD",
+        "tender": {
+          "type": "card",
+          "network": "Visa",
+          "last4": "8111"
+        }
       }
     },
     {
@@ -97,7 +117,17 @@
       "payload": {
         "charge_id": "c1",
         "order_id": "oC",
-        "state": "confirmed"
+        "state": "confirmed",
+        "basis": "invoice_reconciliation",
+        "status": "completed",
+        "date": "2026-03-07",
+        "amount": "-29.99",
+        "currency": "USD",
+        "tender": {
+          "type": "card",
+          "network": "Visa",
+          "last4": "8111"
+        }
       }
     }
   ],
@@ -128,6 +158,31 @@
               "link_section": "orders",
               "state": "candidate",
               "expected_count": 1
+            },
+            {
+              "id": "seq4-zero-confirmed-links",
+              "description": "c1 has zero confirmed order links at seq 4 before corrective evidence arrives.",
+              "stream": "primary",
+              "check": "link_count",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "link_section": "orders",
+              "state": "confirmed",
+              "expected_count": 0
+            },
+            {
+              "id": "seq4-candidate-a-id",
+              "description": "The single candidate link at seq 4 points to oA.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/orders/0/order_id",
+              "expected": "oA"
             },
             {
               "id": "seq4-no-confirmed-a",

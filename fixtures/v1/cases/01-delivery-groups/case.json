@@ -29,6 +29,33 @@
       "payload": {
         "order_ref": "111-0000001-0000001",
         "placed": "2026-01-10",
+        "status": "delivered",
+        "lines": [
+          {
+            "id": "l1",
+            "title": "Ceramic Mug",
+            "quantity": 1,
+            "unit_price": "12.00"
+          },
+          {
+            "id": "l2",
+            "title": "Cotton Dish Towel Set",
+            "quantity": 1,
+            "unit_price": "15.00"
+          },
+          {
+            "id": "l3",
+            "title": "Silicone Spatula",
+            "quantity": 1,
+            "unit_price": "13.00"
+          }
+        ],
+        "delivery_groups": [
+          "dg1",
+          "dg2",
+          "dg3"
+        ],
+        "tax": "3.20",
         "line_count": 3,
         "delivery_group_count": 3,
         "grand_total": "43.20",

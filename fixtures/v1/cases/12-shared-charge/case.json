@@ -193,8 +193,20 @@
         "expected_retracted": 0
       },
       {
+        "id": "oa-keeps-overlapping-l1",
+        "description": "oA preserves its local line id 'l1' independently.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "order",
+          "id": "oA"
+        },
+        "path": "/data/lines/0/id",
+        "expected": "l1"
+      },
+      {
         "id": "oa-and-ob-keep-overlapping-l1",
-        "description": "Both oA and oB preserve local line id 'l1' independently.",
+        "description": "oB also preserves its local line id 'l1' independently.",
         "stream": "primary",
         "check": "field_equals",
         "target": {

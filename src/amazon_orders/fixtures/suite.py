@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from decimal import Decimal
-from fractions import Fraction
+from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, InvalidOperation
 import json
 from pathlib import Path
 import re
@@ -35,11 +34,72 @@ _LINK_SECTION_TARGET_FIELD: dict[str, str] = {
 }
 
 
-def _parse_exact_magnitude(raw: str) -> Fraction | None:
-    """Parse a non-negative contract decimal string into an exact arbitrary-precision Fraction."""
+def _parse_exact_magnitude(raw: str) -> Decimal | None:
+    """Parse a non-negative contract decimal string into an exact Decimal (handles >4300 digits safely)."""
     if not isinstance(raw, str) or not _MAGNITUDE_RE.fullmatch(raw):
         return None
-    return Fraction(raw)
+    try:
+        return Decimal(raw)
+    except InvalidOperation:
+        return None
+
+
+def _exact_decimal_context(values: list[str]) -> Context:
+    """Create an isolated Decimal context sized to hold exact sums/differences without rounding."""
+    max_len = max((len(s) for s in values), default=1)
+    # Sum of up to N operands of length L needs at most L + 32 digits; clamp safely to MAX_PREC.
+    prec = min(max(64, max_len * 2 + 32), MAX_PREC)
+    return Context(prec=prec, Emax=MAX_EMAX, Emin=MIN_EMIN)
+
+
+def _typed_json_key(val: Any) -> tuple[str, str]:
+    """Return a type-preserving key distinguishing JSON strings from numbers and booleans."""
+    if isinstance(val, bool):
+        return ("bool", "true" if val else "false")
+    if isinstance(val, str):
+        return ("str", val)
+    if isinstance(val, (int, float, Decimal)):
+        return ("num", canonical_json(val))
+    return (type(val).__name__, canonical_json(val))
+
+
+def _canary_matches_text(token: str, text: str) -> bool:
+    """Check whether a privacy canary appears in text (case-insensitive, plus space/hyphen-stripped PAN match)."""
+    if token in text or token.lower() in text.lower():
+        return True
+    if token.isdigit() and len(token) >= 12:
+        compact = re.sub(r"[\s-]+", "", text)
+        if token in compact:
+            return True
+    return False
+
+
+def _redact_errors_for_case(errors: list[str], definition: Mapping[str, Any]) -> tuple[str, ...]:
+    """Ensure no diagnostic returned for a privacy-canary case echoes any forbidden canary substring."""
+    canaries = definition.get("privacy_canaries")
+    if not isinstance(canaries, Mapping):
+        return tuple(errors)
+    forbidden = canaries.get("forbidden_substrings")
+    if not isinstance(forbidden, list):
+        return tuple(errors)
+    indexed_tokens = [
+        (idx, tok)
+        for idx, tok in enumerate(forbidden)
+        if isinstance(tok, str) and tok
+    ]
+    # Redact longest tokens first so compound tokens (e.g. session-token=...) are scrubbed cleanly.
+    indexed_tokens.sort(key=lambda item: len(item[1]), reverse=True)
+    redacted: list[str] = []
+    for msg in errors:
+        clean = msg
+        for idx, tok in indexed_tokens:
+            placeholder = f"[REDACTED_CANARY_#{idx}]"
+            variants = {tok, json.dumps(tok, ensure_ascii=False)[1:-1]}
+            for variant in variants:
+                if variant and variant.lower() in clean.lower():
+                    clean = re.sub(re.escape(variant), placeholder, clean, flags=re.IGNORECASE)
+        redacted.append(clean)
+    return tuple(redacted)
 
 
 def default_fixtures_dir() -> Path:
@@ -142,10 +202,18 @@ def _iter_decoded_strings(value: Any) -> Iterator[str]:
         elif isinstance(node, int):
             yield str(node)
         elif isinstance(node, Decimal):
-            fixed = format(node, "f")
-            yield fixed
+            tup = node.as_tuple()
             plain = str(node)
-            if plain != fixed:
+            if (
+                isinstance(tup.exponent, int)
+                and abs(tup.exponent) <= 100
+                and len(tup.digits) + abs(tup.exponent) <= 200
+            ):
+                fixed = format(node, "f")
+                yield fixed
+                if plain != fixed:
+                    yield plain
+            else:
                 yield plain
         elif isinstance(node, float):
             yield repr(node)
@@ -274,7 +342,7 @@ def load_fixture_suite(fixtures_dir: Path | str | None = None) -> FixtureSuite:
     Defer case-level schema/key failures to `FixtureCase.load_errors` / `validate_fixture_case`
     so `validate_fixture_suite` returns error tuples instead of crashing with KeyError.
     """
-    base_dir = Path(fixtures_dir) if fixtures_dir is not None else default_fixtures_dir()
+    base_dir = Path(fixtures_dir).resolve() if fixtures_dir is not None else default_fixtures_dir()
     manifest_parsed = parse_json_strict((base_dir / "manifest.json").read_text(encoding="utf-8"))
     if not manifest_parsed.ok or not isinstance(manifest_parsed.value, dict):
         raise ValueError(f"Invalid manifest.json: {manifest_parsed.error}")
@@ -327,7 +395,7 @@ def load_fixture_suite(fixtures_dir: Path | str | None = None) -> FixtureSuite:
 
 def validate_fixture_manifest(fixtures_dir: Path | str | None = None) -> tuple[str, ...]:
     """Validate manifest.json schema, sequential numbering, uniqueness, and directory completeness."""
-    base_dir = Path(fixtures_dir) if fixtures_dir is not None else default_fixtures_dir()
+    base_dir = Path(fixtures_dir).resolve() if fixtures_dir is not None else default_fixtures_dir()
     errors: list[str] = []
 
     manifest_schema = _compile_json_schema(base_dir / "suite-manifest.schema.json")
@@ -577,7 +645,26 @@ def _evaluate_assertion(
                     f"Assertion {aid}: expected_applied_tender_amounts keys {sorted(expected_amounts.keys())} "
                     f"!= expected_applied_tender_ids {sorted(expected_applied_ids)}"
                 )
-            applied_sum = Fraction(0)
+            raw_amounts = [
+                gross_tot["value"]["amount"],
+                rem_tot["value"]["amount"],
+                assertion["expected_gross"],
+                assertion["expected_applied_tenders_sum"],
+                assertion["expected_remaining_due"],
+            ]
+            for tid in applied_ids:
+                pt = planned_by_id.get(tid)
+                if pt is not None and isinstance(pt.get("amount"), Mapping):
+                    amt_s = pt["amount"].get("amount")
+                    if isinstance(amt_s, str):
+                        raw_amounts.append(amt_s)
+            if isinstance(expected_amounts, Mapping):
+                for amt_s in expected_amounts.values():
+                    if isinstance(amt_s, str):
+                        raw_amounts.append(amt_s)
+            dec_ctx = _exact_decimal_context(raw_amounts)
+
+            applied_sum = Decimal("0")
             for tid in applied_ids:
                 pt = planned_by_id.get(tid)
                 if pt is None or pt.get("amount") is None:
@@ -606,7 +693,7 @@ def _evaluate_assertion(
                             errors.append(
                                 f"Assertion {aid}: applied tender {tid!r} amount {pt['amount']['amount']} != expected {expected_amounts[tid]}"
                             )
-                    applied_sum += pt_amt
+                    applied_sum = dec_ctx.add(applied_sum, pt_amt)
             exp_gross = _parse_exact_magnitude(assertion["expected_gross"])
             exp_applied = _parse_exact_magnitude(assertion["expected_applied_tenders_sum"])
             exp_rem = _parse_exact_magnitude(assertion["expected_remaining_due"])
@@ -623,7 +710,7 @@ def _evaluate_assertion(
                     errors.append(f"Assertion {aid}: applied sum {applied_sum} != expected {assertion['expected_applied_tenders_sum']}")
                 if rem_val != exp_rem:
                     errors.append(f"Assertion {aid}: remaining_due {rem_tot['value']['amount']} != expected {assertion['expected_remaining_due']}")
-                if gross_val - applied_sum != rem_val:
+                if dec_ctx.subtract(gross_val, applied_sum) != rem_val:
                     errors.append(
                         f"Assertion {aid}: double-deduction / arithmetic mismatch: "
                         f"{gross_tot['value']['amount']} - {applied_sum} != {rem_tot['value']['amount']}"
@@ -634,8 +721,7 @@ def _evaluate_assertion(
             for (kind, _cid), rec in active.items():
                 if kind != "charge":
                     continue
-                order_links = rec["data"]["links"].get("orders") or []
-                if any(lnk["order_id"] == order_id for lnk in order_links):
+                if order_id in _extract_linked_order_ids(rec["data"]["links"]):
                     linked_charges += 1
             if linked_charges != assertion["expected_charge_count_for_order"]:
                 errors.append(
@@ -649,16 +735,29 @@ def _evaluate_assertion(
         if not isinstance(canaries, Mapping):
             return [f"Assertion {aid}: case lacks privacy_canaries section"]
         forbidden = canaries["forbidden_substrings"]
-        # Verify raw samples actually contain every canary (prevents vacuous test).
+        forbidden_set = set(forbidden)
+        # Verify raw samples actually contain every declared canary (prevents vacuous test).
         raw_blob = "\n".join(s["raw_text"] for s in canaries["raw_capture_samples"])
         for idx, token in enumerate(forbidden):
             if token not in raw_blob:
                 errors.append(
                     f"Assertion {aid}: privacy canary #{idx} is missing from raw_capture_samples (vacuous check)"
                 )
+        for sample in canaries["raw_capture_samples"]:
+            sid = sample["sample_id"]
+            for tok in sample["contains_canaries"]:
+                if tok not in forbidden_set:
+                    errors.append(
+                        f"Assertion {aid}: raw_capture_samples[{sid!r}] lists an undeclared canary token"
+                    )
+                elif tok not in sample["raw_text"]:
+                    errors.append(
+                        f"Assertion {aid}: raw_capture_samples[{sid!r}] declares a canary missing from its raw_text"
+                    )
 
-        # Scan BOTH decoded JSON keys/string/numeric scalars (catches \", \uXXXX, and JSON ints/Decimals)
-        # AND raw wire text for streams and stream-info. Never echo raw canary values in diagnostics.
+        # Scan BOTH decoded JSON keys/string/numeric scalars (catches \", \uXXXX, JSON ints/Decimals,
+        # case-folded text, and spaced/hyphenated PANs) AND raw wire text for streams and stream-info.
+        # Never echo raw canary values in diagnostics.
         decoded_surfaces: list[tuple[str, Any]] = [
             ("observations", case.definition["observations"]),
             ("expected_snapshots", case.expected_snapshots),
@@ -672,7 +771,7 @@ def _evaluate_assertion(
             leaked_indices: set[int] = set()
             for decoded_str in _iter_decoded_strings(obj):
                 for idx, token in enumerate(forbidden):
-                    if token in decoded_str and idx not in leaked_indices:
+                    if idx not in leaked_indices and _canary_matches_text(token, decoded_str):
                         leaked_indices.add(idx)
                         errors.append(
                             f"Assertion {aid}: privacy canary #{idx} leaked into {surface_name}"
@@ -681,7 +780,7 @@ def _evaluate_assertion(
         for s_name, (jsonl_text, info_text) in stream_texts.items():
             for surface_name, text in ((f"stream_raw:{s_name}", jsonl_text), (f"stream_info_raw:{s_name}", info_text)):
                 for idx, token in enumerate(forbidden):
-                    if token in text:
+                    if _canary_matches_text(token, text):
                         errors.append(
                             f"Assertion {aid}: privacy canary #{idx} leaked into {surface_name}"
                         )
@@ -698,10 +797,11 @@ def validate_fixture_case(
 ) -> tuple[str, ...]:
     """Validate one fixture case end-to-end offline (schema, framing, semantics, snapshots, replay, assertions)."""
     contract = validator or create_contract_validator()
-    fixtures_dir = case.case_dir.parents[1]
+    resolved_case_dir = case.case_dir.resolve()
+    fixtures_dir = resolved_case_dir.parents[1]
     if repo_root is not None:
-        root = repo_root
-    elif (fixtures_dir.parents[1] / "examples").is_dir():
+        root = Path(repo_root).resolve()
+    elif len(fixtures_dir.parents) >= 2 and (fixtures_dir.parents[1] / "examples").is_dir():
         root = fixtures_dir.parents[1]
     else:
         root = _REPO_ROOT
@@ -712,7 +812,7 @@ def validate_fixture_case(
     for err in case_schema.iter_errors(case.definition):
         errors.append(f"{case.id}: case.json schema error at {list(err.absolute_path)}: {err.message}")
     if errors:
-        return tuple(errors)
+        return _redact_errors_for_case(errors, case.definition)
 
     # 2. Check manifest metadata consistency.
     for field_name in ("number", "id", "title", "evidence_status", "phase0_observed", "table_group"):
@@ -729,7 +829,7 @@ def validate_fixture_case(
             errors.append(f"{case.id}: duplicate stream name {s_name!r}")
         stream_specs[s_name] = spec
     if errors:
-        return tuple(errors)
+        return _redact_errors_for_case(errors, case.definition)
 
     parsed_records_by_stream: dict[str, list[dict[str, Any]]] = {}
     applied_records_by_stream: dict[str, list[dict[str, Any]]] = {}
@@ -901,20 +1001,36 @@ def validate_fixture_case(
         retracted_by_stream[s_name] = retracted_map
 
     if errors:
-        return tuple(errors)
+        return _redact_errors_for_case(errors, case.definition)
 
-    # 4. Validate observation-to-stream consistency (sequences, timestamps, views, and salient facts).
+    # 4. Validate observation-to-stream consistency (sequences, kinds, timestamps, views, and salient facts).
     seen_obs_ids: set[str] = set()
     produced_by_stream: dict[str, list[int]] = {name: [] for name in stream_specs}
     records_by_stream_seq: dict[str, dict[int, dict[str, Any]]] = {
         s_name: {r["seq"]: r for r in recs}
         for s_name, recs in parsed_records_by_stream.items()
     }
-    reject_bytes_raws = [
-        chk["raw_jsonl"]
-        for chk in case.definition["assertions"]["sequence_and_replay_checks"]
-        if chk.get("check") == "reject_stream_bytes" and isinstance(chk.get("raw_jsonl"), str)
-    ]
+    rejected_typed_values: set[tuple[str, str]] = set()
+    for chk in case.definition["assertions"]["sequence_and_replay_checks"]:
+        if chk.get("check") != "reject_stream_bytes":
+            continue
+        inst_path = chk.get("expected_instance_path")
+        raw_jsonl = chk.get("raw_jsonl")
+        if not isinstance(inst_path, str) or not isinstance(raw_jsonl, str):
+            continue
+        for line in raw_jsonl.splitlines():
+            if not line.strip():
+                continue
+            parsed_line = parse_json_strict(line)
+            if not parsed_line.ok or not isinstance(parsed_line.value, Mapping):
+                continue
+            try:
+                exists, val = _resolve_pointer(parsed_line.value, inst_path)
+            except ValueError:
+                continue
+            if exists:
+                rejected_typed_values.add(_typed_json_key(val))
+
     for obs in case.definition["observations"]:
         oid = obs["observation_id"]
         if oid in seen_obs_ids:
@@ -942,12 +1058,29 @@ def validate_fixture_case(
 
         by_seq_map = records_by_stream_seq.get(s_name, {})
         payload = obs.get("payload") or {}
+        obs_kind = obs["kind"]
         if obs["expected_effect"] == "emit":
             unique_seqs = list(dict.fromkeys(seqs))
             for seq in unique_seqs:
                 rec = by_seq_map.get(seq)
                 if rec is None:
                     continue
+                if obs_kind == "order_snapshot" and rec["kind"] != "order":
+                    errors.append(
+                        f"{case.id}/{s_name}: observation {oid} kind='order_snapshot' emitted {rec['kind']!r} at seq {seq}"
+                    )
+                elif obs_kind in ("payment_events", "link_correction") and rec["kind"] not in ("charge", "refund"):
+                    errors.append(
+                        f"{case.id}/{s_name}: observation {oid} kind={obs_kind!r} emitted {rec['kind']!r} at seq {seq}"
+                    )
+                elif obs_kind == "entity_retraction" and rec.get("retracted") is not True:
+                    errors.append(
+                        f"{case.id}/{s_name}: observation {oid} kind='entity_retraction' did not emit tombstone at seq {seq}"
+                    )
+                elif obs_kind == "entity_restoration" and rec.get("retracted") is not False:
+                    errors.append(
+                        f"{case.id}/{s_name}: observation {oid} kind='entity_restoration' did not emit retracted=false at seq {seq}"
+                    )
                 if rec["observed_at"] != obs["observed_at"]:
                     errors.append(
                         f"{case.id}/{s_name}: observation {oid} observed_at={obs['observed_at']!r} "
@@ -976,6 +1109,56 @@ def validate_fixture_case(
                                 f"{case.id}/{s_name}: observation {oid} status={payload['status']!r} "
                                 f"!= seq {rec['seq']} status={rec_data['status']!r}"
                             )
+                        if isinstance(payload.get("date"), str) and rec_data["date"] != payload["date"]:
+                            errors.append(
+                                f"{case.id}/{s_name}: observation {oid} date={payload['date']!r} "
+                                f"!= seq {rec['seq']} date={rec_data['date']!r}"
+                            )
+                        order_links = rec_data["links"].get("orders") or []
+                        if isinstance(payload.get("order_id"), str) and isinstance(payload.get("state"), str):
+                            if not any(
+                                lnk.get("order_id") == payload["order_id"] and lnk.get("state") == payload["state"]
+                                for lnk in order_links
+                            ):
+                                errors.append(
+                                    f"{case.id}/{s_name}: observation {oid} link ({payload['order_id']!r}, {payload['state']!r}) "
+                                    f"missing from seq {rec['seq']} links.orders"
+                                )
+                        if rec["kind"] == "refund" and isinstance(payload.get("charge_id"), str) and isinstance(payload.get("state"), str):
+                            charge_links = rec_data["links"].get("charges") or []
+                            if not any(
+                                lnk.get("charge_id") == payload["charge_id"] and lnk.get("state") == payload["state"]
+                                for lnk in charge_links
+                            ):
+                                errors.append(
+                                    f"{case.id}/{s_name}: observation {oid} charge link ({payload['charge_id']!r}, {payload['state']!r}) "
+                                    f"missing from seq {rec['seq']} links.charges"
+                                )
+                        for share_key, target_oid in (("oA_share", "oA"), ("oB_share", "oB")):
+                            if share_key in payload:
+                                expected_share = payload[share_key]
+                                matched_lnk = next(
+                                    (lnk for lnk in order_links if lnk.get("order_id") == target_oid),
+                                    None,
+                                )
+                                actual_share = (
+                                    None
+                                    if matched_lnk is None or matched_lnk.get("amount") is None
+                                    else matched_lnk["amount"].get("amount")
+                                )
+                                if matched_lnk is None or actual_share != expected_share:
+                                    errors.append(
+                                        f"{case.id}/{s_name}: observation {oid} {share_key}={expected_share!r} "
+                                        f"!= seq {rec['seq']} {target_oid} share={actual_share!r}"
+                                    )
+                        if isinstance(payload.get("withdrawn_links"), list):
+                            remaining_oids = {lnk.get("order_id") for lnk in order_links}
+                            for withdrawn_oid in payload["withdrawn_links"]:
+                                if withdrawn_oid in remaining_oids:
+                                    errors.append(
+                                        f"{case.id}/{s_name}: observation {oid} withdrew {withdrawn_oid!r} "
+                                        f"but seq {rec['seq']} still links it"
+                                    )
                     elif rec["kind"] == "order":
                         if isinstance(payload.get("placed"), str) and rec_data["placed"] != payload["placed"]:
                             errors.append(
@@ -988,7 +1171,7 @@ def validate_fixture_case(
                                 f"!= seq {rec['seq']} status={rec_data['status']!r}"
                             )
                         totals = rec_data.get("totals") or []
-                        for tot_key in ("grand_total", "total"):
+                        for tot_key in ("grand_total", "total", "gross", "remaining_due"):
                             if isinstance(payload.get(tot_key), str):
                                 if not any(t["value"]["amount"] == payload[tot_key] for t in totals):
                                     errors.append(
@@ -1001,39 +1184,84 @@ def validate_fixture_case(
                                     f"{case.id}/{s_name}: observation {oid} total_basis={payload['total_basis']!r} "
                                     f"not found in seq {rec['seq']} totals"
                                 )
-            if isinstance(payload.get("transactions"), list):
-                txs = payload["transactions"]
-                if len(txs) != len(unique_seqs):
+                        planned_tenders = rec_data.get("planned_tenders") or []
+                        for tender_key, tender_type in (
+                            ("gift_card", "gift_card"),
+                            ("gift", "gift_card"),
+                            ("gift_funding", "gift_card"),
+                            ("rewards", "rewards_points"),
+                            ("explicit_card", "card"),
+                        ):
+                            if isinstance(payload.get(tender_key), str):
+                                if not any(
+                                    pt.get("type") == tender_type
+                                    and isinstance(pt.get("amount"), Mapping)
+                                    and pt["amount"].get("amount") == payload[tender_key]
+                                    for pt in planned_tenders
+                                ):
+                                    errors.append(
+                                        f"{case.id}/{s_name}: observation {oid} {tender_key}={payload[tender_key]!r} "
+                                        f"not found in seq {rec['seq']} planned_tenders"
+                                    )
+            elif len(unique_seqs) > 1 and isinstance(payload.get("orders"), list) and isinstance(payload.get("amount"), str):
+                if len(payload["orders"]) != len(unique_seqs):
                     errors.append(
-                        f"{case.id}/{s_name}: observation {oid} transactions count {len(txs)} != emits {len(unique_seqs)}"
+                        f"{case.id}/{s_name}: observation {oid} orders count {len(payload['orders'])} != emits {len(unique_seqs)}"
                     )
                 else:
-                    for tx, seq in zip(txs, unique_seqs, strict=True):
+                    for expected_oid, seq in zip(payload["orders"], unique_seqs, strict=True):
                         rec = by_seq_map.get(seq)
-                        if rec is None or rec.get("retracted") is True or rec["kind"] not in ("charge", "refund"):
+                        if rec is None or rec.get("retracted") is True or rec["kind"] != "order":
                             continue
-                        if isinstance(tx.get("amount"), str) and rec["data"]["amount"]["amount"] != tx["amount"]:
+                        if rec["id"] != expected_oid:
                             errors.append(
-                                f"{case.id}/{s_name}: observation {oid} tx amount={tx['amount']!r} "
-                                f"!= seq {seq} amount={rec['data']['amount']['amount']!r}"
+                                f"{case.id}/{s_name}: observation {oid} order {expected_oid!r} != seq {seq} id={rec['id']!r}"
                             )
-                        if isinstance(tx.get("date"), str) and rec["data"]["date"] != tx["date"]:
+                        totals = rec["data"].get("totals") or []
+                        if not any(t["value"]["amount"] == payload["amount"] for t in totals):
                             errors.append(
-                                f"{case.id}/{s_name}: observation {oid} tx date={tx['date']!r} "
-                                f"!= seq {seq} date={rec['data']['date']!r}"
+                                f"{case.id}/{s_name}: observation {oid} amount={payload['amount']!r} not found in seq {seq} totals"
                             )
-                        if isinstance(tx.get("status"), str) and rec["data"]["status"] != tx["status"]:
-                            errors.append(
-                                f"{case.id}/{s_name}: observation {oid} tx status={tx['status']!r} "
-                                f"!= seq {seq} status={rec['data']['status']!r}"
-                            )
+
+            for tx_list_key in ("transactions", "rows"):
+                if isinstance(payload.get(tx_list_key), list):
+                    txs = payload[tx_list_key]
+                    if len(txs) != len(unique_seqs):
+                        errors.append(
+                            f"{case.id}/{s_name}: observation {oid} {tx_list_key} count {len(txs)} != emits {len(unique_seqs)}"
+                        )
+                    else:
+                        for tx_idx, (tx, seq) in enumerate(zip(txs, unique_seqs, strict=True)):
+                            if not isinstance(tx, Mapping):
+                                errors.append(
+                                    f"{case.id}/{s_name}: observation {oid} {tx_list_key}[{tx_idx}] must be an object; "
+                                    f"got {type(tx).__name__}"
+                                )
+                                continue
+                            rec = by_seq_map.get(seq)
+                            if rec is None or rec.get("retracted") is True or rec["kind"] not in ("charge", "refund"):
+                                continue
+                            if isinstance(tx.get("amount"), str) and rec["data"]["amount"]["amount"] != tx["amount"]:
+                                errors.append(
+                                    f"{case.id}/{s_name}: observation {oid} tx amount={tx['amount']!r} "
+                                    f"!= seq {seq} amount={rec['data']['amount']['amount']!r}"
+                                )
+                            if isinstance(tx.get("date"), str) and rec["data"]["date"] != tx["date"]:
+                                errors.append(
+                                    f"{case.id}/{s_name}: observation {oid} tx date={tx['date']!r} "
+                                    f"!= seq {seq} date={rec['data']['date']!r}"
+                                )
+                            if isinstance(tx.get("status"), str) and rec["data"]["status"] != tx["status"]:
+                                errors.append(
+                                    f"{case.id}/{s_name}: observation {oid} tx status={tx['status']!r} "
+                                    f"!= seq {seq} status={rec['data']['status']!r}"
+                                )
         elif obs["expected_effect"] == "reject" and isinstance(payload.get("bad_amounts"), list):
             for bad_amt in payload["bad_amounts"]:
-                needle = canonical_json(bad_amt)
-                if not any(needle in raw_jsonl for raw_jsonl in reject_bytes_raws):
+                if _typed_json_key(bad_amt) not in rejected_typed_values:
                     errors.append(
                         f"{case.id}/{s_name}: observation {oid} bad_amount {bad_amt!r} "
-                        f"is not exercised by any reject_stream_bytes check"
+                        f"is not exercised with matching JSON type at any reject_stream_bytes expected_instance_path"
                     )
 
     for s_name, records in parsed_records_by_stream.items():
@@ -1549,7 +1777,7 @@ def validate_fixture_case(
                         f"{case.id}: privacy canary #{idx} is not exercised by any privacy_diagnostic_redaction check"
                     )
 
-    return tuple(errors)
+    return _redact_errors_for_case(errors, case.definition)
 
 
 def validate_fixture_suite(

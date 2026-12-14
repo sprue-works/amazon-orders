@@ -48,7 +48,17 @@
       "notes": "Initial charge c1 with confirmed order link to o1.",
       "payload": {
         "charge_id": "c1",
-        "order_id": "o1"
+        "order_id": "o1",
+        "state": "confirmed",
+        "status": "completed",
+        "date": "2026-03-17",
+        "amount": "-22.00",
+        "currency": "USD",
+        "tender": {
+          "type": "card",
+          "network": "Visa",
+          "last4": "8444"
+        }
       }
     },
     {
@@ -87,6 +97,15 @@
       "notes": "Explicit corrective observation withdraws the order link (links.orders = []).",
       "payload": {
         "charge_id": "c1",
+        "status": "completed",
+        "date": "2026-03-17",
+        "amount": "-22.00",
+        "currency": "USD",
+        "tender": {
+          "type": "card",
+          "network": "Visa",
+          "last4": "8444"
+        },
         "withdrawn_links": [
           "o1"
         ]
@@ -130,7 +149,17 @@
       "payload": {
         "charge_id": "c1",
         "retracted": false,
-        "order_id": "o1"
+        "order_id": "o1",
+        "state": "confirmed",
+        "status": "completed",
+        "date": "2026-03-17",
+        "amount": "-22.00",
+        "currency": "USD",
+        "tender": {
+          "type": "card",
+          "network": "Visa",
+          "last4": "8444"
+        }
       }
     }
   ],

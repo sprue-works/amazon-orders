@@ -216,7 +216,7 @@ def test_case15_cli_empty_replacement_stream_rejects_old_store_and_accepts_new()
     assert json.loads(accepted.stdout)["records_applied"] == 0
 
 
-def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
+def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Negative meta-tests proving the offline fixture validator catches broken fixtures."""
     copied = tmp_path / "fixtures-v1"
     shutil.copytree(default_fixtures_dir(), copied)
@@ -246,13 +246,15 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
     c01_stream.write_bytes(orig_c01_stream)
     c01_snaps.write_bytes(orig_c01_snaps)
 
-    # 2. Case 08 privacy scanning catches HTML quotes, \uXXXX escapes, JSON integers,
-    #    non-echoing failure diagnostics, and vacuous diagnostic redaction checks.
+    # 2. Case 08 privacy scanning catches HTML quotes, \uXXXX escapes, JSON integers, standalone session token,
+    #    spaced PAN, tiny-exponent Decimal, zero raw canary echo in ANY diagnostic, and vacuous redaction checks.
     c08_case = copied / "cases" / "08-privacy" / "case.json"
     orig_c08 = c08_case.read_bytes()
     doc08 = json.loads(orig_c08.decode("utf-8"))
-    html_canary = doc08["privacy_canaries"]["forbidden_substrings"][5]
+    html_canary = doc08["privacy_canaries"]["forbidden_substrings"][-1]
+    html_idx = len(doc08["privacy_canaries"]["forbidden_substrings"]) - 1
     pan_canary = doc08["privacy_canaries"]["forbidden_substrings"][2]
+    sess_val_canary = doc08["privacy_canaries"]["forbidden_substrings"][4]
     assert '"' in html_canary
 
     doc08["observations"][0]["payload"]["leaked_html"] = html_canary
@@ -262,8 +264,37 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
         validator=VALIDATOR,
         repo_root=REPO_ROOT,
     )
-    assert any("no-privacy-canaries-leaked" in e and "canary #5" in e for e in errs), errs
+    assert any("no-privacy-canaries-leaked" in e and f"canary #{html_idx}" in e for e in errs), errs
     assert all(html_canary not in e for e in errs), errs
+
+    # Standalone session token and spaced PAN must be caught; putting PAN into payload.amount must not echo it.
+    doc08_sess = json.loads(orig_c08.decode("utf-8"))
+    doc08_sess["observations"][0]["payload"]["session_token"] = sess_val_canary
+    doc08_sess["observations"][0]["payload"]["spaced_pan"] = "4111 1111 1111 4242"
+    doc08_sess["observations"][1]["payload"]["amount"] = pan_canary
+    c08_case.write_text(json.dumps(doc08_sess, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("08-privacy"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("canary #4" in e for e in errs), errs
+    assert any("canary #2" in e for e in errs), errs
+    assert all(pan_canary not in e and sess_val_canary not in e for e in errs), errs
+
+    # Tiny scientific-notation Decimal in observation payload must scan safely without memory blowup.
+    doc08_tiny = json.loads(orig_c08.decode("utf-8"))
+    doc08_tiny["observations"][0]["payload"]["tiny"] = "PLACEHOLDER_TINY"
+    c08_case.write_text(
+        json.dumps(doc08_tiny, indent=2).replace('"PLACEHOLDER_TINY"', "1e-99999999") + "\n",
+        encoding="utf-8",
+    )
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("08-privacy"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert errs == (), errs
 
     doc08_uni = json.loads(orig_c08.decode("utf-8"))
     doc08_uni["observations"][0]["payload"]["leaked_pan"] = "PLACEHOLDER_PAN"
@@ -353,6 +384,22 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
         repo_root=REPO_ROOT,
     )
     assert any("seq5-confirmed-b-state" in e for e in errs), errs
+
+    # Appending an extra confirmed link to oB at seq 4 alongside candidate oA must fail.
+    c11_seq4 = [json.loads(line) for line in orig_c11_stream.decode("utf-8").splitlines()]
+    c11_seq4[3]["data"]["links"]["orders"].append(
+        {"order_id": "oB", "state": "confirmed", "basis": "related_transactions", "amount": None}
+    )
+    c11_stream.write_text(
+        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c11_seq4),
+        encoding="utf-8",
+    )
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("11-late-correction"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("seq4-zero-confirmed-links" in e for e in errs), errs
     c11_stream.write_bytes(orig_c11_stream)
 
     c04_case = copied / "cases" / "04-ambiguous-twins" / "case.json"
@@ -395,7 +442,46 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
         repo_root=REPO_ROOT,
     )
     assert any("seq3-oa-link-id" in e for e in errs), errs
+
+    # Renaming oA's line l1 -> l2 in Case 12 must fail oa-keeps-overlapping-l1.
+    c12_snaps = copied / "cases" / "12-shared-charge" / "expected-snapshots.json"
+    orig_c12_snaps = c12_snaps.read_bytes()
+    c12_l2 = [json.loads(line) for line in orig_c12_stream.decode("utf-8").splitlines()]
+    c12_l2[0]["data"]["lines"][0]["id"] = "l2"
+    c12_stream.write_text(
+        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c12_l2),
+        encoding="utf-8",
+    )
+    s12 = json.loads(orig_c12_snaps.decode("utf-8"))
+    for rec in s12["streams"]["primary"]["active"]:
+        if rec["id"] == "oA":
+            rec["data"]["lines"][0]["id"] = "l2"
+    c12_snaps.write_text(json.dumps(s12, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("12-shared-charge"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("oa-keeps-overlapping-l1" in e for e in errs), errs
     c12_stream.write_bytes(orig_c12_stream)
+    c12_snaps.write_bytes(orig_c12_snaps)
+
+    # Case 13 omitting parent charge link at seq 4 (collapsing rev 2 into rev 3) must fail.
+    c13_stream = copied / "cases" / "13-refund-first" / "expected-stream.jsonl"
+    orig_c13_stream = c13_stream.read_bytes()
+    c13_lines = [json.loads(line) for line in orig_c13_stream.decode("utf-8").splitlines()]
+    c13_lines[3]["data"]["links"]["charges"] = None
+    c13_stream.write_text(
+        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c13_lines),
+        encoding="utf-8",
+    )
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("13-refund-first"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("seq4-confirmed-parent-charge-id" in e for e in errs), errs
+    c13_stream.write_bytes(orig_c13_stream)
 
     c14_stream = copied / "cases" / "14-restoration" / "expected-stream.jsonl"
     orig_c14_stream = c14_stream.read_bytes()
@@ -484,9 +570,46 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
     )
     assert any("arithmetic mismatch" in e for e in errs), errs
 
-    # Malformed expected_gross "$50.00" fails schema validation cleanly (no InvalidOperation).
+    # Malformed expected_gross "$50.00" fails schema validation cleanly (no InvalidOperation),
+    # and >4300-digit expected_gross fails with mismatch cleanly (no int_max_str_digits ValueError).
     c05_stream.write_bytes(orig_c05_stream)
     c05_snaps.write_bytes(orig_c05_snaps)
+    doc05_big = json.loads(orig_c05_case.decode("utf-8"))
+    for a in doc05_big["assertions"]["must_stay_unknown"]:
+        if a["id"] == "explicit-funding-no-double-deduction":
+            a["expected_gross"] = "5" + "0" * 4400
+    c05_case.write_text(json.dumps(doc05_big, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("05-mixed-coverage"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("explicit-funding-no-double-deduction" in e and "gross" in e for e in errs), errs
+
+    # Linking c_multi to o_gift_only via links.lines must fail expected_charge_count_for_order=0.
+    c05_case.write_bytes(orig_c05_case)
+    c05_ln = [json.loads(line) for line in orig_c05_stream.decode("utf-8").splitlines()]
+    c05_ln[2]["data"]["links"]["lines"] = [
+        {"order_id": "o_gift_only", "line_id": "l1", "state": "confirmed", "basis": "test"}
+    ]
+    c05_stream.write_text(
+        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c05_ln),
+        encoding="utf-8",
+    )
+    s05_ln = copy.deepcopy(json.loads(orig_c05_snaps.decode("utf-8")))
+    for rec in s05_ln["streams"]["primary"]["active"]:
+        if rec["id"] == "c_multi":
+            rec["data"]["links"]["lines"] = c05_ln[2]["data"]["links"]["lines"]
+    c05_snaps.write_text(json.dumps(s05_ln, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("05-mixed-coverage"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("gift-only-no-double-deduction" in e and "linked charges" in e for e in errs), errs
+    c05_stream.write_bytes(orig_c05_stream)
+    c05_snaps.write_bytes(orig_c05_snaps)
+
     doc05_bad = json.loads(orig_c05_case.decode("utf-8"))
     for a in doc05_bad["assertions"]["must_stay_unknown"]:
         if a["id"] == "explicit-funding-no-double-deduction":
@@ -544,6 +667,21 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
         repo_root=REPO_ROOT,
     )
     assert any("published prefix" in e for e in errs), errs
+
+    # Deleting reject-malformed-money-float must fail bad_amount 18.0 typed check (not fooled by "$18.00").
+    doc07_nofloat = json.loads(orig_c07_case.decode("utf-8"))
+    doc07_nofloat["assertions"]["sequence_and_replay_checks"] = [
+        chk
+        for chk in doc07_nofloat["assertions"]["sequence_and_replay_checks"]
+        if chk["id"] != "reject-malformed-money-float"
+    ]
+    c07_case.write_text(json.dumps(doc07_nofloat, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("07-recovery"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("bad_amount" in e and "18.0" in e for e in errs), errs
     c07_case.write_bytes(orig_c07_case)
 
     c07_lines = [json.loads(line) for line in orig_c07_stream.decode("utf-8").splitlines()]
@@ -727,6 +865,17 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
     )
     assert any("case.json schema error" in e for e in errs), errs
 
+    # Malformed non-object item in Case 01 transactions array returns an error tuple (no AttributeError).
+    doc01_null_tx = json.loads(orig_c01_case.decode("utf-8"))
+    doc01_null_tx["observations"][1]["payload"]["transactions"] = [None]
+    c01_case.write_text(json.dumps(doc01_null_tx, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("01-delivery-groups"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("must be an object" in e for e in errs), errs
+
     # Missing required key in case.json must return validation errors via validate_fixture_suite (no KeyError).
     doc01_missing = json.loads(orig_c01_case.decode("utf-8"))
     del doc01_missing["expected_snapshots_file"]
@@ -734,6 +883,13 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
     suite_errs = validate_fixture_suite(copied, validator=VALIDATOR, repo_root=REPO_ROOT)
     assert any("expected_snapshots_file" in e for e in suite_errs), suite_errs
     c01_case.write_bytes(orig_c01_case)
+
+    # Shallow relative fixtures_dir (e.g. "v1" from fixtures/) must not raise IndexError.
+    monkeypatch.chdir(REPO_ROOT / "fixtures")
+    assert validate_fixture_case(
+        load_fixture_suite("v1").get_case("09-portability"),
+        validator=VALIDATOR,
+    ) == ()
 
     # 10. Dropping a case from manifest.json must fail manifest validation.
     manifest_path = copied / "manifest.json"
