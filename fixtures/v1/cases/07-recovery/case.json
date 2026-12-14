@@ -287,11 +287,13 @@
       },
       {
         "id": "reject-interrupted-partial-final-record",
-        "description": "An interrupted write lacking trailing LF is rejected as partial_final_record.",
+        "description": "An interrupted write lacking trailing LF is rejected as partial_final_record while preserving the applied seq 1 prefix for retry.",
         "stream": "primary",
         "check": "reject_stream_bytes",
         "raw_jsonl": "{\"v\":1,\"source\":\"amazon\",\"store_id\":\"fix-07\",\"seq\":1,\"kind\":\"order\",\"id\":\"o1\",\"rev\":1,\"source_id\":\"111-0000007-0000001\",\"observed_at\":\"2026-03-01T10:00:00Z\",\"data\":{\"placed\":\"2026-03-01\",\"status\":\"placed\",\"currency\":\"USD\",\"lines\":[{\"id\":\"l1\",\"title\":\"Paper Clips Box\",\"quantity\":2,\"unit_price\":{\"amount\":\"12.00\",\"currency\":\"USD\"}}],\"delivery_groups\":null,\"adjustments\":[],\"planned_tenders\":null,\"totals\":[{\"label\":\"Grand Total\",\"value\":{\"amount\":\"24.00\",\"currency\":\"USD\"},\"scope\":\"order\",\"basis\":\"before_tenders\"}],\"coverage\":{\"lines\":{\"state\":\"complete\",\"scope\":\"o1\",\"view\":\"order_details\",\"observed_at\":\"2026-03-01T10:00:00Z\"},\"planned_tenders\":{\"state\":\"unknown\"},\"payments\":{\"state\":\"unknown\"}},\"merchant\":{\"name\":\"Example Marketplace\"}}}\n{\"v\":1,\"source\":\"amazon\",\"store_id\":\"fix-07\",",
-        "expected_error_code": "partial_final_record"
+        "expected_error_code": "partial_final_record",
+        "expected_applied_before_error": 1,
+        "expected_max_seq_before_error": 1
       },
       {
         "id": "reject-malformed-money-currency-symbol",

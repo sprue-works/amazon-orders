@@ -58,6 +58,12 @@
             "uniqueItems": true,
             "items": { "type": "string", "minLength": 1 }
           },
+          "reconsidered_charge_ids": {
+            "description": "All charge IDs touched by any refund links.charges replacement across revisions.",
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1 }
+          },
           "invalidated_order_ids": {
             "description": "Subset of previously linked order IDs that are no longer linked to the replacing payment entity in the final snapshot.",
             "type": "array",

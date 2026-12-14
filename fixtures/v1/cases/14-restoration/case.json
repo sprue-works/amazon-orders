@@ -219,6 +219,28 @@
               },
               "path": "/data/links/orders",
               "expected": []
+            },
+            {
+              "id": "seq3-lines-stay-null",
+              "description": "links.lines stays null after explicit order link withdrawal.",
+              "stream": "primary",
+              "check": "field_is_null",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/lines"
+            },
+            {
+              "id": "seq3-delivery-groups-stay-null",
+              "description": "links.delivery_groups stays null after explicit order link withdrawal.",
+              "stream": "primary",
+              "check": "field_is_null",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/delivery_groups"
             }
           ]
         },

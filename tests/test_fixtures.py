@@ -267,11 +267,11 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     assert any("no-privacy-canaries-leaked" in e and f"canary #{html_idx}" in e for e in errs), errs
     assert all(html_canary not in e for e in errs), errs
 
-    # Standalone session token and spaced PAN must be caught; putting PAN into payload.amount must not echo it.
+    # Standalone session token and spaced PAN (even inside an error-interpolated amount field)
+    # must be caught and scrubbed from ALL diagnostics.
     doc08_sess = json.loads(orig_c08.decode("utf-8"))
     doc08_sess["observations"][0]["payload"]["session_token"] = sess_val_canary
-    doc08_sess["observations"][0]["payload"]["spaced_pan"] = "4111 1111 1111 4242"
-    doc08_sess["observations"][1]["payload"]["amount"] = pan_canary
+    doc08_sess["observations"][1]["payload"]["amount"] = "4111 1111 1111 4242"
     c08_case.write_text(json.dumps(doc08_sess, indent=2) + "\n", encoding="utf-8")
     errs = validate_fixture_case(
         load_fixture_suite(copied).get_case("08-privacy"),
@@ -280,7 +280,20 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     )
     assert any("canary #4" in e for e in errs), errs
     assert any("canary #2" in e for e in errs), errs
-    assert all(pan_canary not in e and sess_val_canary not in e for e in errs), errs
+    assert all("4111 1111 1111 4242" not in e and pan_canary not in e and sess_val_canary not in e for e in errs), errs
+
+    # Removing no_forbidden_substrings from a privacy_canaries case must fail closed.
+    doc08_noscan = json.loads(orig_c08.decode("utf-8"))
+    doc08_noscan["assertions"]["must_stay_unknown"] = [
+        a for a in doc08_noscan["assertions"]["must_stay_unknown"] if a["check"] != "no_forbidden_substrings"
+    ]
+    c08_case.write_text(json.dumps(doc08_noscan, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("08-privacy"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("no_forbidden_substrings" in e for e in errs), errs
 
     # Tiny scientific-notation Decimal in observation payload must scan safely without memory blowup.
     doc08_tiny = json.loads(orig_c08.decode("utf-8"))
@@ -623,7 +636,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     assert any("case.json schema error" in e for e in errs), errs
     c05_case.write_bytes(orig_c05_case)
 
-    # 5. Case 06 observation payload contradicting stream amount must fail.
+    # 5. Case 06 observation payload contradicting stream amount (string OR numeric) and l1_cancelled must fail.
     c06_case = copied / "cases" / "06-changing-quantities" / "case.json"
     orig_c06_case = c06_case.read_bytes()
     doc06 = json.loads(orig_c06_case.decode("utf-8"))
@@ -635,6 +648,26 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
         repo_root=REPO_ROOT,
     )
     assert any("obs-06-pending-charge" in e and "-99.00" in e for e in errs), errs
+
+    doc06_num = json.loads(orig_c06_case.decode("utf-8"))
+    doc06_num["observations"][1]["payload"]["amount"] = -99.0
+    c06_case.write_text(json.dumps(doc06_num, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("06-changing-quantities"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("must be a string" in e for e in errs), errs
+
+    doc06_can = json.loads(orig_c06_case.decode("utf-8"))
+    doc06_can["observations"][2]["payload"]["l1_cancelled"] = 2
+    c06_case.write_text(json.dumps(doc06_can, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("06-changing-quantities"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("l1_cancelled" in e for e in errs), errs
     c06_case.write_bytes(orig_c06_case)
 
     # 6. Case 07 checkpoint convergence (missed seq 1 AND skipped seq 2 after after_seq=1)
@@ -682,6 +715,34 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
         repo_root=REPO_ROOT,
     )
     assert any("bad_amount" in e and "18.0" in e for e in errs), errs
+
+    # Prepending "$18.00" before 18.0 in reject-malformed-money-float must NOT credit unreached line 2.
+    doc07_pre = json.loads(orig_c07_case.decode("utf-8"))
+    checks07 = doc07_pre["assertions"]["sequence_and_replay_checks"]
+    bad_cur_raw = next(c["raw_jsonl"] for c in checks07 if c["id"] == "reject-malformed-money-currency-symbol")
+    for c in checks07:
+        if c["id"] == "reject-malformed-money-float":
+            c["raw_jsonl"] = bad_cur_raw + c["raw_jsonl"]
+    c07_case.write_text(json.dumps(doc07_pre, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("07-recovery"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("bad_amount" in e and "18.0" in e for e in errs), errs
+
+    # Replacing Case 07 interrupted stream with bare "{" must fail prefix/checkpoint recovery check.
+    doc07_trunc = json.loads(orig_c07_case.decode("utf-8"))
+    for c in doc07_trunc["assertions"]["sequence_and_replay_checks"]:
+        if c["id"] == "reject-interrupted-partial-final-record":
+            c["raw_jsonl"] = "{"
+    c07_case.write_text(json.dumps(doc07_trunc, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("07-recovery"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("expected_applied_before_error" in e for e in errs), errs
     c07_case.write_bytes(orig_c07_case)
 
     c07_lines = [json.loads(line) for line in orig_c07_stream.decode("utf-8").splitlines()]
@@ -884,6 +945,29 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     assert any("expected_snapshots_file" in e for e in suite_errs), suite_errs
     c01_case.write_bytes(orig_c01_case)
 
+    # Integral Decimal (1.0) in expected_active works identically to integer 1.
+    c01_text = orig_c01_case.decode("utf-8").replace('"expected_active": 1,', '"expected_active": 1.0,', 1)
+    c01_case.write_text(c01_text, encoding="utf-8")
+    assert (
+        validate_fixture_case(
+            load_fixture_suite(copied).get_case("01-delivery-groups"),
+            validator=VALIDATOR,
+            repo_root=REPO_ROOT,
+        )
+        == ()
+    )
+    c01_case.write_bytes(orig_c01_case)
+
+    # Invalid UTF-8 in expected-snapshots.json and manifest.json returns clean errors (no UnicodeDecodeError).
+    c01_snaps.write_bytes(b"\xff\xfe\n")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("01-delivery-groups"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("Invalid UTF-8" in e for e in errs), errs
+    c01_snaps.write_bytes(orig_c01_snaps)
+
     # Shallow relative fixtures_dir (e.g. "v1" from fixtures/) must not raise IndexError.
     monkeypatch.chdir(REPO_ROOT / "fixtures")
     assert validate_fixture_case(
@@ -891,8 +975,13 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
         validator=VALIDATOR,
     ) == ()
 
-    # 10. Dropping a case from manifest.json must fail manifest validation.
+    # 10. Dropping a case from manifest.json or corrupting UTF-8 must fail manifest validation cleanly.
     manifest_path = copied / "manifest.json"
+    orig_manifest = manifest_path.read_bytes()
+    manifest_path.write_bytes(b"\xff\xfe\n")
+    assert any("Invalid UTF-8" in e for e in validate_fixture_manifest(copied))
+    manifest_path.write_bytes(orig_manifest)
+
     manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest_doc["cases"] = manifest_doc["cases"][:-1]
     manifest_path.write_text(json.dumps(manifest_doc, indent=2) + "\n", encoding="utf-8")

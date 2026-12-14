@@ -91,6 +91,19 @@
           "description": "At seq 3, oB's share is still unknown (null) and not inferred by subtracting 12.00 from 30.00.",
           "entity_assertions": [
             {
+              "id": "seq3-exact-two-order-links",
+              "description": "c1 rev 1 has exactly two order links (no duplicate oA/oB link).",
+              "stream": "primary",
+              "check": "link_count",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "link_section": "orders",
+              "state": "any",
+              "expected_count": 2
+            },
+            {
               "id": "seq3-oa-link-id",
               "description": "First order link at seq 3 is oA.",
               "stream": "primary",
@@ -215,6 +228,19 @@
         },
         "path": "/data/lines/0/id",
         "expected": "l1"
+      },
+      {
+        "id": "final-exact-two-order-links",
+        "description": "At rev 2, c1 has exactly two order links (no duplicate oA/oB link).",
+        "stream": "primary",
+        "check": "link_count",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "link_section": "orders",
+        "state": "any",
+        "expected_count": 2
       },
       {
         "id": "final-oa-link-id",

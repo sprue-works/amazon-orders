@@ -485,7 +485,9 @@
         },
         "record": { "type": "object" },
         "expected_error_code": { "type": "string", "minLength": 1 },
-        "expected_instance_path": { "type": "string", "pattern": "^/" },
+        "expected_instance_path": { "type": "string", "pattern": "^(?:/.*)?$" },
+        "expected_applied_before_error": { "type": "integer", "minimum": 0 },
+        "expected_max_seq_before_error": { "type": "integer", "minimum": 0 },
         "streams": {
           "type": "array",
           "minItems": 2,

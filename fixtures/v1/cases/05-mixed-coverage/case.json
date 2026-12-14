@@ -205,6 +205,30 @@
         "expected_count": 2
       },
       {
+        "id": "shared-charge-links-o1",
+        "description": "First confirmed order link on c_multi targets o_multi_1.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "charge",
+          "id": "c_multi"
+        },
+        "path": "/data/links/orders/0/order_id",
+        "expected": "o_multi_1"
+      },
+      {
+        "id": "shared-charge-links-o2",
+        "description": "Second confirmed order link on c_multi targets distinct order o_multi_2.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "charge",
+          "id": "c_multi"
+        },
+        "path": "/data/links/orders/1/order_id",
+        "expected": "o_multi_2"
+      },
+      {
         "id": "shared-charge-o1-share-null",
         "description": "Unstated per-order share on c_multi for o_multi_1 stays null.",
         "stream": "primary",

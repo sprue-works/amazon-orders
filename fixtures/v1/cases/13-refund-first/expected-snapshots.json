@@ -151,6 +151,9 @@
       "retracted": [],
       "reconsidered_order_ids": [
         "o1"
+      ],
+      "reconsidered_charge_ids": [
+        "c1"
       ]
     }
   }
