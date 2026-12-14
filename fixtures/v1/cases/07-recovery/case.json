@@ -12,29 +12,83 @@
   "hypothesis_notes": null,
   "observations": [
     {
-      "observation_id": "obs-07-tied-batch",
+      "observation_id": "obs-07-o1-placed",
       "stream": "primary",
       "source": "amazon",
       "store_id": "fix-07",
       "view": "order_details",
       "observed_at": "2026-03-01T10:00:00Z",
-      "scope": "batch-1",
+      "scope": "o1",
       "completeness": "complete",
       "kind": "order_snapshot",
       "expected_effect": "emit",
       "produces_seqs": [
-        1,
-        2,
+        1
+      ],
+      "notes": "Order o1 observed at the tied timestamp t07_tied; ordered first as seq 1.",
+      "payload": {
+        "order_ref": "111-0000007-0000001",
+        "placed": "2026-03-01",
+        "status": "placed",
+        "grand_total": "24.00",
+        "total_basis": "before_tenders",
+        "currency": "USD"
+      }
+    },
+    {
+      "observation_id": "obs-07-c1-debit",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-07",
+      "view": "related_transactions",
+      "observed_at": "2026-03-01T10:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        2
+      ],
+      "notes": "Completed debit c1 observed at the same tied timestamp t07_tied; ordered second as seq 2.",
+      "payload": {
+        "transactions": [
+          {
+            "order_ref": "111-0000007-0000001",
+            "status": "completed",
+            "date": "2026-03-01",
+            "amount": "-24.00",
+            "currency": "USD",
+            "tender": {
+              "type": "card",
+              "network": "Visa",
+              "last4": "7777"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "observation_id": "obs-07-o2-placed",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-07",
+      "view": "order_details",
+      "observed_at": "2026-03-01T10:00:00Z",
+      "scope": "o2",
+      "completeness": "complete",
+      "kind": "order_snapshot",
+      "expected_effect": "emit",
+      "produces_seqs": [
         3
       ],
-      "notes": "Three records share an identical observed_at timestamp and are totally ordered by seq 1, 2, 3.",
+      "notes": "Order o2 observed at the same tied timestamp t07_tied; ordered third as seq 3.",
       "payload": {
-        "tied_timestamp": "2026-03-01T10:00:00Z",
-        "entities": [
-          "o1",
-          "c1",
-          "o2"
-        ]
+        "order_ref": "111-0000007-0000002",
+        "placed": "2026-03-01",
+        "status": "placed",
+        "grand_total": "18.00",
+        "total_basis": "before_tenders",
+        "currency": "USD"
       }
     },
     {
@@ -245,7 +299,8 @@
         "stream": "primary",
         "check": "reject_stream_bytes",
         "raw_jsonl": "{\"v\":1,\"source\":\"amazon\",\"store_id\":\"fix-07\",\"seq\":6,\"kind\":\"order\",\"id\":\"o2\",\"rev\":2,\"source_id\":\"111-0000007-0000002\",\"observed_at\":\"2026-03-01T10:00:00Z\",\"data\":{\"placed\":\"2026-03-01\",\"status\":\"placed\",\"currency\":\"USD\",\"lines\":[{\"id\":\"l1\",\"title\":\"Sticky Notes Pack\",\"quantity\":1,\"unit_price\":{\"amount\":\"18.00\",\"currency\":\"USD\"}}],\"delivery_groups\":null,\"adjustments\":[],\"planned_tenders\":null,\"totals\":[{\"label\":\"Grand Total\",\"value\":{\"amount\":\"$18.00\",\"currency\":\"USD\"},\"scope\":\"order\",\"basis\":\"before_tenders\"}],\"coverage\":{\"lines\":{\"state\":\"complete\",\"scope\":\"o2\",\"view\":\"order_details\",\"observed_at\":\"2026-03-01T10:00:00Z\"},\"planned_tenders\":{\"state\":\"unknown\"},\"payments\":{\"state\":\"unknown\"}},\"merchant\":{\"name\":\"Example Marketplace\"}}}\n",
-        "expected_error_code": "schema_validation_failed"
+        "expected_error_code": "schema_validation_failed",
+        "expected_instance_path": "/data/totals/0/value/amount"
       },
       {
         "id": "reject-malformed-money-negative-zero",
@@ -253,7 +308,8 @@
         "stream": "primary",
         "check": "reject_stream_bytes",
         "raw_jsonl": "{\"v\":1,\"source\":\"amazon\",\"store_id\":\"fix-07\",\"seq\":6,\"kind\":\"order\",\"id\":\"o2\",\"rev\":2,\"source_id\":\"111-0000007-0000002\",\"observed_at\":\"2026-03-01T10:00:00Z\",\"data\":{\"placed\":\"2026-03-01\",\"status\":\"placed\",\"currency\":\"USD\",\"lines\":[{\"id\":\"l1\",\"title\":\"Sticky Notes Pack\",\"quantity\":1,\"unit_price\":{\"amount\":\"18.00\",\"currency\":\"USD\"}}],\"delivery_groups\":null,\"adjustments\":[],\"planned_tenders\":null,\"totals\":[{\"label\":\"Grand Total\",\"value\":{\"amount\":\"-0.00\",\"currency\":\"USD\"},\"scope\":\"order\",\"basis\":\"before_tenders\"}],\"coverage\":{\"lines\":{\"state\":\"complete\",\"scope\":\"o2\",\"view\":\"order_details\",\"observed_at\":\"2026-03-01T10:00:00Z\"},\"planned_tenders\":{\"state\":\"unknown\"},\"payments\":{\"state\":\"unknown\"}},\"merchant\":{\"name\":\"Example Marketplace\"}}}\n",
-        "expected_error_code": "schema_validation_failed"
+        "expected_error_code": "schema_validation_failed",
+        "expected_instance_path": "/data/totals/0/value/amount"
       },
       {
         "id": "reject-malformed-money-float",
@@ -261,7 +317,8 @@
         "stream": "primary",
         "check": "reject_stream_bytes",
         "raw_jsonl": "{\"v\":1,\"source\":\"amazon\",\"store_id\":\"fix-07\",\"seq\":6,\"kind\":\"order\",\"id\":\"o2\",\"rev\":2,\"source_id\":\"111-0000007-0000002\",\"observed_at\":\"2026-03-01T10:00:00Z\",\"data\":{\"placed\":\"2026-03-01\",\"status\":\"placed\",\"currency\":\"USD\",\"lines\":[{\"id\":\"l1\",\"title\":\"Sticky Notes Pack\",\"quantity\":1,\"unit_price\":{\"amount\":\"18.00\",\"currency\":\"USD\"}}],\"delivery_groups\":null,\"adjustments\":[],\"planned_tenders\":null,\"totals\":[{\"label\":\"Grand Total\",\"value\":{\"amount\":18.0,\"currency\":\"USD\"},\"scope\":\"order\",\"basis\":\"before_tenders\"}],\"coverage\":{\"lines\":{\"state\":\"complete\",\"scope\":\"o2\",\"view\":\"order_details\",\"observed_at\":\"2026-03-01T10:00:00Z\"},\"planned_tenders\":{\"state\":\"unknown\"},\"payments\":{\"state\":\"unknown\"}},\"merchant\":{\"name\":\"Example Marketplace\"}}}\n",
-        "expected_error_code": "schema_validation_failed"
+        "expected_error_code": "schema_validation_failed",
+        "expected_instance_path": "/data/totals/0/value/amount"
       },
       {
         "id": "reject-out-of-order-unseen-seq",

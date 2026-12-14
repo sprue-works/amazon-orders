@@ -25,10 +25,11 @@
       "produces_seqs": [
         1
       ],
-      "notes": "Sparse manual receipt with local ID, merchant, and total only; all other sections unknown (null).",
+      "notes": "Sparse manual receipt with local ID, merchant, date, and total only; all other sections unknown (null).",
       "payload": {
         "local_id": "rcpt-001",
         "merchant": "Neighborhood Bakery",
+        "placed": "2026-03-05",
         "total": "14.75"
       }
     },
@@ -50,6 +51,7 @@
       "payload": {
         "local_id": "alert-001",
         "merchant": "Neighborhood Bakery",
+        "placed": "2026-03-05",
         "total": "14.75"
       }
     }

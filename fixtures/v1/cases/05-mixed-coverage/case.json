@@ -247,6 +247,12 @@
         "gross_total_label": "Grand Total",
         "remaining_due_label": "Remaining Balance",
         "expected_gross": "25.00",
+        "expected_applied_tender_ids": [
+          "pt_gift"
+        ],
+        "expected_applied_tender_amounts": {
+          "pt_gift": "25.00"
+        },
         "expected_applied_tenders_sum": "25.00",
         "expected_remaining_due": "0.00",
         "expected_charge_count_for_order": 0
@@ -260,6 +266,14 @@
         "gross_total_label": "Gross Total",
         "remaining_due_label": "Remaining Due",
         "expected_gross": "50.00",
+        "expected_applied_tender_ids": [
+          "pt_gift",
+          "pt_rewards"
+        ],
+        "expected_applied_tender_amounts": {
+          "pt_gift": "20.00",
+          "pt_rewards": "5.00"
+        },
         "expected_applied_tenders_sum": "25.00",
         "expected_remaining_due": "25.00",
         "expected_charge_count_for_order": 0
@@ -334,6 +348,12 @@
         "gross_total_label": "Gross Total",
         "remaining_due_label": "Remaining Due",
         "expected_gross": "50.00",
+        "expected_applied_tender_ids": [
+          "pt_gift"
+        ],
+        "expected_applied_tender_amounts": {
+          "pt_gift": "20.00"
+        },
         "expected_applied_tenders_sum": "20.00",
         "expected_remaining_due": "30.00",
         "expected_charge_count_for_order": 0

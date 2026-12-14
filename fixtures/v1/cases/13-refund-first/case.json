@@ -201,6 +201,18 @@
         "expected": "c1"
       },
       {
+        "id": "confirmed-parent-charge-link-state",
+        "description": "r1 rev 3 parent charge link to c1 has confirmed state.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "refund",
+          "id": "r1"
+        },
+        "path": "/data/links/charges/0/state",
+        "expected": "confirmed"
+      },
+      {
         "id": "refund-charge-share-null",
         "description": "Parent charge link share amount stays null when not separately observed.",
         "stream": "primary",
