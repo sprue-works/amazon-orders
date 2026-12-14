@@ -10,7 +10,7 @@ Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/). Once dependenc
 uv run --frozen pytest
 ```
 
-`uv run --frozen pytest` compiles [`schemas/orders-v1.schema.json`](schemas/orders-v1.schema.json) and [`schemas/stream-info-v1.schema.json`](schemas/stream-info-v1.schema.json) against JSON Schema Draft 2020-12 with explicit RFC 3339 format assertions (`jsonschema` + `rfc3339-validator`), validates [`examples/reference-stream.jsonl`](examples/reference-stream.jsonl) and [`examples/reference-stream-info.json`](examples/reference-stream-info.json), executes the contract test suite, and validates all 15 language-neutral lifecycle fixture cases under [`fixtures/v1/`](fixtures/v1/).
+`uv run --frozen pytest` compiles [`schemas/orders-v1.schema.json`](schemas/orders-v1.schema.json) and [`schemas/stream-info-v1.schema.json`](schemas/stream-info-v1.schema.json) against JSON Schema Draft 2020-12 with explicit RFC 3339 format assertions (`jsonschema` + `rfc3339-validator`), validates [`examples/reference-stream.jsonl`](examples/reference-stream.jsonl) and [`examples/reference-stream-info.json`](examples/reference-stream-info.json), executes the contract test suite, validates all 15 language-neutral lifecycle fixture cases under [`fixtures/v1/`](fixtures/v1/), and exercises the in-memory Pydantic normalization boundary (`amazon_orders.normalize`) against all 15 fixture cases.
 
 To validate an external JSON Lines stream and metadata file offline via the Cyclopts command wrapper:
 
@@ -96,8 +96,11 @@ result = sanitize_files(
 - [`docs/fixtures-v1.md`](docs/fixtures-v1.md) — Offline fixture suite layout, `observed_pattern` vs. `hypothesis` vs. `contract_invariant` labeling, and per-case assertions.
 - [`src/amazon_orders/contract/`](src/amazon_orders/contract/) — Reusable Python contract validation library (`validator.py`, `currencies.py`) and Cyclopts offline validation wrapper (`cli.py`).
 - [`src/amazon_orders/fixtures/`](src/amazon_orders/fixtures/) — Reusable Python loader and offline validator for the 15-case fixture suite (`suite.py`).
+- [`src/amazon_orders/normalize/`](src/amazon_orders/normalize/) — In-memory Pydantic v2 normalization boundary (`inputs.py`, `types.py`, `engine.py`, `errors.py`) deriving revision-safe v1 snapshots from per-slot latest manual observations without importing Cyclopts or opening a database.
 - [`src/amazon_orders/sanitize/`](src/amazon_orders/sanitize/) — Reusable offline HTML sanitizer and fail-closed audit library (`sanitizer.py`) and Cyclopts CLI wrapper (`cli.py`).
 - [`tests/test_contract.py`](tests/test_contract.py) — Executable pytest suite covering positive, negative, framing, semantic, and cross-record replay contract scenarios.
 - [`tests/test_fixtures.py`](tests/test_fixtures.py) — Executable pytest suite validating all 15 lifecycle fixture cases, CLI stream checks, privacy redaction, and validator regression checks.
+- [`tests/test_normalize.py`](tests/test_normalize.py) — Unit, allowlist/privacy-redaction, exact-decimal, deterministic-slot-derivation, permutation, continuity, tombstone/restoration, and Cyclopts/SQLite isolation tests for `amazon_orders.normalize`.
+- [`tests/test_normalize_fixtures.py`](tests/test_normalize_fixtures.py) — End-to-end normalization tests driving all 15 `fixtures/v1/` lifecycle cases through `NormalizationEngine`, `StreamSequencer`, and `ContractValidator`.
 - [`tests/test_sanitize.py`](tests/test_sanitize.py) — Executable offline pytest suite covering HTML DOM preservation, multi-file deterministic pseudonymization, planted privacy canary redaction, fail-closed auditing, non-in-place path safety, and subprocess CLI behavior.
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Minimal GitHub Actions CI running `uv run --frozen pytest` on pull requests and pushes to `main`.
