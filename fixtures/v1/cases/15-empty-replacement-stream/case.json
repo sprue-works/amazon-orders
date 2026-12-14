@@ -146,12 +146,12 @@
       },
       {
         "id": "reject-unverified-empty-without-stream-info",
-        "description": "Empty stream with expected store_id and no stream-info fails closed as unverified_stream_identity.",
+        "description": "Empty stream with expected store_id 'store-new' and no stream-info fails closed as unverified_stream_identity independently of stale store IDs.",
         "stream": "replacement_empty",
         "check": "reject_stream_info",
         "omit_stream_info": true,
         "expect_source": "amazon",
-        "expect_store_id": "store-old",
+        "expect_store_id": "store-new",
         "after_seq": 0,
         "expected_error_code": "unverified_stream_identity"
       },
