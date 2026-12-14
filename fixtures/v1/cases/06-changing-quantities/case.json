@@ -31,11 +31,13 @@
         "lines": [
           {
             "id": "l1",
-            "qty": 3
+            "qty": 3,
+            "asin": "B000FIX06A"
           },
           {
             "id": "l2",
-            "qty": 2
+            "qty": 2,
+            "asin": "B000FIX06A"
           }
         ]
       }
@@ -183,6 +185,30 @@
         },
         "path": "/data/lines/1/id",
         "expected": "l2"
+      },
+      {
+        "id": "l1-asin-preserved",
+        "description": "First line l1 retains ASIN B000FIX06A.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/lines/0/product_ids/0/value",
+        "expected": "B000FIX06A"
+      },
+      {
+        "id": "l2-asin-preserved",
+        "description": "Second line l2 retains the same repeated ASIN B000FIX06A.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/lines/1/product_ids/0/value",
+        "expected": "B000FIX06A"
       },
       {
         "id": "charge-line-links-unknown",
