@@ -31,7 +31,7 @@
       }
     },
     {
-      "observation_id": "obs-15-independent-receipts",
+      "observation_id": "obs-15-independent-receipts-order",
       "stream": "independent_producer",
       "source": "receipts",
       "store_id": "receipts-main",
@@ -42,15 +42,38 @@
       "kind": "order_snapshot",
       "expected_effect": "emit",
       "produces_seqs": [
-        1,
-        2
+        1
       ],
-      "notes": "Independent producer stream continues emitting and checkpointing unaffected by amazon's store replacement.",
+      "notes": "Independent producer order emitted unaffected by amazon's store replacement.",
       "payload": {
         "store_id": "receipts-main",
-        "entities": [
-          "o1",
-          "c1"
+        "placed": "2026-03-21",
+        "status": "recorded",
+        "total": "28.00"
+      }
+    },
+    {
+      "observation_id": "obs-15-independent-receipts-charge",
+      "stream": "independent_producer",
+      "source": "receipts",
+      "store_id": "receipts-main",
+      "view": "receipt_manual",
+      "observed_at": "2026-03-21T09:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        2
+      ],
+      "notes": "Independent producer charge emitted unaffected by amazon's store replacement.",
+      "payload": {
+        "transactions": [
+          {
+            "status": "completed",
+            "date": "2026-03-21",
+            "amount": "-28.00"
+          }
         ]
       }
     }

@@ -146,6 +146,36 @@
       "expected_unresolved_references": [],
       "intermediate_checks": [
         {
+          "after_seq": 2,
+          "description": "At seq 2, c1 starts with a confirmed order link to o1 before sparse preservation and explicit withdrawal.",
+          "entity_assertions": [
+            {
+              "id": "seq2-initial-confirmed-order-id",
+              "description": "Initial c1 rev 1 links to o1.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/orders/0/order_id",
+              "expected": "o1"
+            },
+            {
+              "id": "seq2-initial-confirmed-order-state",
+              "description": "Initial c1 rev 1 link to o1 is confirmed.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/orders/0/state",
+              "expected": "confirmed"
+            }
+          ]
+        },
+        {
           "after_seq": 3,
           "description": "At seq 3, explicit correction withdrew order links to [] (affirmatively empty, not null).",
           "entity_assertions": [

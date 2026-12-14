@@ -91,6 +91,69 @@
           "description": "At seq 3, oB's share is still unknown (null) and not inferred by subtracting 12.00 from 30.00.",
           "entity_assertions": [
             {
+              "id": "seq3-oa-link-id",
+              "description": "First order link at seq 3 is oA.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/orders/0/order_id",
+              "expected": "oA"
+            },
+            {
+              "id": "seq3-oa-link-state",
+              "description": "oA link at seq 3 is confirmed.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/orders/0/state",
+              "expected": "confirmed"
+            },
+            {
+              "id": "seq3-oa-share-12",
+              "description": "oA share is explicitly confirmed at 12.00 USD at seq 3.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/orders/0/amount",
+              "expected": {
+                "amount": "12.00",
+                "currency": "USD"
+              }
+            },
+            {
+              "id": "seq3-ob-link-id",
+              "description": "Second order link at seq 3 is oB.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/orders/1/order_id",
+              "expected": "oB"
+            },
+            {
+              "id": "seq3-ob-link-state",
+              "description": "oB link at seq 3 is confirmed.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/orders/1/state",
+              "expected": "confirmed"
+            },
+            {
               "id": "seq3-ob-share-null",
               "description": "oB share stays null before explicitly confirmed.",
               "stream": "primary",
@@ -140,6 +203,69 @@
         },
         "path": "/data/lines/0/id",
         "expected": "l1"
+      },
+      {
+        "id": "final-oa-link-id",
+        "description": "At rev 2, first order link remains oA.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/orders/0/order_id",
+        "expected": "oA"
+      },
+      {
+        "id": "final-oa-link-state",
+        "description": "At rev 2, oA link remains confirmed.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/orders/0/state",
+        "expected": "confirmed"
+      },
+      {
+        "id": "final-oa-share-confirmed-12",
+        "description": "At rev 2, oA share remains explicitly confirmed at 12.00 USD.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/orders/0/amount",
+        "expected": {
+          "amount": "12.00",
+          "currency": "USD"
+        }
+      },
+      {
+        "id": "final-ob-link-id",
+        "description": "At rev 2, second order link is oB.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/orders/1/order_id",
+        "expected": "oB"
+      },
+      {
+        "id": "final-ob-link-state",
+        "description": "At rev 2, oB link is confirmed.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/orders/1/state",
+        "expected": "confirmed"
       },
       {
         "id": "final-ob-share-confirmed-18",

@@ -141,12 +141,12 @@
       "kind": "malformed_input",
       "expected_effect": "reject",
       "produces_seqs": [],
-      "notes": "Malformed money strings ('$18.00', '-0.00') must be rejected without advancing seq or mutating state.",
+      "notes": "Malformed money values ('$18.00', '-0.00', float 18.0) must be rejected without advancing seq or mutating state.",
       "payload": {
         "bad_amounts": [
           "$18.00",
           "-0.00",
-          "1e2"
+          18.0
         ]
       }
     },

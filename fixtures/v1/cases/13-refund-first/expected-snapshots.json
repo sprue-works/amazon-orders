@@ -148,7 +148,10 @@
           }
         }
       ],
-      "retracted": []
+      "retracted": [],
+      "reconsidered_order_ids": [
+        "o1"
+      ]
     }
   }
 }

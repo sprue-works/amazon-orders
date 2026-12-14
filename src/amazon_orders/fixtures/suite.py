@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 import json
 from pathlib import Path
 import re
@@ -25,6 +26,20 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_FIXTURES_DIR = _REPO_ROOT / "fixtures" / "v1"
 _RFC6901_ARRAY_INDEX_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\Z", re.ASCII)
 _RFC6901_BAD_ESCAPE_RE = re.compile(r"~(?![01])")
+_MAGNITUDE_RE = re.compile(r"\A(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z", re.ASCII)
+_LINK_SECTION_TARGET_FIELD: dict[str, str] = {
+    "orders": "order_id",
+    "lines": "line_id",
+    "delivery_groups": "delivery_group_id",
+    "charges": "charge_id",
+}
+
+
+def _parse_exact_magnitude(raw: str) -> Fraction | None:
+    """Parse a non-negative contract decimal string into an exact arbitrary-precision Fraction."""
+    if not isinstance(raw, str) or not _MAGNITUDE_RE.fullmatch(raw):
+        return None
+    return Fraction(raw)
 
 
 def default_fixtures_dir() -> Path:
@@ -41,19 +56,28 @@ def _compile_json_schema(path: Path) -> Any:
     return compile_draft_2020_12_schema(schema)
 
 
-def _resolve_pointer(doc: Any, pointer: str) -> tuple[bool, Any]:
-    """Resolve an RFC 6901 JSON Pointer; returns (exists, value) or raises ValueError on invalid syntax."""
+def _validate_pointer_tokens(pointer: str) -> list[str]:
+    """Validate RFC 6901 syntax up front across all tokens and return unescaped tokens."""
     if pointer == "":
-        return True, doc
+        return []
     if not pointer.startswith("/"):
         raise ValueError(f"Invalid JSON pointer {pointer!r}: must start with '/'")
-    cur = doc
-    for raw_token in pointer[1:].split("/"):
+    raw_tokens = pointer[1:].split("/")
+    tokens: list[str] = []
+    for raw_token in raw_tokens:
         if _RFC6901_BAD_ESCAPE_RE.search(raw_token):
             raise ValueError(
                 f"Invalid RFC 6901 escape in pointer {pointer!r} token {raw_token!r}"
             )
-        token = raw_token.replace("~1", "/").replace("~0", "~")
+        tokens.append(raw_token.replace("~1", "/").replace("~0", "~"))
+    return tokens
+
+
+def _resolve_pointer(doc: Any, pointer: str) -> tuple[bool, Any]:
+    """Resolve an RFC 6901 JSON Pointer; returns (exists, value) or raises ValueError on invalid syntax."""
+    tokens = _validate_pointer_tokens(pointer)
+    cur = doc
+    for token in tokens:
         if isinstance(cur, Mapping):
             if token not in cur:
                 return False, None
@@ -72,6 +96,31 @@ def _resolve_pointer(doc: Any, pointer: str) -> tuple[bool, Any]:
     return True, cur
 
 
+def _resolve_pointer_parent(doc: Any, pointer: str) -> tuple[bool, Any, str]:
+    """Validate full RFC 6901 pointer and resolve its parent container plus final unescaped token."""
+    tokens = _validate_pointer_tokens(pointer)
+    if not tokens:
+        return True, None, ""
+    cur = doc
+    for token in tokens[:-1]:
+        if isinstance(cur, Mapping):
+            if token not in cur:
+                return False, None, tokens[-1]
+            cur = cur[token]
+        elif isinstance(cur, list):
+            if not _RFC6901_ARRAY_INDEX_RE.fullmatch(token):
+                raise ValueError(
+                    f"Invalid RFC 6901 array index {token!r} in pointer {pointer!r}"
+                )
+            idx = int(token)
+            if idx >= len(cur):
+                return False, None, tokens[-1]
+            cur = cur[idx]
+        else:
+            return False, None, tokens[-1]
+    return True, cur, tokens[-1]
+
+
 def _reverse_keys(value: Any) -> Any:
     """Return a deep copy with every mapping's key insertion order reversed."""
     if isinstance(value, Mapping):
@@ -82,12 +131,24 @@ def _reverse_keys(value: Any) -> Any:
 
 
 def _iter_decoded_strings(value: Any) -> Iterator[str]:
-    """Yield every decoded string key and string value recursively from parsed JSON data."""
+    """Yield decoded string keys, string values, and exact numeric text recursively from parsed JSON."""
     stack: list[Any] = [value]
     while stack:
         node = stack.pop()
         if isinstance(node, str):
             yield node
+        elif isinstance(node, bool) or node is None:
+            continue
+        elif isinstance(node, int):
+            yield str(node)
+        elif isinstance(node, Decimal):
+            fixed = format(node, "f")
+            yield fixed
+            plain = str(node)
+            if plain != fixed:
+                yield plain
+        elif isinstance(node, float):
+            yield repr(node)
         elif isinstance(node, Mapping):
             for k, v in node.items():
                 if isinstance(k, str):
@@ -97,46 +158,64 @@ def _iter_decoded_strings(value: Any) -> Iterator[str]:
             stack.extend(node)
 
 
+def _extract_linked_order_ids(links: Mapping[str, Any]) -> set[str]:
+    """Return every order_id referenced across orders, lines, and delivery_groups links."""
+    out: set[str] = set()
+    for section in ("orders", "lines", "delivery_groups"):
+        entries = links.get(section)
+        if isinstance(entries, list):
+            for lnk in entries:
+                if isinstance(lnk, Mapping) and isinstance(lnk.get("order_id"), str):
+                    out.add(lnk["order_id"])
+    return out
+
+
 def _derive_link_reconsideration(
     records: list[dict[str, Any]],
     active_map: Mapping[tuple[str, str], dict[str, Any]],
 ) -> tuple[set[str], set[str]]:
     """Return (reconsidered_order_ids, invalidated_order_ids) across link replacements in a stream.
 
-    Per docs/contract-v1.md, when an entity replaces its order links on a higher revision,
-    prior associations are invalidated and consumers must reconsider both old and new targets.
+    Per docs/contract-v1.md, when an entity replaces its links on a higher revision
+    (changing linked order targets, states, share amounts, charge/line/delivery-group links,
+    or retracting/restoring), prior associations are invalidated and consumers must reconsider
+    both old and new targets.
     """
-    per_entity_revs: dict[tuple[str, str], list[set[str]]] = {}
+    per_entity_revs: dict[tuple[str, str], list[tuple[str | None, set[str]]]] = {}
     for rec in records:
         if rec["kind"] not in ("charge", "refund"):
             continue
         key = (rec["kind"], rec["id"])
         if rec.get("retracted") is True:
-            per_entity_revs.setdefault(key, []).append(set())
+            per_entity_revs.setdefault(key, []).append((None, set()))
         else:
-            orders = rec["data"]["links"].get("orders") or []
-            per_entity_revs.setdefault(key, []).append({lnk["order_id"] for lnk in orders})
+            links = rec["data"]["links"]
+            per_entity_revs.setdefault(key, []).append(
+                (canonical_json(links), _extract_linked_order_ids(links))
+            )
 
     reconsidered: set[str] = set()
     invalidated: set[str] = set()
-    for entity_key, rev_order_sets in per_entity_revs.items():
-        if len(rev_order_sets) < 2:
+    for entity_key, rev_entries in per_entity_revs.items():
+        if len(rev_entries) < 2:
             continue
         replaced = False
         all_seen: set[str] = set()
-        for idx, current in enumerate(rev_order_sets):
-            all_seen.update(current)
-            if idx > 0 and current != rev_order_sets[idx - 1]:
-                replaced = True
+        for idx, (curr_canon, curr_orders) in enumerate(rev_entries):
+            all_seen.update(curr_orders)
+            if idx > 0:
+                prev_canon, prev_orders = rev_entries[idx - 1]
+                if curr_canon != prev_canon:
+                    replaced = True
+                    reconsidered.update(prev_orders)
+                    reconsidered.update(curr_orders)
         if not replaced:
             continue
-        reconsidered.update(all_seen)
         final_rec = active_map.get(entity_key)
         if final_rec is None:
             invalidated.update(all_seen)
         else:
-            final_orders = final_rec["data"]["links"].get("orders") or []
-            final_linked = {lnk["order_id"] for lnk in final_orders}
+            final_linked = _extract_linked_order_ids(final_rec["data"]["links"])
             invalidated.update(all_seen - final_linked)
 
     return reconsidered, invalidated
@@ -357,9 +436,17 @@ def _evaluate_assertion(
                     f"Assertion {aid}: expected {key} {path} to be null; got exists={exists}, value={val!r}"
                 )
         elif check == "field_absent":
-            if exists:
+            try:
+                parent_exists, parent_val, leaf_token = _resolve_pointer_parent(rec, path)
+            except ValueError as exc:
+                return [f"Assertion {aid}: {exc}"]
+            if path == "" or not parent_exists or not isinstance(parent_val, Mapping):
                 errors.append(
-                    f"Assertion {aid}: expected {key} {path} to be absent; got {val!r}"
+                    f"Assertion {aid} (field_absent): parent container for {key} {path} does not exist or is not an object"
+                )
+            elif leaf_token in parent_val:
+                errors.append(
+                    f"Assertion {aid}: expected {key} {path} to be absent; got {parent_val[leaf_token]!r}"
                 )
         elif check == "field_equals":
             expected = assertion["expected"]
@@ -393,7 +480,16 @@ def _evaluate_assertion(
         rec = active.get(key)
         if rec is None:
             return [f"Assertion {aid}: target entity {key} is not active in stream {stream_name!r}"]
-        links = rec["data"]["links"].get(section)
+        if section not in _LINK_SECTION_TARGET_FIELD:
+            return [f"Assertion {aid} ({check}): unsupported link_section {section!r}"]
+        if section == "charges" and target["kind"] != "refund":
+            return [f"Assertion {aid} ({check}): link_section 'charges' requires target kind 'refund', got {target['kind']!r}"]
+        links_obj = rec.get("data", {}).get("links")
+        if not isinstance(links_obj, Mapping):
+            return [
+                f"Assertion {aid} ({check}): target entity {key} does not carry a links object"
+            ]
+        links = links_obj.get(section)
         if not isinstance(links, list):
             return [
                 f"Assertion {aid} ({check}): {key} links.{section} must be a list "
@@ -404,6 +500,12 @@ def _evaluate_assertion(
             target_value = assertion.get("target_value")
             if not isinstance(target_field, str) or not isinstance(target_value, str):
                 return [f"Assertion {aid} ({check}): missing target_field or target_value"]
+            expected_field = _LINK_SECTION_TARGET_FIELD[section]
+            if target_field != expected_field:
+                return [
+                    f"Assertion {aid} ({check}): link_section {section!r} requires target_field "
+                    f"{expected_field!r}; got {target_field!r}"
+                ]
             for lnk in links:
                 if lnk.get(target_field) == target_value:
                     if check == "no_link_to" or lnk.get("state") == "confirmed":
@@ -449,8 +551,10 @@ def _evaluate_assertion(
                 f"Assertion {aid}: remaining total basis expected 'remaining_due'; got {rem_tot['basis']!r}"
             )
 
-        gross_dec = Decimal(gross_tot["value"]["amount"])
-        rem_dec = Decimal(rem_tot["value"]["amount"])
+        gross_val = _parse_exact_magnitude(gross_tot["value"]["amount"])
+        rem_val = _parse_exact_magnitude(rem_tot["value"]["amount"])
+        if gross_val is None or rem_val is None:
+            return [f"Assertion {aid}: non-numeric monetary amount on order {order_id!r}"]
         gross_ccy = gross_tot["value"]["currency"]
         if rem_tot["value"]["currency"] != gross_ccy:
             errors.append(
@@ -473,7 +577,7 @@ def _evaluate_assertion(
                     f"Assertion {aid}: expected_applied_tender_amounts keys {sorted(expected_amounts.keys())} "
                     f"!= expected_applied_tender_ids {sorted(expected_applied_ids)}"
                 )
-            applied_sum = Decimal("0")
+            applied_sum = Fraction(0)
             for tid in applied_ids:
                 pt = planned_by_id.get(tid)
                 if pt is None or pt.get("amount") is None:
@@ -486,28 +590,44 @@ def _evaluate_assertion(
                             f"Assertion {aid}: applied tender {tid!r} currency "
                             f"{pt['amount']['currency']!r} != gross currency {gross_ccy!r}"
                         )
-                    pt_amt = Decimal(pt["amount"]["amount"])
+                    pt_amt = _parse_exact_magnitude(pt["amount"]["amount"])
+                    if pt_amt is None:
+                        errors.append(
+                            f"Assertion {aid}: applied tender {tid!r} has invalid amount {pt['amount']['amount']!r}"
+                        )
+                        continue
                     if expected_amounts is not None and tid in expected_amounts:
-                        exp_tid_amt = Decimal(expected_amounts[tid])
-                        if pt_amt != exp_tid_amt:
+                        exp_tid_amt = _parse_exact_magnitude(expected_amounts[tid])
+                        if exp_tid_amt is None:
                             errors.append(
-                                f"Assertion {aid}: applied tender {tid!r} amount {pt_amt} != expected {exp_tid_amt}"
+                                f"Assertion {aid}: invalid expected_applied_tender_amounts[{tid!r}]={expected_amounts[tid]!r}"
+                            )
+                        elif pt_amt != exp_tid_amt:
+                            errors.append(
+                                f"Assertion {aid}: applied tender {tid!r} amount {pt['amount']['amount']} != expected {expected_amounts[tid]}"
                             )
                     applied_sum += pt_amt
-            exp_gross = Decimal(assertion["expected_gross"])
-            exp_applied = Decimal(assertion["expected_applied_tenders_sum"])
-            exp_rem = Decimal(assertion["expected_remaining_due"])
-            if gross_dec != exp_gross:
-                errors.append(f"Assertion {aid}: gross {gross_dec} != expected {exp_gross}")
-            if applied_sum != exp_applied:
-                errors.append(f"Assertion {aid}: applied sum {applied_sum} != expected {exp_applied}")
-            if rem_dec != exp_rem:
-                errors.append(f"Assertion {aid}: remaining_due {rem_dec} != expected {exp_rem}")
-            if gross_dec - applied_sum != rem_dec:
+            exp_gross = _parse_exact_magnitude(assertion["expected_gross"])
+            exp_applied = _parse_exact_magnitude(assertion["expected_applied_tenders_sum"])
+            exp_rem = _parse_exact_magnitude(assertion["expected_remaining_due"])
+            if exp_gross is None or exp_applied is None or exp_rem is None:
                 errors.append(
-                    f"Assertion {aid}: double-deduction / arithmetic mismatch: "
-                    f"{gross_dec} - {applied_sum} != {rem_dec}"
+                    f"Assertion {aid}: malformed expected monetary operand "
+                    f"(gross={assertion['expected_gross']!r}, applied={assertion['expected_applied_tenders_sum']!r}, "
+                    f"remaining={assertion['expected_remaining_due']!r})"
                 )
+            else:
+                if gross_val != exp_gross:
+                    errors.append(f"Assertion {aid}: gross {gross_tot['value']['amount']} != expected {assertion['expected_gross']}")
+                if applied_sum != exp_applied:
+                    errors.append(f"Assertion {aid}: applied sum {applied_sum} != expected {assertion['expected_applied_tenders_sum']}")
+                if rem_val != exp_rem:
+                    errors.append(f"Assertion {aid}: remaining_due {rem_tot['value']['amount']} != expected {assertion['expected_remaining_due']}")
+                if gross_val - applied_sum != rem_val:
+                    errors.append(
+                        f"Assertion {aid}: double-deduction / arithmetic mismatch: "
+                        f"{gross_tot['value']['amount']} - {applied_sum} != {rem_tot['value']['amount']}"
+                    )
 
         if "expected_charge_count_for_order" in assertion:
             linked_charges = 0
@@ -531,14 +651,14 @@ def _evaluate_assertion(
         forbidden = canaries["forbidden_substrings"]
         # Verify raw samples actually contain every canary (prevents vacuous test).
         raw_blob = "\n".join(s["raw_text"] for s in canaries["raw_capture_samples"])
-        for token in forbidden:
+        for idx, token in enumerate(forbidden):
             if token not in raw_blob:
                 errors.append(
-                    f"Assertion {aid}: canary {token!r} is missing from raw_capture_samples (vacuous check)"
+                    f"Assertion {aid}: privacy canary #{idx} is missing from raw_capture_samples (vacuous check)"
                 )
 
-        # Scan BOTH decoded JSON keys/string values (catches \" and \uXXXX escapes and handles Decimal)
-        # AND raw wire text for streams and stream-info.
+        # Scan BOTH decoded JSON keys/string/numeric scalars (catches \", \uXXXX, and JSON ints/Decimals)
+        # AND raw wire text for streams and stream-info. Never echo raw canary values in diagnostics.
         decoded_surfaces: list[tuple[str, Any]] = [
             ("observations", case.definition["observations"]),
             ("expected_snapshots", case.expected_snapshots),
@@ -549,21 +669,21 @@ def _evaluate_assertion(
             decoded_surfaces.append((f"stream_info:{s_name}", info_obj))
 
         for surface_name, obj in decoded_surfaces:
-            leaked_tokens: set[str] = set()
+            leaked_indices: set[int] = set()
             for decoded_str in _iter_decoded_strings(obj):
-                for token in forbidden:
-                    if token in decoded_str and token not in leaked_tokens:
-                        leaked_tokens.add(token)
+                for idx, token in enumerate(forbidden):
+                    if token in decoded_str and idx not in leaked_indices:
+                        leaked_indices.add(idx)
                         errors.append(
-                            f"Assertion {aid}: privacy canary {token!r} leaked into {surface_name}"
+                            f"Assertion {aid}: privacy canary #{idx} leaked into {surface_name}"
                         )
 
         for s_name, (jsonl_text, info_text) in stream_texts.items():
             for surface_name, text in ((f"stream_raw:{s_name}", jsonl_text), (f"stream_info_raw:{s_name}", info_text)):
-                for token in forbidden:
+                for idx, token in enumerate(forbidden):
                     if token in text:
                         errors.append(
-                            f"Assertion {aid}: privacy canary {token!r} leaked into {surface_name}"
+                            f"Assertion {aid}: privacy canary #{idx} leaked into {surface_name}"
                         )
         return errors
 
@@ -578,8 +698,13 @@ def validate_fixture_case(
 ) -> tuple[str, ...]:
     """Validate one fixture case end-to-end offline (schema, framing, semantics, snapshots, replay, assertions)."""
     contract = validator or create_contract_validator()
-    root = repo_root or _REPO_ROOT
     fixtures_dir = case.case_dir.parents[1]
+    if repo_root is not None:
+        root = repo_root
+    elif (fixtures_dir.parents[1] / "examples").is_dir():
+        root = fixtures_dir.parents[1]
+    else:
+        root = _REPO_ROOT
     errors: list[str] = list(case.load_errors)
 
     # 1. Validate case.json against fixture-case.schema.json with ECMA + RFC 3339 format assertions.
@@ -632,14 +757,24 @@ def validate_fixture_case(
 
         # Optional byte-exact reference artifact check (e.g., Case 09 reusing #2 reference stream).
         if "matches_repo_file" in spec:
-            repo_stream = (root / spec["matches_repo_file"]).read_bytes()
-            if stream_bytes != repo_stream:
+            repo_stream_path = root / spec["matches_repo_file"]
+            if not repo_stream_path.is_file():
+                errors.append(
+                    f"{case.id}/{s_name}: missing reference artifact {repo_stream_path} "
+                    f"(pass repo_root explicitly when running outside a source checkout)"
+                )
+            elif stream_bytes != repo_stream_path.read_bytes():
                 errors.append(
                     f"{case.id}/{s_name}: {spec['stream_file']} differs from {spec['matches_repo_file']}"
                 )
         if "matches_repo_stream_info" in spec:
-            repo_info = (root / spec["matches_repo_stream_info"]).read_bytes()
-            if info_bytes != repo_info:
+            repo_info_path = root / spec["matches_repo_stream_info"]
+            if not repo_info_path.is_file():
+                errors.append(
+                    f"{case.id}/{s_name}: missing reference stream-info {repo_info_path} "
+                    f"(pass repo_root explicitly when running outside a source checkout)"
+                )
+            elif info_bytes != repo_info_path.read_bytes():
                 errors.append(
                     f"{case.id}/{s_name}: {spec['stream_info_file']} differs from {spec['matches_repo_stream_info']}"
                 )
@@ -768,9 +903,18 @@ def validate_fixture_case(
     if errors:
         return tuple(errors)
 
-    # 4. Validate observation-to-stream consistency.
+    # 4. Validate observation-to-stream consistency (sequences, timestamps, views, and salient facts).
     seen_obs_ids: set[str] = set()
     produced_by_stream: dict[str, list[int]] = {name: [] for name in stream_specs}
+    records_by_stream_seq: dict[str, dict[int, dict[str, Any]]] = {
+        s_name: {r["seq"]: r for r in recs}
+        for s_name, recs in parsed_records_by_stream.items()
+    }
+    reject_bytes_raws = [
+        chk["raw_jsonl"]
+        for chk in case.definition["assertions"]["sequence_and_replay_checks"]
+        if chk.get("check") == "reject_stream_bytes" and isinstance(chk.get("raw_jsonl"), str)
+    ]
     for obs in case.definition["observations"]:
         oid = obs["observation_id"]
         if oid in seen_obs_ids:
@@ -795,6 +939,102 @@ def validate_fixture_case(
                 f"but produces_seqs={seqs}"
             )
         produced_by_stream[s_name].extend(seqs)
+
+        by_seq_map = records_by_stream_seq.get(s_name, {})
+        payload = obs.get("payload") or {}
+        if obs["expected_effect"] == "emit":
+            unique_seqs = list(dict.fromkeys(seqs))
+            for seq in unique_seqs:
+                rec = by_seq_map.get(seq)
+                if rec is None:
+                    continue
+                if rec["observed_at"] != obs["observed_at"]:
+                    errors.append(
+                        f"{case.id}/{s_name}: observation {oid} observed_at={obs['observed_at']!r} "
+                        f"!= seq {seq} observed_at={rec['observed_at']!r}"
+                    )
+                if rec.get("retracted") is not True and rec["kind"] in ("charge", "refund"):
+                    if rec["data"]["view"] != obs["view"]:
+                        errors.append(
+                            f"{case.id}/{s_name}: observation {oid} view={obs['view']!r} "
+                            f"!= seq {seq} data.view={rec['data']['view']!r}"
+                        )
+            if len(unique_seqs) == 1 and unique_seqs[0] in by_seq_map:
+                rec = by_seq_map[unique_seqs[0]]
+                if rec.get("retracted") is not True:
+                    rec_data = rec["data"]
+                    if rec["kind"] in ("charge", "refund"):
+                        for amt_key in ("amount", "corrected_amount"):
+                            if isinstance(payload.get(amt_key), str):
+                                if rec_data["amount"]["amount"] != payload[amt_key]:
+                                    errors.append(
+                                        f"{case.id}/{s_name}: observation {oid} {amt_key}={payload[amt_key]!r} "
+                                        f"!= seq {rec['seq']} amount={rec_data['amount']['amount']!r}"
+                                    )
+                        if isinstance(payload.get("status"), str) and rec_data["status"] != payload["status"]:
+                            errors.append(
+                                f"{case.id}/{s_name}: observation {oid} status={payload['status']!r} "
+                                f"!= seq {rec['seq']} status={rec_data['status']!r}"
+                            )
+                    elif rec["kind"] == "order":
+                        if isinstance(payload.get("placed"), str) and rec_data["placed"] != payload["placed"]:
+                            errors.append(
+                                f"{case.id}/{s_name}: observation {oid} placed={payload['placed']!r} "
+                                f"!= seq {rec['seq']} placed={rec_data['placed']!r}"
+                            )
+                        if isinstance(payload.get("status"), str) and rec_data["status"] != payload["status"]:
+                            errors.append(
+                                f"{case.id}/{s_name}: observation {oid} status={payload['status']!r} "
+                                f"!= seq {rec['seq']} status={rec_data['status']!r}"
+                            )
+                        totals = rec_data.get("totals") or []
+                        for tot_key in ("grand_total", "total"):
+                            if isinstance(payload.get(tot_key), str):
+                                if not any(t["value"]["amount"] == payload[tot_key] for t in totals):
+                                    errors.append(
+                                        f"{case.id}/{s_name}: observation {oid} {tot_key}={payload[tot_key]!r} "
+                                        f"not found in seq {rec['seq']} totals"
+                                    )
+                        if isinstance(payload.get("total_basis"), str):
+                            if not any(t["basis"] == payload["total_basis"] for t in totals):
+                                errors.append(
+                                    f"{case.id}/{s_name}: observation {oid} total_basis={payload['total_basis']!r} "
+                                    f"not found in seq {rec['seq']} totals"
+                                )
+            if isinstance(payload.get("transactions"), list):
+                txs = payload["transactions"]
+                if len(txs) != len(unique_seqs):
+                    errors.append(
+                        f"{case.id}/{s_name}: observation {oid} transactions count {len(txs)} != emits {len(unique_seqs)}"
+                    )
+                else:
+                    for tx, seq in zip(txs, unique_seqs, strict=True):
+                        rec = by_seq_map.get(seq)
+                        if rec is None or rec.get("retracted") is True or rec["kind"] not in ("charge", "refund"):
+                            continue
+                        if isinstance(tx.get("amount"), str) and rec["data"]["amount"]["amount"] != tx["amount"]:
+                            errors.append(
+                                f"{case.id}/{s_name}: observation {oid} tx amount={tx['amount']!r} "
+                                f"!= seq {seq} amount={rec['data']['amount']['amount']!r}"
+                            )
+                        if isinstance(tx.get("date"), str) and rec["data"]["date"] != tx["date"]:
+                            errors.append(
+                                f"{case.id}/{s_name}: observation {oid} tx date={tx['date']!r} "
+                                f"!= seq {seq} date={rec['data']['date']!r}"
+                            )
+                        if isinstance(tx.get("status"), str) and rec["data"]["status"] != tx["status"]:
+                            errors.append(
+                                f"{case.id}/{s_name}: observation {oid} tx status={tx['status']!r} "
+                                f"!= seq {seq} status={rec['data']['status']!r}"
+                            )
+        elif obs["expected_effect"] == "reject" and isinstance(payload.get("bad_amounts"), list):
+            for bad_amt in payload["bad_amounts"]:
+                needle = canonical_json(bad_amt)
+                if not any(needle in raw_jsonl for raw_jsonl in reject_bytes_raws):
+                    errors.append(
+                        f"{case.id}/{s_name}: observation {oid} bad_amount {bad_amt!r} "
+                        f"is not exercised by any reject_stream_bytes check"
+                    )
 
     for s_name, records in parsed_records_by_stream.items():
         actual_seqs = [r["seq"] for r in records]
@@ -984,10 +1224,14 @@ def validate_fixture_case(
             )
             if not res.ok:
                 errors.append(f"{case.id}/{cid}: cursor_resume failed: {res.errors}")
-            elif res.applied != len(chk["expected_seqs"]):
-                errors.append(
-                    f"{case.id}/{cid}: cursor_resume applied={res.applied} != {len(chk['expected_seqs'])}"
-                )
+            else:
+                expected_slice_applied = len({r["seq"] for r in sliced})
+                expected_slice_noops = len(sliced) - expected_slice_applied
+                if res.applied != expected_slice_applied or res.noops != expected_slice_noops:
+                    errors.append(
+                        f"{case.id}/{cid}: cursor_resume applied={res.applied}, noops={res.noops} "
+                        f"!= expected applied={expected_slice_applied}, noops={expected_slice_noops}"
+                    )
 
         elif kind == "checkpoint_convergence":
             s_name = chk["stream"]
@@ -995,6 +1239,7 @@ def validate_fixture_case(
             records = parsed_records_by_stream[s_name]
             by_seq = {r["seq"]: r for r in records}
             all_stream_seqs = set(by_seq.keys())
+            sorted_stream_seqs = sorted(all_stream_seqs)
             hw = stream_info_by_stream[s_name]["high_water"]
             expected_final_active = canonical_json(
                 [active_by_stream[s_name][k] for k in sorted(active_by_stream[s_name].keys())]
@@ -1013,10 +1258,19 @@ def validate_fixture_case(
                 seen_seqs: set[int] = set()
                 for batch in reader["batches"]:
                     batch_after = batch.get("after_seq")
-                    if batch_after is not None and batch_after > hw:
-                        errors.append(
-                            f"{case.id}/{cid}: reader {reader['name']!r} batch after_seq={batch_after} > high_water={hw}"
-                        )
+                    if batch_after is not None:
+                        if batch_after > hw:
+                            errors.append(
+                                f"{case.id}/{cid}: reader {reader['name']!r} batch after_seq={batch_after} > high_water={hw}"
+                            )
+                        else:
+                            published_after = [s for s in sorted_stream_seqs if s > batch_after]
+                            expected_prefix = published_after[: len(batch["seqs"])]
+                            if batch["seqs"] != expected_prefix:
+                                errors.append(
+                                    f"{case.id}/{cid}: reader {reader['name']!r} batch after_seq={batch_after} "
+                                    f"seqs={batch['seqs']} != published prefix {expected_prefix}"
+                                )
                     prev_in_batch: int | None = None
                     for seq in batch["seqs"]:
                         if seq not in by_seq:
@@ -1243,6 +1497,13 @@ def validate_fixture_case(
             if not isinstance(canaries, Mapping):
                 errors.append(f"{case.id}/{cid}: missing privacy_canaries")
                 continue
+            forbidden = canaries["forbidden_substrings"]
+            record_scalars = list(_iter_decoded_strings(chk["record"]))
+            if not any(token in text for token in forbidden for text in record_scalars):
+                errors.append(
+                    f"{case.id}/{cid}: privacy_diagnostic_redaction record contains no privacy canaries (vacuous check)"
+                )
+                continue
             res = contract.validate_record(chk["record"])
             if res.ok or not _matches_expected_error(
                 res.errors,
@@ -1258,13 +1519,35 @@ def validate_fixture_case(
                 for err in res.errors:
                     diag_strings.append(err.message)
                     diag_strings.extend(_iter_decoded_strings(err.details))
-                for token in canaries["forbidden_substrings"]:
+                for idx, token in enumerate(forbidden):
                     if any(token in text for text in diag_strings):
                         errors.append(
-                            f"{case.id}/{cid}: privacy canary {token!r} leaked into validator error diagnostics"
+                            f"{case.id}/{cid}: privacy canary #{idx} leaked into validator error diagnostics"
                         )
         else:
             errors.append(f"{case.id}/{cid}: unsupported sequence check {kind!r}")
+
+    # 8. If case declares privacy_canaries, ensure diagnostic redaction checks exist and cover every canary.
+    canaries = case.definition.get("privacy_canaries")
+    if isinstance(canaries, Mapping):
+        diag_checks = [
+            chk
+            for chk in case.definition["assertions"]["sequence_and_replay_checks"]
+            if chk.get("check") == "privacy_diagnostic_redaction"
+        ]
+        if not diag_checks:
+            errors.append(
+                f"{case.id}: privacy_canaries case must include at least one privacy_diagnostic_redaction check"
+            )
+        else:
+            all_diag_scalars: list[str] = []
+            for chk in diag_checks:
+                all_diag_scalars.extend(_iter_decoded_strings(chk["record"]))
+            for idx, token in enumerate(canaries["forbidden_substrings"]):
+                if not any(token in text for text in all_diag_scalars):
+                    errors.append(
+                        f"{case.id}: privacy canary #{idx} is not exercised by any privacy_diagnostic_redaction check"
+                    )
 
     return tuple(errors)
 

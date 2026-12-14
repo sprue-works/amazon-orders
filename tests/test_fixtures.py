@@ -116,10 +116,16 @@ def test_cli_validates_every_fixture_stream(
 def test_case08_cli_diagnostics_do_not_leak_privacy_canaries(tmp_path: Path) -> None:
     case = SUITE.get_case("08-privacy")
     canaries = case.definition["privacy_canaries"]["forbidden_substrings"]
-    checks = case.definition["assertions"]["sequence_and_replay_checks"]
+    checks = [
+        chk
+        for chk in case.definition["assertions"]["sequence_and_replay_checks"]
+        if chk["check"] == "privacy_diagnostic_redaction"
+    ]
+    assert len(checks) > 0
 
+    exercised_scalars: list[str] = []
     for idx, chk in enumerate(checks):
-        assert chk["check"] == "privacy_diagnostic_redaction"
+        exercised_scalars.extend(_iter_decoded_strings(chk["record"]))
         bad_stream = tmp_path / f"bad-{idx}.jsonl"
         bad_stream.write_text(
             json.dumps(chk["record"], ensure_ascii=False, separators=(",", ":")) + "\n",
@@ -138,6 +144,7 @@ def test_case08_cli_diagnostics_do_not_leak_privacy_canaries(tmp_path: Path) -> 
             check=False,
         )
         assert proc.returncode != 0
+        assert chk["expected_error_code"] in proc.stderr, proc.stderr
         surfaces = [proc.stdout, proc.stderr]
         for raw_out in (proc.stdout, proc.stderr):
             stripped = raw_out.strip()
@@ -148,8 +155,13 @@ def test_case08_cli_diagnostics_do_not_leak_privacy_canaries(tmp_path: Path) -> 
                     pass
         for token in canaries:
             assert all(token not in surface for surface in surfaces), (
-                f"Privacy canary {token!r} leaked to CLI output"
+                "Privacy canary leaked to CLI output"
             )
+
+    for token in canaries:
+        assert any(token in text for text in exercised_scalars), (
+            "Privacy canary not exercised by CLI diagnostic redaction checks"
+        )
 
 
 def test_case15_cli_empty_replacement_stream_rejects_old_store_and_accepts_new() -> None:
@@ -234,12 +246,15 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
     c01_stream.write_bytes(orig_c01_stream)
     c01_snaps.write_bytes(orig_c01_snaps)
 
-    # 2. Leaking the HTML canary (contains quotes escaped in JSON) or a \uXXXX-escaped canary must fail.
+    # 2. Case 08 privacy scanning catches HTML quotes, \uXXXX escapes, JSON integers,
+    #    non-echoing failure diagnostics, and vacuous diagnostic redaction checks.
     c08_case = copied / "cases" / "08-privacy" / "case.json"
     orig_c08 = c08_case.read_bytes()
     doc08 = json.loads(orig_c08.decode("utf-8"))
-    html_canary = doc08["privacy_canaries"]["forbidden_substrings"][-1]
+    html_canary = doc08["privacy_canaries"]["forbidden_substrings"][5]
+    pan_canary = doc08["privacy_canaries"]["forbidden_substrings"][2]
     assert '"' in html_canary
+
     doc08["observations"][0]["payload"]["leaked_html"] = html_canary
     c08_case.write_text(json.dumps(doc08, indent=2) + "\n", encoding="utf-8")
     errs = validate_fixture_case(
@@ -247,11 +262,10 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
         validator=VALIDATOR,
         repo_root=REPO_ROOT,
     )
-    assert any("no-privacy-canaries-leaked" in e and html_canary in e for e in errs), errs
+    assert any("no-privacy-canaries-leaked" in e and "canary #5" in e for e in errs), errs
+    assert all(html_canary not in e for e in errs), errs
 
-    # Unicode-escaped PAN canary on the JSON wire must also be caught.
     doc08_uni = json.loads(orig_c08.decode("utf-8"))
-    pan_canary = doc08_uni["privacy_canaries"]["forbidden_substrings"][2]
     doc08_uni["observations"][0]["payload"]["leaked_pan"] = "PLACEHOLDER_PAN"
     escaped_pan = f"\\u{ord(pan_canary[0]):04x}{pan_canary[1:]}"
     c08_case.write_text(
@@ -263,10 +277,43 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
         validator=VALIDATOR,
         repo_root=REPO_ROOT,
     )
-    assert any("no-privacy-canaries-leaked" in e and pan_canary in e for e in errs), errs
+    assert any("no-privacy-canaries-leaked" in e and "canary #2" in e for e in errs), errs
+    assert all(pan_canary not in e for e in errs), errs
+
+    # Numeric JSON integer PAN in observation payload must also be caught.
+    doc08_int = json.loads(orig_c08.decode("utf-8"))
+    doc08_int["observations"][0]["payload"]["pan_int"] = int(pan_canary)
+    c08_case.write_text(json.dumps(doc08_int, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("08-privacy"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("no-privacy-canaries-leaked" in e and "canary #2" in e for e in errs), errs
+
+    # Emptying sequence_and_replay_checks or removing canaries from diagnostic records must fail.
+    doc08_empty = json.loads(orig_c08.decode("utf-8"))
+    doc08_empty["assertions"]["sequence_and_replay_checks"] = []
+    c08_case.write_text(json.dumps(doc08_empty, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("08-privacy"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("case.json schema error" in e for e in errs), errs
+
+    doc08_nocanary = json.loads(orig_c08.decode("utf-8"))
+    doc08_nocanary["assertions"]["sequence_and_replay_checks"][0]["record"]["extensions"]["amazon"] = "plain-invalid"
+    c08_case.write_text(json.dumps(doc08_nocanary, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("08-privacy"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("vacuous check" in e for e in errs), errs
     c08_case.write_bytes(orig_c08)
 
-    # 3. Wrong or deleted reconsidered_order_ids / invalidated_order_ids in Case 11 must fail.
+    # 3. Case 11 reconsideration/invalidation and seq 5 confirmed state; Case 04 null link section.
     c11_snaps = copied / "cases" / "11-late-correction" / "expected-snapshots.json"
     orig_c11 = c11_snaps.read_bytes()
     doc11 = json.loads(orig_c11.decode("utf-8"))
@@ -292,8 +339,6 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
     assert any("invalidated_order_ids" in e for e in errs), errs
     c11_snaps.write_bytes(orig_c11)
 
-    # 3b. Regressing Case 11 seq 5 state from confirmed to candidate must fail intermediate assertion,
-    # and no_confirmed_link_to on a null link section (Case 04) must fail instead of vacuously passing.
     c11_stream = copied / "cases" / "11-late-correction" / "expected-stream.jsonl"
     orig_c11_stream = c11_stream.read_bytes()
     c11_lines = [json.loads(line) for line in orig_c11_stream.decode("utf-8").splitlines()]
@@ -334,9 +379,46 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
     assert any("vacuous-null-link-check" in e and "must be a list" in e for e in errs), errs
     c04_case.write_bytes(orig_c04_case)
 
-    # 4. Double-deduction arithmetic drift AND wrong applied_tender_ids (same 25.00 sum) in Case 05 must fail.
+    # 3b. Case 12 swapped order_ids at seq 3 and Case 14 emptied seq 2 link must fail.
+    c12_stream = copied / "cases" / "12-shared-charge" / "expected-stream.jsonl"
+    orig_c12_stream = c12_stream.read_bytes()
+    c12_lines = [json.loads(line) for line in orig_c12_stream.decode("utf-8").splitlines()]
+    c12_lines[2]["data"]["links"]["orders"][0]["order_id"] = "oB"
+    c12_lines[2]["data"]["links"]["orders"][1]["order_id"] = "oA"
+    c12_stream.write_text(
+        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c12_lines),
+        encoding="utf-8",
+    )
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("12-shared-charge"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("seq3-oa-link-id" in e for e in errs), errs
+    c12_stream.write_bytes(orig_c12_stream)
+
+    c14_stream = copied / "cases" / "14-restoration" / "expected-stream.jsonl"
+    orig_c14_stream = c14_stream.read_bytes()
+    c14_lines = [json.loads(line) for line in orig_c14_stream.decode("utf-8").splitlines()]
+    c14_lines[1]["data"]["links"]["orders"] = []
+    c14_stream.write_text(
+        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c14_lines),
+        encoding="utf-8",
+    )
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("14-restoration"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("seq2-initial-confirmed-order-id" in e for e in errs), errs
+    c14_stream.write_bytes(orig_c14_stream)
+
+    # 4. Case 05 funding arithmetic: drift, swapped applied_tender_ids, >28-digit exact precision,
+    #    and malformed expected_gross must all fail cleanly.
+    c05_case = copied / "cases" / "05-mixed-coverage" / "case.json"
     c05_stream = copied / "cases" / "05-mixed-coverage" / "expected-stream.jsonl"
     c05_snaps = copied / "cases" / "05-mixed-coverage" / "expected-snapshots.json"
+    orig_c05_case = c05_case.read_bytes()
     orig_c05_stream = c05_stream.read_bytes()
     orig_c05_snaps = c05_snaps.read_bytes()
 
@@ -376,10 +458,64 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
         repo_root=REPO_ROOT,
     )
     assert any("applied_tender_ids" in e for e in errs), errs
+
+    # High-precision discrepancy (31 digits) must not be rounded away by ambient Decimal precision.
+    tiny_gross = "50.00000000000000000000000000001"
+    c05_hi = [json.loads(line) for line in orig_c05_stream.decode("utf-8").splitlines()]
+    c05_hi[5]["data"]["totals"][0]["value"]["amount"] = tiny_gross
+    c05_stream.write_text(
+        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c05_hi),
+        encoding="utf-8",
+    )
+    s05_hi = copy.deepcopy(json.loads(orig_c05_snaps.decode("utf-8")))
+    for rec in s05_hi["streams"]["primary"]["active"]:
+        if rec["id"] == "o_funding_explicit":
+            rec["data"]["totals"][0]["value"]["amount"] = tiny_gross
+    c05_snaps.write_text(json.dumps(s05_hi, indent=2) + "\n", encoding="utf-8")
+    doc05_hi = json.loads(orig_c05_case.decode("utf-8"))
+    for a in doc05_hi["assertions"]["must_stay_unknown"]:
+        if a["id"] == "explicit-funding-no-double-deduction":
+            a["expected_gross"] = tiny_gross
+    c05_case.write_text(json.dumps(doc05_hi, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("05-mixed-coverage"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("arithmetic mismatch" in e for e in errs), errs
+
+    # Malformed expected_gross "$50.00" fails schema validation cleanly (no InvalidOperation).
     c05_stream.write_bytes(orig_c05_stream)
     c05_snaps.write_bytes(orig_c05_snaps)
+    doc05_bad = json.loads(orig_c05_case.decode("utf-8"))
+    for a in doc05_bad["assertions"]["must_stay_unknown"]:
+        if a["id"] == "explicit-funding-no-double-deduction":
+            a["expected_gross"] = "$50.00"
+    c05_case.write_text(json.dumps(doc05_bad, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("05-mixed-coverage"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("case.json schema error" in e for e in errs), errs
+    c05_case.write_bytes(orig_c05_case)
 
-    # 5. Checkpoint convergence rejecting readers that both skip seq 1, AND supporting Decimal extensions (0.5).
+    # 5. Case 06 observation payload contradicting stream amount must fail.
+    c06_case = copied / "cases" / "06-changing-quantities" / "case.json"
+    orig_c06_case = c06_case.read_bytes()
+    doc06 = json.loads(orig_c06_case.decode("utf-8"))
+    doc06["observations"][1]["payload"]["amount"] = "-99.00"
+    c06_case.write_text(json.dumps(doc06, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("06-changing-quantities"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("obs-06-pending-charge" in e and "-99.00" in e for e in errs), errs
+    c06_case.write_bytes(orig_c06_case)
+
+    # 6. Case 07 checkpoint convergence (missed seq 1 AND skipped seq 2 after after_seq=1)
+    #    and Decimal-valued extension (0.5) through cursor_resume.
     c07_case = copied / "cases" / "07-recovery" / "case.json"
     c07_stream = copied / "cases" / "07-recovery" / "expected-stream.jsonl"
     c07_snaps = copied / "cases" / "07-recovery" / "expected-snapshots.json"
@@ -397,9 +533,19 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
         repo_root=REPO_ROOT,
     )
     assert any("missed published sequences [1]" in e for e in errs), errs
+
+    # Skipping seq 2 in a batch claiming after_seq=1 must fail prefix validation.
+    doc07_skip = json.loads(orig_c07_case.decode("utf-8"))
+    doc07_skip["assertions"]["sequence_and_replay_checks"][0]["readers"][1]["batches"][1]["after_seq"] = 1
+    c07_case.write_text(json.dumps(doc07_skip, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("07-recovery"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("published prefix" in e for e in errs), errs
     c07_case.write_bytes(orig_c07_case)
 
-    # Decimal-valued extension (0.5) must validate cleanly through cursor_resume (no json.dumps TypeError).
     c07_lines = [json.loads(line) for line in orig_c07_stream.decode("utf-8").splitlines()]
     c07_lines[4]["extensions"] = {"test_ns": {"weight": 0.5}}
     c07_stream.write_text(
@@ -420,17 +566,34 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
     c07_stream.write_bytes(orig_c07_stream)
     c07_snaps.write_bytes(orig_c07_snaps)
 
-    # 6. Contract-valid duplicate replay (expected_noops=1) and leap-second timestamps pass cleanly.
+    # 7. Case 02 contract-valid duplicate replay (including cursor_resume) and leap-second timestamp.
     c02_case = copied / "cases" / "02-subscription" / "case.json"
     c02_stream = copied / "cases" / "02-subscription" / "expected-stream.jsonl"
+    c02_snaps = copied / "cases" / "02-subscription" / "expected-snapshots.json"
     orig_c02_case = c02_case.read_bytes()
     orig_c02_stream = c02_stream.read_bytes()
-    c02_line = orig_c02_stream.decode("utf-8").strip()
+    orig_c02_snaps = c02_snaps.read_bytes()
+    c02_rec = json.loads(orig_c02_stream.decode("utf-8").strip())
+    c02_rec["observed_at"] = "2016-12-31T23:59:60Z"
+    c02_line = json.dumps(c02_rec, separators=(",", ":"))
     c02_stream.write_text(c02_line + "\n" + c02_line + "\n", encoding="utf-8")
+    s02 = json.loads(orig_c02_snaps.decode("utf-8"))
+    s02["streams"]["primary"]["active"][0]["observed_at"] = "2016-12-31T23:59:60Z"
+    c02_snaps.write_text(json.dumps(s02, indent=2) + "\n", encoding="utf-8")
     doc02 = json.loads(orig_c02_case.decode("utf-8"))
     doc02["observations"][0]["produces_seqs"] = [1, 1]
     doc02["observations"][0]["observed_at"] = "2016-12-31T23:59:60Z"
     doc02["streams"][0]["expected_noops"] = 1
+    doc02["assertions"]["sequence_and_replay_checks"].append(
+        {
+            "id": "cursor-resume-with-duplicate-noop",
+            "description": "cursor_resume accepts contract-valid duplicate replay.",
+            "stream": "primary",
+            "check": "cursor_resume",
+            "after_seq": 0,
+            "expected_seqs": [1, 1],
+        }
+    )
     c02_case.write_text(json.dumps(doc02, indent=2) + "\n", encoding="utf-8")
     errs = validate_fixture_case(
         load_fixture_suite(copied).get_case("02-subscription"),
@@ -441,6 +604,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
 
     # Invalid UTF-8 bytes in a stream file must return a clean contract error, not raise.
     c02_case.write_bytes(orig_c02_case)
+    c02_snaps.write_bytes(orig_c02_snaps)
     c02_stream.write_bytes(b"\xff\xfe\n")
     errs = validate_fixture_case(
         load_fixture_suite(copied).get_case("02-subscription"),
@@ -450,7 +614,41 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
     assert any("invalid_utf8" in e for e in errs), errs
     c02_stream.write_bytes(orig_c02_stream)
 
-    # 7. Invalid RFC 6901 pointer (leading zero index / bad ~ escape) and vacuous schema checks fail.
+    # 8. Case 09 field_absent rejects invalid escape after missing prefix, missing parent, and missing repo_root.
+    c09_case = copied / "cases" / "09-portability" / "case.json"
+    orig_c09_case = c09_case.read_bytes()
+
+    doc09_esc = json.loads(orig_c09_case.decode("utf-8"))
+    doc09_esc["assertions"]["must_stay_unknown"][2]["path"] = "/extensions/bad~2escape"
+    c09_case.write_text(json.dumps(doc09_esc, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("09-portability"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("Invalid RFC 6901 escape" in e for e in errs), errs
+
+    doc09_parent = json.loads(orig_c09_case.decode("utf-8"))
+    doc09_parent["assertions"]["must_stay_unknown"][2]["path"] = "/data/linkz/orders"
+    c09_case.write_text(json.dumps(doc09_parent, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("09-portability"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("parent container" in e for e in errs), errs
+    c09_case.write_bytes(orig_c09_case)
+
+    # Missing reference artifact under an arbitrary repo_root returns an error tuple instead of FileNotFoundError.
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("09-portability"),
+        validator=VALIDATOR,
+        repo_root=tmp_path,
+    )
+    assert any("missing reference artifact" in e for e in errs), errs
+
+    # 9. Invalid RFC 6901 pointer, independent vacuous-schema mutations, incompatible link operands,
+    #    and missing required case.json keys must each fail cleanly.
     c01_case = copied / "cases" / "01-delivery-groups" / "case.json"
     orig_c01_case = c01_case.read_bytes()
 
@@ -464,20 +662,64 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
     )
     assert any("Invalid RFC 6901 array index" in e for e in errs), errs
 
-    doc01_esc = json.loads(orig_c01_case.decode("utf-8"))
-    doc01_esc["assertions"]["must_stay_unknown"][3]["path"] = "/data/links/orders/0/a~2b"
-    c01_case.write_text(json.dumps(doc01_esc, indent=2) + "\n", encoding="utf-8")
+    # Separate mutation A: empty exact_replay_noop seqs alone.
+    doc01_empty_seqs = json.loads(orig_c01_case.decode("utf-8"))
+    doc01_empty_seqs["assertions"]["sequence_and_replay_checks"][0]["seqs"] = []
+    c01_case.write_text(json.dumps(doc01_empty_seqs, indent=2) + "\n", encoding="utf-8")
     errs = validate_fixture_case(
         load_fixture_suite(copied).get_case("01-delivery-groups"),
         validator=VALIDATOR,
         repo_root=REPO_ROOT,
     )
-    assert any("Invalid RFC 6901 escape" in e for e in errs), errs
+    assert any("case.json schema error" in e for e in errs), errs
 
-    doc01_vacuous = json.loads(orig_c01_case.decode("utf-8"))
-    doc01_vacuous["assertions"]["sequence_and_replay_checks"][0]["seqs"] = []
-    del doc01_vacuous["assertions"]["must_stay_unknown"][0]["kind"]
-    c01_case.write_text(json.dumps(doc01_vacuous, indent=2) + "\n", encoding="utf-8")
+    # Separate mutation B: missing kind on entity_count alone.
+    doc01_no_kind = json.loads(orig_c01_case.decode("utf-8"))
+    del doc01_no_kind["assertions"]["must_stay_unknown"][0]["kind"]
+    c01_case.write_text(json.dumps(doc01_no_kind, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("01-delivery-groups"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("case.json schema error" in e for e in errs), errs
+
+    # Separate mutation C: incompatible link assertion targeting an order (no KeyError).
+    doc01_bad_link = json.loads(orig_c01_case.decode("utf-8"))
+    doc01_bad_link["assertions"]["must_stay_unknown"].append(
+        {
+            "id": "invalid-link-on-order",
+            "description": "Orders do not have data.links.",
+            "stream": "primary",
+            "check": "link_count",
+            "target": {"kind": "order", "id": "o1"},
+            "link_section": "orders",
+            "expected_count": 0,
+        }
+    )
+    c01_case.write_text(json.dumps(doc01_bad_link, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("01-delivery-groups"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("case.json schema error" in e for e in errs), errs
+
+    # Separate mutation D: mismatched link_section/target_field on no_link_to.
+    doc01_bad_field = json.loads(orig_c01_case.decode("utf-8"))
+    doc01_bad_field["assertions"]["must_stay_unknown"].append(
+        {
+            "id": "mismatched-link-field",
+            "description": "orders section must pair with order_id.",
+            "stream": "primary",
+            "check": "no_link_to",
+            "target": {"kind": "charge", "id": "c1"},
+            "link_section": "orders",
+            "target_field": "charge_id",
+            "target_value": "o1",
+        }
+    )
+    c01_case.write_text(json.dumps(doc01_bad_field, indent=2) + "\n", encoding="utf-8")
     errs = validate_fixture_case(
         load_fixture_suite(copied).get_case("01-delivery-groups"),
         validator=VALIDATOR,
@@ -493,7 +735,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path) -> None:
     assert any("expected_snapshots_file" in e for e in suite_errs), suite_errs
     c01_case.write_bytes(orig_c01_case)
 
-    # 8. Dropping a case from manifest.json must fail manifest validation.
+    # 10. Dropping a case from manifest.json must fail manifest validation.
     manifest_path = copied / "manifest.json"
     manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest_doc["cases"] = manifest_doc["cases"][:-1]
