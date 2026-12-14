@@ -239,6 +239,10 @@
             "type": "object",
             "additionalProperties": false,
             "required": ["after_seq", "description"],
+            "anyOf": [
+              { "required": ["expected_unresolved_references"] },
+              { "required": ["entity_assertions"] }
+            ],
             "properties": {
               "after_seq": { "type": "integer", "minimum": 1 },
               "description": { "type": "string", "minLength": 1 },

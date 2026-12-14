@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from decimal import Decimal
 import json
 from pathlib import Path
 import shutil
@@ -11,7 +12,11 @@ import sys
 
 import pytest
 
-from amazon_orders.contract import create_contract_validator
+from amazon_orders.contract import (
+    StreamValidationResult,
+    canonical_json,
+    create_contract_validator,
+)
 from amazon_orders.fixtures import (
     EXPECTED_CASE_COUNT,
     FixtureCase,
@@ -128,7 +133,7 @@ def test_case08_cli_diagnostics_do_not_leak_privacy_canaries(tmp_path: Path) -> 
         exercised_scalars.extend(_iter_decoded_strings(chk["record"]))
         bad_stream = tmp_path / f"bad-{idx}.jsonl"
         bad_stream.write_text(
-            json.dumps(chk["record"], ensure_ascii=False, separators=(",", ":")) + "\n",
+            canonical_json(chk["record"]) + "\n",
             encoding="utf-8",
         )
         proc = subprocess.run(
@@ -987,3 +992,176 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     manifest_path.write_text(json.dumps(manifest_doc, indent=2) + "\n", encoding="utf-8")
     m_errs = validate_fixture_manifest(copied)
     assert len(m_errs) > 0
+
+
+def test_round5_targeted_regression_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression coverage for the 7 owner-approved targeted Round 5 fixes."""
+    copied = tmp_path / "v1"
+    shutil.copytree(default_fixtures_dir(), copied)
+
+    # 1. Malformed Case 08 case.json with a duplicate key equal to a privacy canary must not echo the canary.
+    c08_case = copied / "cases" / "08-privacy" / "case.json"
+    orig_c08 = c08_case.read_bytes()
+    canary = json.loads(orig_c08.decode("utf-8"))["privacy_canaries"]["forbidden_substrings"][1]
+    dup_json = '{"' + canary + '": 1, "' + canary + '": 2}\n'
+    c08_case.write_text(dup_json, encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("08-privacy"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("duplicate_key" in e for e in errs), errs
+    assert all(canary not in e for e in errs), errs
+    c08_case.write_bytes(orig_c08)
+
+    # 2. Non-string unhashable elements in order_refs (Case 05) and withdrawn_links (Case 14) return errors (no TypeError).
+    c05_case = copied / "cases" / "05-mixed-coverage" / "case.json"
+    orig_c05 = c05_case.read_bytes()
+    doc05 = json.loads(orig_c05.decode("utf-8"))
+    for obs in doc05["observations"]:
+        if obs["kind"] == "payment_events" and "order_refs" in obs.get("payload", {}):
+            obs["payload"]["order_refs"] = [{}]
+            break
+    c05_case.write_text(json.dumps(doc05, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("05-mixed-coverage"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("order_refs[0] must be a string" in e for e in errs), errs
+    c05_case.write_bytes(orig_c05)
+
+    c14_case = copied / "cases" / "14-restoration" / "case.json"
+    orig_c14 = c14_case.read_bytes()
+    doc14 = json.loads(orig_c14.decode("utf-8"))
+    for obs in doc14["observations"]:
+        if "withdrawn_links" in obs.get("payload", {}):
+            obs["payload"]["withdrawn_links"] = [{}]
+            break
+    c14_case.write_text(json.dumps(doc14, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("14-restoration"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("withdrawn_links[0] must be a string" in e for e in errs), errs
+    c14_case.write_bytes(orig_c14)
+
+    # 3. Case 07 interrupted-read recovery checks res.applied / res.streams directly AND prefix content fidelity.
+    c07_case = copied / "cases" / "07-recovery" / "case.json"
+    orig_c07 = c07_case.read_bytes()
+    doc07 = json.loads(orig_c07.decode("utf-8"))
+    for chk in doc07["assertions"]["sequence_and_replay_checks"]:
+        if chk["id"] == "reject-interrupted-partial-final-record":
+            chk["raw_jsonl"] = chk["raw_jsonl"].replace('"status":"placed"', '"status":"cancelled"', 1)
+            break
+    c07_case.write_text(json.dumps(doc07, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("07-recovery"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("interrupted prefix records do not match published stream prefix" in e for e in errs), errs
+    c07_case.write_bytes(orig_c07)
+
+    # Also verify a validate_stream regression returning partial_final_record with applied=0 and streams=() fails.
+    real_validate_stream = VALIDATOR.validate_stream
+
+    def _zero_applied_on_partial(*args: object, **kwargs: object) -> StreamValidationResult:
+        res = real_validate_stream(*args, **kwargs)
+        if not res.ok and any(e.code == "partial_final_record" for e in res.errors):
+            return StreamValidationResult(
+                ok=False,
+                errors=res.errors,
+                applied=0,
+                noops=0,
+                unresolved_references=(),
+                streams=(),
+            )
+        return res
+
+    monkeypatch.setattr(VALIDATOR, "validate_stream", _zero_applied_on_partial)
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("07-recovery"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("interrupted validate_stream applied=0" in e for e in errs), errs
+    assert any("interrupted validate_stream retained checkpoint max_seq=0" in e for e in errs), errs
+    monkeypatch.undo()
+
+    # 4. Case 11 seq 4 must reject adding confirmed links.lines or links.delivery_groups during its candidate-only phase.
+    c11_stream = copied / "cases" / "11-late-correction" / "expected-stream.jsonl"
+    orig_c11_stream = c11_stream.read_bytes()
+    c11_lines = orig_c11_stream.decode("utf-8").splitlines()
+    seq4_rec = json.loads(c11_lines[3])
+    seq4_rec["data"]["links"]["lines"] = [
+        {
+            "order_id": "oA",
+            "line_id": "l1",
+            "state": "confirmed",
+            "basis": "order_details",
+            "amount": None,
+        }
+    ]
+    c11_lines[3] = canonical_json(seq4_rec)
+    c11_stream.write_text("\n".join(c11_lines) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("11-late-correction"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("seq4-null-line-links" in e for e in errs), errs
+    c11_stream.write_bytes(orig_c11_stream)
+
+    c11_lines_dg = orig_c11_stream.decode("utf-8").splitlines()
+    seq4_rec_dg = json.loads(c11_lines_dg[3])
+    seq4_rec_dg["data"]["links"]["delivery_groups"] = []
+    c11_lines_dg[3] = canonical_json(seq4_rec_dg)
+    c11_stream.write_text("\n".join(c11_lines_dg) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("11-late-correction"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("seq4-null-delivery-group-links" in e for e in errs), errs
+    c11_stream.write_bytes(orig_c11_stream)
+
+    # 5. Case 15 missing-stream-info fail-closed check targets the new store ('store-new'), not stale 'store-old'.
+    c15_doc = SUITE.get_case("15-empty-replacement-stream").definition
+    unverified_chks = [
+        c
+        for c in c15_doc["assertions"]["sequence_and_replay_checks"]
+        if c["id"] == "reject-unverified-empty-without-stream-info"
+    ]
+    assert len(unverified_chks) == 1
+    assert unverified_chks[0]["expect_store_id"] == "store-new"
+
+    # 6. Schema rejects an empty intermediate_checks entry lacking both expected_unresolved_references and entity_assertions.
+    c11_case = copied / "cases" / "11-late-correction" / "case.json"
+    orig_c11_case = c11_case.read_bytes()
+    doc11 = json.loads(orig_c11_case.decode("utf-8"))
+    doc11["streams"][0]["intermediate_checks"].append(
+        {"after_seq": 1, "description": "Vacuous empty intermediate check"}
+    )
+    c11_case.write_text(json.dumps(doc11, indent=2) + "\n", encoding="utf-8")
+    errs = validate_fixture_case(
+        load_fixture_suite(copied).get_case("11-late-correction"),
+        validator=VALIDATOR,
+        repo_root=REPO_ROOT,
+    )
+    assert any("case.json schema error" in e for e in errs), errs
+    c11_case.write_bytes(orig_c11_case)
+
+    # 7. canonical_json serializes diagnostic records carrying exact Decimal extension values cleanly.
+    c08_chk = next(
+        chk
+        for chk in SUITE.get_case("08-privacy").definition["assertions"]["sequence_and_replay_checks"]
+        if chk["check"] == "privacy_diagnostic_redaction"
+    )
+    rec_with_decimal = copy.deepcopy(c08_chk["record"])
+    rec_with_decimal["x_weight"] = Decimal("0.5")
+    serialized = canonical_json(rec_with_decimal)
+    assert '"x_weight":0.5' in serialized

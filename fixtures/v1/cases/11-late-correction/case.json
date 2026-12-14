@@ -173,6 +173,28 @@
               "expected_count": 0
             },
             {
+              "id": "seq4-null-line-links",
+              "description": "c1 has unknown (null) line links at seq 4, ruling out confirmed or candidate line associations.",
+              "stream": "primary",
+              "check": "field_is_null",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/lines"
+            },
+            {
+              "id": "seq4-null-delivery-group-links",
+              "description": "c1 has unknown (null) delivery-group links at seq 4, ruling out confirmed or candidate delivery-group associations.",
+              "stream": "primary",
+              "check": "field_is_null",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/delivery_groups"
+            },
+            {
               "id": "seq4-candidate-a-id",
               "description": "The single candidate link at seq 4 points to oA.",
               "stream": "primary",

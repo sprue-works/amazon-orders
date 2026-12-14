@@ -410,7 +410,8 @@ def load_fixture_suite(fixtures_dir: Path | str | None = None) -> FixtureSuite:
         else:
             case_parsed = parse_json_strict(case_text)
             if not case_parsed.ok or not isinstance(case_parsed.value, dict):
-                case_load_errors.append(f"Invalid case file {case_path}: {case_parsed.error}")
+                err_code = case_parsed.error.code if case_parsed.error is not None else "invalid_root"
+                case_load_errors.append(f"Invalid case file {case_path}: [{err_code}]")
                 definition = {}
             else:
                 definition = case_parsed.value
@@ -428,7 +429,8 @@ def load_fixture_suite(fixtures_dir: Path | str | None = None) -> FixtureSuite:
                 else:
                     snap_parsed = parse_json_strict(snap_text)
                     if not snap_parsed.ok or not isinstance(snap_parsed.value, dict):
-                        case_load_errors.append(f"Invalid snapshots file {snap_path}: {snap_parsed.error}")
+                        err_code = snap_parsed.error.code if snap_parsed.error is not None else "invalid_root"
+                        case_load_errors.append(f"Invalid snapshots file {snap_path}: [{err_code}]")
                     else:
                         expected_snapshots = snap_parsed.value
 
@@ -1177,23 +1179,32 @@ def validate_fixture_case(
                                     f"!= seq {rec['seq']} date={rec_data['date']!r}"
                                 )
                         order_links = rec_data["links"].get("orders") or []
-                        if "order_refs" in payload and isinstance(payload["order_refs"], list):
-                            ref_map = order_ref_to_id_by_stream[s_name]
-                            expected_linked_oids: list[str] = []
-                            for oref in payload["order_refs"]:
-                                resolved_oid = ref_map.get(oref)
-                                if resolved_oid is None:
+                        if "order_refs" in payload:
+                            if not isinstance(payload["order_refs"], list):
+                                errors.append(f"{case.id}/{s_name}: observation {oid} order_refs must be a list")
+                            else:
+                                ref_map = order_ref_to_id_by_stream[s_name]
+                                expected_linked_oids: list[str] = []
+                                for ref_idx, oref in enumerate(payload["order_refs"]):
+                                    if not isinstance(oref, str):
+                                        errors.append(
+                                            f"{case.id}/{s_name}: observation {oid} order_refs[{ref_idx}] "
+                                            f"must be a string; got {type(oref).__name__}"
+                                        )
+                                        continue
+                                    resolved_oid = ref_map.get(oref)
+                                    if resolved_oid is None:
+                                        errors.append(
+                                            f"{case.id}/{s_name}: observation {oid} order_ref {oref!r} not found in stream orders"
+                                        )
+                                    else:
+                                        expected_linked_oids.append(resolved_oid)
+                                actual_linked_oids = [lnk.get("order_id") for lnk in order_links]
+                                if expected_linked_oids and sorted(actual_linked_oids) != sorted(expected_linked_oids):
                                     errors.append(
-                                        f"{case.id}/{s_name}: observation {oid} order_ref {oref!r} not found in stream orders"
+                                        f"{case.id}/{s_name}: observation {oid} order_refs resolved to {sorted(expected_linked_oids)} "
+                                        f"!= seq {rec['seq']} links.orders {sorted(actual_linked_oids)}"
                                     )
-                                else:
-                                    expected_linked_oids.append(resolved_oid)
-                            actual_linked_oids = [lnk.get("order_id") for lnk in order_links]
-                            if expected_linked_oids and sorted(actual_linked_oids) != sorted(expected_linked_oids):
-                                errors.append(
-                                    f"{case.id}/{s_name}: observation {oid} order_refs resolved to {sorted(expected_linked_oids)} "
-                                    f"!= seq {rec['seq']} links.orders {sorted(actual_linked_oids)}"
-                                )
                         if isinstance(payload.get("order_id"), str) and isinstance(payload.get("state"), str):
                             if not any(
                                 lnk.get("order_id") == payload["order_id"] and lnk.get("state") == payload["state"]
@@ -1234,14 +1245,23 @@ def validate_fixture_case(
                                             f"{case.id}/{s_name}: observation {oid} {share_key}={expected_share!r} "
                                             f"!= seq {rec['seq']} {target_oid} share={actual_share!r}"
                                         )
-                        if isinstance(payload.get("withdrawn_links"), list):
-                            remaining_oids = _extract_linked_order_ids(rec_data["links"])
-                            for withdrawn_oid in payload["withdrawn_links"]:
-                                if withdrawn_oid in remaining_oids:
-                                    errors.append(
-                                        f"{case.id}/{s_name}: observation {oid} withdrew {withdrawn_oid!r} "
-                                        f"but seq {rec['seq']} still links it"
-                                    )
+                        if "withdrawn_links" in payload:
+                            if not isinstance(payload["withdrawn_links"], list):
+                                errors.append(f"{case.id}/{s_name}: observation {oid} withdrawn_links must be a list")
+                            else:
+                                remaining_oids = _extract_linked_order_ids(rec_data["links"])
+                                for w_idx, withdrawn_oid in enumerate(payload["withdrawn_links"]):
+                                    if not isinstance(withdrawn_oid, str):
+                                        errors.append(
+                                            f"{case.id}/{s_name}: observation {oid} withdrawn_links[{w_idx}] "
+                                            f"must be a string; got {type(withdrawn_oid).__name__}"
+                                        )
+                                        continue
+                                    if withdrawn_oid in remaining_oids:
+                                        errors.append(
+                                            f"{case.id}/{s_name}: observation {oid} withdrew {withdrawn_oid!r} "
+                                            f"but seq {rec['seq']} still links it"
+                                        )
                     elif rec["kind"] == "order":
                         if "order_ref" in payload:
                             if not isinstance(payload["order_ref"], str):
@@ -1817,7 +1837,8 @@ def validate_fixture_case(
                                 if exists:
                                     actual_rejected_typed_values.add(_typed_json_key(val))
 
-                # For interrupted-read recovery checks, verify applied prefix and clean resume from retained checkpoint.
+                # For interrupted-read recovery checks, verify res.applied and res.streams returned by the
+                # interrupted validate_stream call directly, then confirm clean resume from that checkpoint.
                 exp_applied_before = _as_exact_int(chk.get("expected_applied_before_error"))
                 exp_max_seq_before = _as_exact_int(chk.get("expected_max_seq_before_error"))
                 if exp_applied_before is not None or exp_max_seq_before is not None:
@@ -1826,6 +1847,68 @@ def validate_fixture_case(
                         errors.append(f"{case.id}/{cid}: interrupted-read recovery check requires valid stream")
                     else:
                         spec = stream_specs[s_name]
+                        if exp_applied_before is not None and res.applied != exp_applied_before:
+                            errors.append(
+                                f"{case.id}/{cid}: interrupted validate_stream applied={res.applied} "
+                                f"!= expected_applied_before_error={exp_applied_before}"
+                            )
+                        matching_summaries = [
+                            sm
+                            for sm in res.streams
+                            if sm.get("source") == spec["source"] and sm.get("store_id") == spec["store_id"]
+                        ]
+                        if exp_applied_before is not None and exp_applied_before > 0 and len(matching_summaries) != 1:
+                            errors.append(
+                                f"{case.id}/{cid}: interrupted validate_stream returned {len(matching_summaries)} "
+                                f"stream summaries for ({spec['source']!r}, {spec['store_id']!r}); expected 1"
+                            )
+                            actual_checkpoint = 0
+                        else:
+                            actual_checkpoint = matching_summaries[0]["max_seq"] if matching_summaries else 0
+                        if exp_max_seq_before is not None and actual_checkpoint != exp_max_seq_before:
+                            errors.append(
+                                f"{case.id}/{cid}: interrupted validate_stream retained checkpoint max_seq={actual_checkpoint} "
+                                f"!= expected_max_seq_before_error={exp_max_seq_before}"
+                            )
+
+                        expected_prefix_recs = [
+                            r for r in parsed_records_by_stream[s_name] if r["seq"] <= actual_checkpoint
+                        ]
+                        exp_p_act, exp_p_ret = _snapshot_state_from_records(expected_prefix_recs)
+                        if matching_summaries:
+                            expected_prefix_active_entries = sorted(
+                                [
+                                    {"kind": r["kind"], "id": r["id"], "rev": r["rev"]}
+                                    for r in exp_p_act.values()
+                                ],
+                                key=lambda e: (e["kind"], e["id"]),
+                            )
+                            actual_prefix_active_entries = sorted(
+                                matching_summaries[0].get("active_entities", []),
+                                key=lambda e: (e["kind"], e["id"]),
+                            )
+                            if actual_prefix_active_entries != expected_prefix_active_entries:
+                                errors.append(
+                                    f"{case.id}/{cid}: interrupted validate_stream active_entities={actual_prefix_active_entries} "
+                                    f"!= expected prefix {expected_prefix_active_entries}"
+                                )
+                            expected_prefix_ret_entries = sorted(
+                                [
+                                    {"kind": r["kind"], "id": r["id"], "rev": r["rev"]}
+                                    for r in exp_p_ret.values()
+                                ],
+                                key=lambda e: (e["kind"], e["id"]),
+                            )
+                            actual_prefix_ret_entries = sorted(
+                                matching_summaries[0].get("retracted_entities", []),
+                                key=lambda e: (e["kind"], e["id"]),
+                            )
+                            if actual_prefix_ret_entries != expected_prefix_ret_entries:
+                                errors.append(
+                                    f"{case.id}/{cid}: interrupted validate_stream retracted_entities={actual_prefix_ret_entries} "
+                                    f"!= expected prefix {expected_prefix_ret_entries}"
+                                )
+
                         complete_lines = raw_jsonl.split("\n")[:-1]
                         if exp_applied_before is not None and len(complete_lines) != exp_applied_before:
                             errors.append(
@@ -1847,16 +1930,17 @@ def validate_fixture_case(
                                 errors.append(f"{case.id}/{cid}: prefix line {p_idx} failed to apply: {p_ing.errors}")
                                 break
                             prefix_applied.append(p_parsed.value)
-                        if exp_applied_before is not None and len(prefix_applied) != exp_applied_before:
+                        if canonical_json(prefix_applied) != canonical_json(expected_prefix_recs):
                             errors.append(
-                                f"{case.id}/{cid}: prefix applied={len(prefix_applied)} != {exp_applied_before}"
+                                f"{case.id}/{cid}: interrupted prefix records do not match published stream prefix "
+                                f"through seq={actual_checkpoint}"
                             )
-                        summaries = rec_session.snapshot_summary()
-                        actual_checkpoint = summaries[0]["max_seq"] if summaries else 0
-                        if exp_max_seq_before is not None and actual_checkpoint != exp_max_seq_before:
+                        if matching_summaries and canonical_json(list(rec_session.snapshot_summary())) != canonical_json(
+                            list(res.streams)
+                        ):
                             errors.append(
-                                f"{case.id}/{cid}: retained checkpoint max_seq={actual_checkpoint} "
-                                f"!= expected_max_seq_before_error={exp_max_seq_before}"
+                                f"{case.id}/{cid}: reconstructed prefix session summary does not match "
+                                f"interrupted validate_stream streams"
                             )
                         # Verify resuming the full stream after the retained checkpoint converges cleanly.
                         resume_recs = [
