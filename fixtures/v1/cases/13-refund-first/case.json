@@ -157,6 +157,51 @@
           "after_seq": 2,
           "description": "At seq 2, o1 arrival resolves r1's forward reference.",
           "expected_unresolved_references": []
+        },
+        {
+          "after_seq": 4,
+          "description": "At seq 4, r1 rev 2 confirms its parent charge link to c1 while keeping the 15.00 amount before rev 3.",
+          "entity_assertions": [
+            {
+              "id": "seq4-confirmed-parent-charge-id",
+              "description": "r1 rev 2 links to parent charge c1.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "refund",
+                "id": "r1"
+              },
+              "path": "/data/links/charges/0/charge_id",
+              "expected": "c1"
+            },
+            {
+              "id": "seq4-confirmed-parent-charge-state",
+              "description": "r1 rev 2 parent charge link to c1 is confirmed.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "refund",
+                "id": "r1"
+              },
+              "path": "/data/links/charges/0/state",
+              "expected": "confirmed"
+            },
+            {
+              "id": "seq4-unchanged-amount-15",
+              "description": "r1 rev 2 preserves 15.00 USD before rev 3 corrects the amount to 14.50.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "refund",
+                "id": "r1"
+              },
+              "path": "/data/amount",
+              "expected": {
+                "amount": "15.00",
+                "currency": "USD"
+              }
+            }
+          ]
         }
       ]
     }

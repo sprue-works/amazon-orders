@@ -52,18 +52,30 @@
       "notes": "Single capture contains two identical same-day -10.00 card rows; preserve multiplicity as c1 and c2.",
       "payload": {
         "capture_id": "cap-twin-1",
-        "rows": [
+        "transactions": [
           {
             "row_index": 0,
+            "status": "completed",
             "date": "2026-02-02",
             "amount": "-10.00",
-            "last4": "4444"
+            "currency": "USD",
+            "tender": {
+              "type": "card",
+              "network": "Visa",
+              "last4": "4444"
+            }
           },
           {
             "row_index": 1,
+            "status": "completed",
             "date": "2026-02-02",
             "amount": "-10.00",
-            "last4": "4444"
+            "currency": "USD",
+            "tender": {
+              "type": "card",
+              "network": "Visa",
+              "last4": "4444"
+            }
           }
         ]
       }
@@ -121,11 +133,17 @@
       ],
       "notes": "Late +10.00 credit linked to o1 with no parent charge evidence between c1 and c2.",
       "payload": {
-        "rows": [
+        "transactions": [
           {
+            "status": "completed",
             "date": "2026-02-14",
             "amount": "10.00",
-            "last4": "4444",
+            "currency": "USD",
+            "tender": {
+              "type": "card",
+              "network": "Visa",
+              "last4": "4444"
+            },
             "order_ref": "111-0000004-0000004"
           }
         ]

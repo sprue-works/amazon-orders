@@ -17,6 +17,7 @@
       "4111-1111-1111-4242",
       "4111111111114242",
       "session-token=CANARY_SYNTH_SESS_99887766",
+      "CANARY_SYNTH_SESS_99887766",
       "CANARY_SYNTH_COOKIE_445566",
       "<div class=\"a-box-inner\">CANARY_RAW_HTML_FRAGMENT</div>"
     ],
@@ -37,6 +38,7 @@
         "view": "related_transactions",
         "contains_canaries": [
           "session-token=CANARY_SYNTH_SESS_99887766",
+          "CANARY_SYNTH_SESS_99887766",
           "CANARY_SYNTH_COOKIE_445566"
         ],
         "raw_text": "Cookie: session-token=CANARY_SYNTH_SESS_99887766; sid=CANARY_SYNTH_COOKIE_445566"
