@@ -1,0 +1,195 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 12,
+  "id": "12-shared-charge",
+  "title": "Shared charge",
+  "evidence_status": "hypothesis",
+  "phase0_observed": false,
+  "synthetic_only": true,
+  "table_group": "consumer_review",
+  "description": "Orders oA and oB both use local line ID 'l1'. One -30.00 debit starts with a confirmed 12.00 share for oA and an unknown (null) share for oB, then confirms 18.00 for oB at rev 2. Line shares are never inferred.",
+  "hypothesis_notes": "Phase 0 did not observe one charge covering multiple orders; tests order-qualified line namespaces and explicit-only share confirmation.",
+  "observations": [
+    {
+      "observation_id": "obs-12-orders",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-12",
+      "view": "order_details",
+      "observed_at": "2026-03-10T10:00:00Z",
+      "scope": "oA+oB",
+      "completeness": "complete",
+      "kind": "order_snapshot",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        1,
+        2
+      ],
+      "notes": "Two orders oA (12.00) and oB (18.00), both containing local line id 'l1'.",
+      "payload": {
+        "oA_line": "l1",
+        "oB_line": "l1"
+      }
+    },
+    {
+      "observation_id": "obs-12-shared-partial",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-12",
+      "view": "related_transactions",
+      "observed_at": "2026-03-11T10:00:00Z",
+      "scope": "c1",
+      "completeness": "partial",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        3
+      ],
+      "notes": "Single -30.00 debit with confirmed 12.00 share for oA and unknown (null) share for oB.",
+      "payload": {
+        "amount": "-30.00",
+        "oA_share": "12.00",
+        "oB_share": null
+      }
+    },
+    {
+      "observation_id": "obs-12-shared-confirmed",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-12",
+      "view": "related_transactions",
+      "observed_at": "2026-03-12T10:00:00Z",
+      "scope": "c1",
+      "completeness": "complete",
+      "kind": "link_correction",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        4
+      ],
+      "notes": "Explicitly confirms 18.00 share for oB at rev 2 while keeping links.lines null.",
+      "payload": {
+        "amount": "-30.00",
+        "oA_share": "12.00",
+        "oB_share": "18.00"
+      }
+    }
+  ],
+  "streams": [
+    {
+      "name": "primary",
+      "source": "amazon",
+      "store_id": "fix-12",
+      "stream_file": "expected-stream.jsonl",
+      "stream_info_file": "expected-stream-info.json",
+      "expected_applied": 4,
+      "expected_noops": 0,
+      "expected_unresolved_references": [],
+      "intermediate_checks": [
+        {
+          "after_seq": 3,
+          "description": "At seq 3, oB's share is still unknown (null) and not inferred by subtracting 12.00 from 30.00.",
+          "entity_assertions": [
+            {
+              "id": "seq3-ob-share-null",
+              "description": "oB share stays null before explicitly confirmed.",
+              "stream": "primary",
+              "check": "field_is_null",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/orders/1/amount"
+            },
+            {
+              "id": "seq3-lines-null",
+              "description": "Line links stay null at seq 3.",
+              "stream": "primary",
+              "check": "field_is_null",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/lines"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "expected_snapshots_file": "expected-snapshots.json",
+  "assertions": {
+    "must_stay_unknown": [
+      {
+        "id": "shared-charge-emitted-once",
+        "description": "Shared debit is emitted once as c1.",
+        "stream": "primary",
+        "check": "entity_count",
+        "kind": "charge",
+        "expected_active": 1,
+        "expected_retracted": 0
+      },
+      {
+        "id": "oa-and-ob-keep-overlapping-l1",
+        "description": "Both oA and oB preserve local line id 'l1' independently.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "order",
+          "id": "oB"
+        },
+        "path": "/data/lines/0/id",
+        "expected": "l1"
+      },
+      {
+        "id": "final-ob-share-confirmed-18",
+        "description": "At rev 2, oB share is explicitly confirmed at 18.00 USD.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/orders/1/amount",
+        "expected": {
+          "amount": "18.00",
+          "currency": "USD"
+        }
+      },
+      {
+        "id": "never-infer-line-shares",
+        "description": "Even with one line per order and confirmed order shares, links.lines must stay null.",
+        "stream": "primary",
+        "check": "field_is_null",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/lines"
+      },
+      {
+        "id": "never-infer-delivery-group-shares",
+        "description": "links.delivery_groups stays null.",
+        "stream": "primary",
+        "check": "field_is_null",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/delivery_groups"
+      }
+    ],
+    "sequence_and_replay_checks": [
+      {
+        "id": "replay-shared-charge",
+        "description": "Replaying rev 2 is a no-op.",
+        "stream": "primary",
+        "check": "exact_replay_noop",
+        "seqs": [
+          4
+        ],
+        "permute_keys": true
+      }
+    ]
+  }
+}

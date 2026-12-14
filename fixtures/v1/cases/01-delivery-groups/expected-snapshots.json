@@ -1,0 +1,225 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "streams": {
+    "primary": {
+      "source": "amazon",
+      "store_id": "fix-01",
+      "high_water": 2,
+      "active": [
+        {
+          "v": 1,
+          "source": "amazon",
+          "store_id": "fix-01",
+          "seq": 2,
+          "kind": "charge",
+          "id": "c1",
+          "rev": 1,
+          "source_id": null,
+          "observed_at": "2026-01-12T09:30:00Z",
+          "data": {
+            "status": "completed",
+            "date": "2026-01-11",
+            "amount": {
+              "amount": "-43.20",
+              "currency": "USD"
+            },
+            "tender": {
+              "type": "card",
+              "network": "Visa",
+              "last4": "1111"
+            },
+            "view": "related_transactions",
+            "links": {
+              "orders": [
+                {
+                  "order_id": "o1",
+                  "state": "confirmed",
+                  "basis": "related_transactions",
+                  "amount": null
+                }
+              ],
+              "lines": null,
+              "delivery_groups": null
+            }
+          }
+        },
+        {
+          "v": 1,
+          "source": "amazon",
+          "store_id": "fix-01",
+          "seq": 1,
+          "kind": "order",
+          "id": "o1",
+          "rev": 1,
+          "source_id": "111-0000001-0000001",
+          "observed_at": "2026-01-10T14:00:00Z",
+          "data": {
+            "placed": "2026-01-10",
+            "status": "delivered",
+            "currency": "USD",
+            "lines": [
+              {
+                "id": "l1",
+                "title": "Ceramic Mug",
+                "quantity": 1,
+                "unit_price": {
+                  "amount": "12.00",
+                  "currency": "USD"
+                },
+                "extended_price": {
+                  "amount": "12.00",
+                  "currency": "USD"
+                },
+                "product_ids": [
+                  {
+                    "namespace": "amazon.asin",
+                    "value": "B000FIX01A"
+                  }
+                ]
+              },
+              {
+                "id": "l2",
+                "title": "Cotton Dish Towel Set",
+                "quantity": 1,
+                "unit_price": {
+                  "amount": "15.00",
+                  "currency": "USD"
+                },
+                "extended_price": {
+                  "amount": "15.00",
+                  "currency": "USD"
+                },
+                "product_ids": [
+                  {
+                    "namespace": "amazon.asin",
+                    "value": "B000FIX01B"
+                  }
+                ]
+              },
+              {
+                "id": "l3",
+                "title": "Silicone Spatula",
+                "quantity": 1,
+                "unit_price": {
+                  "amount": "13.00",
+                  "currency": "USD"
+                },
+                "extended_price": {
+                  "amount": "13.00",
+                  "currency": "USD"
+                },
+                "product_ids": [
+                  {
+                    "namespace": "amazon.asin",
+                    "value": "B000FIX01C"
+                  }
+                ]
+              }
+            ],
+            "delivery_groups": [
+              {
+                "id": "dg1",
+                "status": "delivered",
+                "lines": [
+                  {
+                    "line_id": "l1",
+                    "quantity": 1
+                  }
+                ]
+              },
+              {
+                "id": "dg2",
+                "status": "delivered",
+                "lines": [
+                  {
+                    "line_id": "l2",
+                    "quantity": 1
+                  }
+                ]
+              },
+              {
+                "id": "dg3",
+                "status": "delivered",
+                "lines": [
+                  {
+                    "line_id": "l3",
+                    "quantity": 1
+                  }
+                ]
+              }
+            ],
+            "adjustments": [
+              {
+                "type": "tax",
+                "amount": {
+                  "amount": "3.20",
+                  "currency": "USD"
+                }
+              }
+            ],
+            "planned_tenders": [
+              {
+                "id": "pt1",
+                "type": "card",
+                "network": "Visa",
+                "last4": "1111",
+                "amount": null
+              }
+            ],
+            "totals": [
+              {
+                "label": "Grand Total",
+                "value": {
+                  "amount": "43.20",
+                  "currency": "USD"
+                },
+                "scope": "order",
+                "basis": "before_tenders"
+              }
+            ],
+            "coverage": {
+              "lines": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-01-10T14:00:00Z"
+              },
+              "delivery_groups": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-01-10T14:00:00Z"
+              },
+              "adjustments": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-01-10T14:00:00Z"
+              },
+              "totals": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-01-10T14:00:00Z"
+              },
+              "planned_tenders": {
+                "state": "partial",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-01-10T14:00:00Z"
+              },
+              "payments": {
+                "state": "unknown"
+              }
+            },
+            "merchant": {
+              "name": "Example Marketplace"
+            }
+          }
+        }
+      ],
+      "retracted": []
+    }
+  }
+}

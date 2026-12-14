@@ -1,0 +1,159 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 9,
+  "id": "09-portability",
+  "title": "Portability",
+  "evidence_status": "contract_invariant",
+  "phase0_observed": false,
+  "synthetic_only": true,
+  "table_group": "operational_and_portability",
+  "description": "Reuses the #2 reference stream (amazon/demo, seq 1..3) alongside a second synthetic source (receipts/demo) with colliding store_id, entity IDs (o1, c1, r1), and sequence numbers (1..3), changed merchant, leading-zero GTIN in place of ASIN, and Amazon extensions removed. Both streams stay independent.",
+  "hypothesis_notes": null,
+  "observations": [
+    {
+      "observation_id": "obs-09-amazon-ref",
+      "stream": "amazon_reference",
+      "source": "amazon",
+      "store_id": "demo",
+      "view": "details",
+      "observed_at": "2026-01-01T12:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "order_snapshot",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        1,
+        2,
+        3
+      ],
+      "notes": "Reuses the canonical #2 reference stream (order o1, charge c1, refund r1).",
+      "payload": {
+        "reference_artifact": "examples/reference-stream.jsonl"
+      }
+    },
+    {
+      "observation_id": "obs-09-receipts-colliding",
+      "stream": "receipts_colliding",
+      "source": "receipts",
+      "store_id": "demo",
+      "view": "details",
+      "observed_at": "2026-01-01T12:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "order_snapshot",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        1,
+        2,
+        3
+      ],
+      "notes": "Independent second source with identical store_id 'demo', entity IDs, and seq 1..3; leading-zero GTIN and no Amazon extensions.",
+      "payload": {
+        "merchant": "Corner Hardware Co.",
+        "gtin": "00012345678905",
+        "extensions_removed": true
+      }
+    }
+  ],
+  "streams": [
+    {
+      "name": "amazon_reference",
+      "source": "amazon",
+      "store_id": "demo",
+      "stream_file": "expected-stream-amazon.jsonl",
+      "stream_info_file": "expected-stream-info-amazon.json",
+      "expected_applied": 3,
+      "expected_noops": 0,
+      "expected_unresolved_references": [],
+      "matches_repo_file": "examples/reference-stream.jsonl",
+      "matches_repo_stream_info": "examples/reference-stream-info.json"
+    },
+    {
+      "name": "receipts_colliding",
+      "source": "receipts",
+      "store_id": "demo",
+      "stream_file": "expected-stream-receipts.jsonl",
+      "stream_info_file": "expected-stream-info-receipts.json",
+      "expected_applied": 3,
+      "expected_noops": 0,
+      "expected_unresolved_references": []
+    }
+  ],
+  "expected_snapshots_file": "expected-snapshots.json",
+  "assertions": {
+    "must_stay_unknown": [
+      {
+        "id": "receipts-leading-zero-gtin-preserved",
+        "description": "Leading-zero GTIN string '00012345678905' is preserved verbatim.",
+        "stream": "receipts_colliding",
+        "check": "field_equals",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/lines/0/product_ids/0",
+        "expected": {
+          "namespace": "gtin",
+          "value": "00012345678905"
+        }
+      },
+      {
+        "id": "receipts-merchant-distinct",
+        "description": "Second source carries its own merchant name.",
+        "stream": "receipts_colliding",
+        "check": "field_equals",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/merchant/name",
+        "expected": "Corner Hardware Co."
+      },
+      {
+        "id": "receipts-extensions-absent",
+        "description": "Amazon extensions are removed on the receipts stream.",
+        "stream": "receipts_colliding",
+        "check": "field_absent",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/extensions"
+      },
+      {
+        "id": "receipts-refund-parent-charge-null",
+        "description": "Refund parent charge link stays unknown (null) on the receipts stream.",
+        "stream": "receipts_colliding",
+        "check": "field_is_null",
+        "target": {
+          "kind": "refund",
+          "id": "r1"
+        },
+        "path": "/data/links/charges"
+      }
+    ],
+    "sequence_and_replay_checks": [
+      {
+        "id": "colliding-sources-stay-isolated",
+        "description": "Ingesting amazon/demo and receipts/demo into one StreamSession keeps entities and checkpoints separate.",
+        "check": "cross_stream_isolation",
+        "streams": [
+          "amazon_reference",
+          "receipts_colliding"
+        ]
+      },
+      {
+        "id": "receipts-checkpoint-independent",
+        "description": "Resuming receipts/demo after seq 1 yields only seq 2 and 3 for receipts.",
+        "stream": "receipts_colliding",
+        "check": "cursor_resume",
+        "after_seq": 1,
+        "expected_seqs": [
+          2,
+          3
+        ]
+      }
+    ]
+  }
+}

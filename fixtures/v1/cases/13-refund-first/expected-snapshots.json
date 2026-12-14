@@ -1,0 +1,154 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "streams": {
+    "primary": {
+      "source": "amazon",
+      "store_id": "fix-13",
+      "high_water": 5,
+      "active": [
+        {
+          "v": 1,
+          "source": "amazon",
+          "store_id": "fix-13",
+          "seq": 3,
+          "kind": "charge",
+          "id": "c1",
+          "rev": 1,
+          "source_id": null,
+          "observed_at": "2026-03-14T10:00:00Z",
+          "data": {
+            "status": "completed",
+            "date": "2026-03-02",
+            "amount": {
+              "amount": "-25.00",
+              "currency": "USD"
+            },
+            "tender": {
+              "type": "card",
+              "network": "Visa",
+              "last4": "8333"
+            },
+            "view": "related_transactions",
+            "links": {
+              "orders": [
+                {
+                  "order_id": "o1",
+                  "state": "confirmed",
+                  "basis": "related_transactions",
+                  "amount": null
+                }
+              ],
+              "lines": null,
+              "delivery_groups": null
+            }
+          }
+        },
+        {
+          "v": 1,
+          "source": "amazon",
+          "store_id": "fix-13",
+          "seq": 2,
+          "kind": "order",
+          "id": "o1",
+          "rev": 1,
+          "source_id": "111-0000013-0000013",
+          "observed_at": "2026-03-14T09:00:00Z",
+          "data": {
+            "placed": "2026-03-01",
+            "status": "partially_refunded",
+            "currency": "USD",
+            "lines": [
+              {
+                "id": "l1",
+                "title": "Desk Mat",
+                "quantity": 1,
+                "unit_price": {
+                  "amount": "25.00",
+                  "currency": "USD"
+                }
+              }
+            ],
+            "delivery_groups": null,
+            "adjustments": [],
+            "planned_tenders": null,
+            "totals": [
+              {
+                "label": "Grand Total",
+                "value": {
+                  "amount": "25.00",
+                  "currency": "USD"
+                },
+                "scope": "order",
+                "basis": "before_tenders"
+              }
+            ],
+            "coverage": {
+              "lines": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-03-14T09:00:00Z"
+              },
+              "planned_tenders": {
+                "state": "unknown"
+              },
+              "payments": {
+                "state": "unknown"
+              }
+            },
+            "merchant": {
+              "name": "Example Marketplace"
+            }
+          }
+        },
+        {
+          "v": 1,
+          "source": "amazon",
+          "store_id": "fix-13",
+          "seq": 5,
+          "kind": "refund",
+          "id": "r1",
+          "rev": 3,
+          "source_id": null,
+          "observed_at": "2026-03-16T10:00:00Z",
+          "data": {
+            "status": "completed",
+            "date": "2026-03-14",
+            "amount": {
+              "amount": "14.50",
+              "currency": "USD"
+            },
+            "tender": {
+              "type": "card",
+              "network": "Visa",
+              "last4": "8333"
+            },
+            "view": "payment_detail",
+            "links": {
+              "orders": [
+                {
+                  "order_id": "o1",
+                  "state": "confirmed",
+                  "basis": "related_transactions",
+                  "amount": null
+                }
+              ],
+              "lines": null,
+              "delivery_groups": null,
+              "charges": [
+                {
+                  "charge_id": "c1",
+                  "state": "confirmed",
+                  "basis": "payment_detail",
+                  "amount": null
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "retracted": []
+    }
+  }
+}

@@ -1,0 +1,260 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 11,
+  "id": "11-late-correction",
+  "title": "Late correction",
+  "evidence_status": "hypothesis",
+  "phase0_observed": false,
+  "synthetic_only": true,
+  "table_group": "consumer_review",
+  "description": "Moves a charge's link from candidate order oA (rev 1) to confirmed order oB (rev 2), then corrects it to confirmed order oC (rev 3). Full snapshot replacement leaves only oC linked and requires consumers to reconsider previously linked orders oA and oB.",
+  "hypothesis_notes": "Consumer-review lifecycle scenario testing full-snapshot link replacement when heuristic or earlier transaction links are superseded by later corrective evidence.",
+  "observations": [
+    {
+      "observation_id": "obs-11-orders",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-11",
+      "view": "order_details",
+      "observed_at": "2026-03-06T09:00:00Z",
+      "scope": "oA+oB+oC",
+      "completeness": "complete",
+      "kind": "order_snapshot",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        1,
+        2,
+        3
+      ],
+      "notes": "Three same-amount orders oA, oB, and oC.",
+      "payload": {
+        "orders": [
+          "oA",
+          "oB",
+          "oC"
+        ],
+        "amount": "29.99"
+      }
+    },
+    {
+      "observation_id": "obs-11-cand-a",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-11",
+      "view": "related_transactions",
+      "observed_at": "2026-03-07T09:00:00Z",
+      "scope": "c1",
+      "completeness": "partial",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        4
+      ],
+      "notes": "Initial candidate link from c1 to oA.",
+      "payload": {
+        "charge_id": "c1",
+        "order_id": "oA",
+        "state": "candidate"
+      }
+    },
+    {
+      "observation_id": "obs-11-confirm-b",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-11",
+      "view": "related_transactions",
+      "observed_at": "2026-03-08T09:00:00Z",
+      "scope": "c1",
+      "completeness": "complete",
+      "kind": "link_correction",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        5
+      ],
+      "notes": "Replaces candidate link to oA with confirmed link to oB.",
+      "payload": {
+        "charge_id": "c1",
+        "order_id": "oB",
+        "state": "confirmed"
+      }
+    },
+    {
+      "observation_id": "obs-11-correct-c",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-11",
+      "view": "printable_invoice",
+      "observed_at": "2026-03-09T09:00:00Z",
+      "scope": "c1",
+      "completeness": "complete",
+      "kind": "link_correction",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        6
+      ],
+      "notes": "Corrects confirmed link from oB to oC; oA and oB must be reconsidered.",
+      "payload": {
+        "charge_id": "c1",
+        "order_id": "oC",
+        "state": "confirmed"
+      }
+    }
+  ],
+  "streams": [
+    {
+      "name": "primary",
+      "source": "amazon",
+      "store_id": "fix-11",
+      "stream_file": "expected-stream.jsonl",
+      "stream_info_file": "expected-stream-info.json",
+      "expected_applied": 6,
+      "expected_noops": 0,
+      "expected_unresolved_references": [],
+      "intermediate_checks": [
+        {
+          "after_seq": 4,
+          "description": "At seq 4, c1 has only a candidate link to oA (never treated as confirmed).",
+          "entity_assertions": [
+            {
+              "id": "seq4-candidate-a",
+              "description": "c1 links to oA as candidate only.",
+              "stream": "primary",
+              "check": "link_count",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "link_section": "orders",
+              "state": "candidate",
+              "expected_count": 1
+            },
+            {
+              "id": "seq4-no-confirmed-a",
+              "description": "oA is not confirmed at seq 4.",
+              "stream": "primary",
+              "check": "no_confirmed_link_to",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "link_section": "orders",
+              "target_field": "order_id",
+              "target_value": "oA"
+            }
+          ]
+        },
+        {
+          "after_seq": 5,
+          "description": "At seq 5, c1 is confirmed to oB and oA is invalidated.",
+          "entity_assertions": [
+            {
+              "id": "seq5-no-link-a",
+              "description": "Replacing links at rev 2 removes candidate link to oA.",
+              "stream": "primary",
+              "check": "no_link_to",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "link_section": "orders",
+              "target_field": "order_id",
+              "target_value": "oA"
+            },
+            {
+              "id": "seq5-confirmed-b",
+              "description": "c1 rev 2 links to oB.",
+              "stream": "primary",
+              "check": "field_equals",
+              "target": {
+                "kind": "charge",
+                "id": "c1"
+              },
+              "path": "/data/links/orders/0/order_id",
+              "expected": "oB"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "expected_snapshots_file": "expected-snapshots.json",
+  "assertions": {
+    "must_stay_unknown": [
+      {
+        "id": "only-c-remains-linked",
+        "description": "Final c1 rev 3 has exactly one confirmed order link (oC).",
+        "stream": "primary",
+        "check": "link_count",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "link_section": "orders",
+        "state": "confirmed",
+        "expected_count": 1
+      },
+      {
+        "id": "final-link-target-is-c",
+        "description": "Final c1 order link points to oC.",
+        "stream": "primary",
+        "check": "field_equals",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/orders/0/order_id",
+        "expected": "oC"
+      },
+      {
+        "id": "a-no-longer-linked",
+        "description": "oA is no longer linked after replacement.",
+        "stream": "primary",
+        "check": "no_link_to",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "link_section": "orders",
+        "target_field": "order_id",
+        "target_value": "oA"
+      },
+      {
+        "id": "b-no-longer-linked",
+        "description": "oB is no longer linked after late correction to oC.",
+        "stream": "primary",
+        "check": "no_link_to",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "link_section": "orders",
+        "target_field": "order_id",
+        "target_value": "oB"
+      },
+      {
+        "id": "c1-lines-stay-null",
+        "description": "Line-level links remain unknown (null).",
+        "stream": "primary",
+        "check": "field_is_null",
+        "target": {
+          "kind": "charge",
+          "id": "c1"
+        },
+        "path": "/data/links/lines"
+      }
+    ],
+    "sequence_and_replay_checks": [
+      {
+        "id": "replay-final-correction",
+        "description": "Replaying rev 3 is a no-op.",
+        "stream": "primary",
+        "check": "exact_replay_noop",
+        "seqs": [
+          6
+        ],
+        "permute_keys": true
+      }
+    ]
+  }
+}

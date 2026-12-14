@@ -1,0 +1,137 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "streams": {
+    "primary": {
+      "source": "amazon",
+      "store_id": "fix-02",
+      "high_water": 1,
+      "active": [
+        {
+          "v": 1,
+          "source": "amazon",
+          "store_id": "fix-02",
+          "seq": 1,
+          "kind": "order",
+          "id": "o1",
+          "rev": 1,
+          "source_id": "111-0000002-0000002",
+          "observed_at": "2026-01-15T08:00:00Z",
+          "data": {
+            "placed": "2026-01-15",
+            "status": "ordered",
+            "currency": "USD",
+            "lines": [
+              {
+                "id": "l1",
+                "title": "Whole Bean Coffee 12oz",
+                "quantity": 1,
+                "unit_price": {
+                  "amount": "20.00",
+                  "currency": "USD"
+                },
+                "extended_price": {
+                  "amount": "20.00",
+                  "currency": "USD"
+                },
+                "product_ids": [
+                  {
+                    "namespace": "amazon.asin",
+                    "value": "B000FIX02A"
+                  }
+                ]
+              }
+            ],
+            "delivery_groups": null,
+            "adjustments": [
+              {
+                "type": "subscribe_and_save_discount",
+                "amount": {
+                  "amount": "-2.00",
+                  "currency": "USD"
+                }
+              },
+              {
+                "type": "tax",
+                "amount": {
+                  "amount": "1.44",
+                  "currency": "USD"
+                }
+              }
+            ],
+            "planned_tenders": [
+              {
+                "id": "pt1",
+                "type": "card",
+                "network": "Mastercard",
+                "last4": "2222",
+                "amount": null
+              }
+            ],
+            "totals": [
+              {
+                "label": "Item(s) Subtotal",
+                "value": {
+                  "amount": "20.00",
+                  "currency": "USD"
+                },
+                "scope": "order",
+                "basis": "before_tenders"
+              },
+              {
+                "label": "Grand Total",
+                "value": {
+                  "amount": "19.44",
+                  "currency": "USD"
+                },
+                "scope": "order",
+                "basis": "unknown"
+              }
+            ],
+            "coverage": {
+              "lines": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-01-15T08:00:00Z"
+              },
+              "delivery_groups": {
+                "state": "unknown"
+              },
+              "adjustments": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-01-15T08:00:00Z"
+              },
+              "totals": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-01-15T08:00:00Z"
+              },
+              "planned_tenders": {
+                "state": "partial",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-01-15T08:00:00Z"
+              },
+              "payments": {
+                "state": "unknown"
+              }
+            },
+            "merchant": {
+              "name": "Example Marketplace"
+            }
+          },
+          "extensions": {
+            "amazon": {
+              "subscribe_and_save": true
+            }
+          }
+        }
+      ],
+      "retracted": []
+    }
+  }
+}

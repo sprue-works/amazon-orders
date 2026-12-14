@@ -1,0 +1,301 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 8,
+  "id": "08-privacy",
+  "title": "Privacy",
+  "evidence_status": "contract_invariant",
+  "phase0_observed": false,
+  "synthetic_only": true,
+  "table_group": "operational_and_portability",
+  "description": "Verifies that synthetic privacy canaries (street address, full card number, session/cookie markers, and raw HTML markup) present in raw captures never enter stored sanitized observations, snapshots, output JSONL streams, or validator error diagnostics.",
+  "hypothesis_notes": null,
+  "privacy_canaries": {
+    "description": "Invented synthetic-only canary tokens used solely to verify allowlist stripping and diagnostic redaction.",
+    "forbidden_substrings": [
+      "742 Synthetic Maple Ave, Testville, ZZ 00000",
+      "4111-1111-1111-4242",
+      "4111111111114242",
+      "session-token=CANARY_SYNTH_SESS_99887766",
+      "CANARY_SYNTH_COOKIE_445566",
+      "<div class=\"a-box-inner\">CANARY_RAW_HTML_FRAGMENT</div>"
+    ],
+    "raw_capture_samples": [
+      {
+        "sample_id": "raw-order-html",
+        "view": "order_details",
+        "contains_canaries": [
+          "742 Synthetic Maple Ave, Testville, ZZ 00000",
+          "4111-1111-1111-4242",
+          "4111111111114242",
+          "<div class=\"a-box-inner\">CANARY_RAW_HTML_FRAGMENT</div>"
+        ],
+        "raw_text": "<div class=\"a-box-inner\">CANARY_RAW_HTML_FRAGMENT</div> Ship to: 742 Synthetic Maple Ave, Testville, ZZ 00000 Card: 4111-1111-1111-4242 (4111111111114242) Total: 16.50"
+      },
+      {
+        "sample_id": "raw-session-headers",
+        "view": "related_transactions",
+        "contains_canaries": [
+          "session-token=CANARY_SYNTH_SESS_99887766",
+          "CANARY_SYNTH_COOKIE_445566"
+        ],
+        "raw_text": "Cookie: session-token=CANARY_SYNTH_SESS_99887766; sid=CANARY_SYNTH_COOKIE_445566"
+      }
+    ]
+  },
+  "observations": [
+    {
+      "observation_id": "obs-08-sanitized-order",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-08",
+      "view": "order_details",
+      "observed_at": "2026-03-03T10:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "order_snapshot",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        1
+      ],
+      "notes": "Allowlisted order observation retaining only masked last4 '4242' and stripping address, PAN, session, and raw HTML.",
+      "payload": {
+        "order_ref": "111-0000008-0000008",
+        "grand_total": "16.50",
+        "masked_tender": {
+          "type": "card",
+          "network": "Visa",
+          "last4": "4242"
+        }
+      }
+    },
+    {
+      "observation_id": "obs-08-sanitized-charge",
+      "stream": "primary",
+      "source": "amazon",
+      "store_id": "fix-08",
+      "view": "related_transactions",
+      "observed_at": "2026-03-04T10:00:00Z",
+      "scope": "o1",
+      "completeness": "complete",
+      "kind": "payment_events",
+      "expected_effect": "emit",
+      "produces_seqs": [
+        2
+      ],
+      "notes": "Allowlisted payment observation retaining only card type, network, and last4.",
+      "payload": {
+        "order_ref": "111-0000008-0000008",
+        "amount": "-16.50",
+        "masked_tender": {
+          "type": "card",
+          "network": "Visa",
+          "last4": "4242"
+        }
+      }
+    }
+  ],
+  "streams": [
+    {
+      "name": "primary",
+      "source": "amazon",
+      "store_id": "fix-08",
+      "stream_file": "expected-stream.jsonl",
+      "stream_info_file": "expected-stream-info.json",
+      "expected_applied": 2,
+      "expected_noops": 0,
+      "expected_unresolved_references": []
+    }
+  ],
+  "expected_snapshots_file": "expected-snapshots.json",
+  "assertions": {
+    "must_stay_unknown": [
+      {
+        "id": "no-privacy-canaries-leaked",
+        "description": "No synthetic address, full card number, session marker, or raw HTML appears in observations, snapshots, or streams.",
+        "stream": "primary",
+        "check": "no_forbidden_substrings"
+      },
+      {
+        "id": "planned-card-amount-null",
+        "description": "Masked card method carries only network and last4 without inventing a planned amount.",
+        "stream": "primary",
+        "check": "field_is_null",
+        "target": {
+          "kind": "order",
+          "id": "o1"
+        },
+        "path": "/data/planned_tenders/0/amount"
+      }
+    ],
+    "sequence_and_replay_checks": [
+      {
+        "id": "validator-diagnostics-redact-canaries",
+        "description": "Malformed extension carrying canary strings produces schema_validation_failed without echoing any canary.",
+        "stream": "primary",
+        "check": "privacy_diagnostic_redaction",
+        "record": {
+          "v": 1,
+          "source": "amazon",
+          "store_id": "fix-08",
+          "seq": 1,
+          "kind": "order",
+          "id": "o1",
+          "rev": 1,
+          "source_id": "111-0000008-0000008",
+          "observed_at": "2026-03-03T10:00:00Z",
+          "data": {
+            "placed": "2026-03-03",
+            "status": "shipped",
+            "currency": "USD",
+            "lines": [
+              {
+                "id": "l1",
+                "title": "Archival Folder Pack",
+                "quantity": 1,
+                "unit_price": {
+                  "amount": "16.50",
+                  "currency": "USD"
+                },
+                "product_ids": [
+                  {
+                    "namespace": "amazon.asin",
+                    "value": "B000FIX08A"
+                  }
+                ]
+              }
+            ],
+            "delivery_groups": null,
+            "adjustments": [],
+            "planned_tenders": [
+              {
+                "id": "pt1",
+                "type": "card",
+                "network": "Visa",
+                "last4": "4242",
+                "amount": null
+              }
+            ],
+            "totals": [
+              {
+                "label": "Grand Total",
+                "value": {
+                  "amount": "16.50",
+                  "currency": "USD"
+                },
+                "scope": "order",
+                "basis": "before_tenders"
+              }
+            ],
+            "coverage": {
+              "lines": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-03-03T10:00:00Z"
+              },
+              "planned_tenders": {
+                "state": "partial",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-03-03T10:00:00Z"
+              },
+              "payments": {
+                "state": "unknown"
+              }
+            },
+            "merchant": {
+              "name": "Example Marketplace"
+            }
+          },
+          "extensions": {
+            "amazon": "742 Synthetic Maple Ave, Testville, ZZ 00000 | 4111-1111-1111-4242 | session-token=CANARY_SYNTH_SESS_99887766 | <div class=\"a-box-inner\">CANARY_RAW_HTML_FRAGMENT</div>"
+          }
+        },
+        "expected_error_code": "schema_validation_failed"
+      },
+      {
+        "id": "validator-diagnostics-redact-amount-canaries",
+        "description": "Malformed amount carrying canary strings produces schema_validation_failed without echoing any canary.",
+        "stream": "primary",
+        "check": "privacy_diagnostic_redaction",
+        "record": {
+          "v": 1,
+          "source": "amazon",
+          "store_id": "fix-08",
+          "seq": 1,
+          "kind": "order",
+          "id": "o1",
+          "rev": 1,
+          "source_id": "111-0000008-0000008",
+          "observed_at": "2026-03-03T10:00:00Z",
+          "data": {
+            "placed": "2026-03-03",
+            "status": "shipped",
+            "currency": "USD",
+            "lines": [
+              {
+                "id": "l1",
+                "title": "Archival Folder Pack",
+                "quantity": 1,
+                "unit_price": {
+                  "amount": "16.50",
+                  "currency": "USD"
+                },
+                "product_ids": [
+                  {
+                    "namespace": "amazon.asin",
+                    "value": "B000FIX08A"
+                  }
+                ]
+              }
+            ],
+            "delivery_groups": null,
+            "adjustments": [],
+            "planned_tenders": [
+              {
+                "id": "pt1",
+                "type": "card",
+                "network": "Visa",
+                "last4": "4242",
+                "amount": null
+              }
+            ],
+            "totals": [
+              {
+                "label": "Grand Total",
+                "value": {
+                  "amount": "4111111111114242 CANARY_SYNTH_COOKIE_445566",
+                  "currency": "USD"
+                },
+                "scope": "order",
+                "basis": "before_tenders"
+              }
+            ],
+            "coverage": {
+              "lines": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-03-03T10:00:00Z"
+              },
+              "planned_tenders": {
+                "state": "partial",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-03-03T10:00:00Z"
+              },
+              "payments": {
+                "state": "unknown"
+              }
+            },
+            "merchant": {
+              "name": "Example Marketplace"
+            }
+          }
+        },
+        "expected_error_code": "schema_validation_failed"
+      }
+    ]
+  }
+}
