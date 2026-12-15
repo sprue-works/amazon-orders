@@ -20,8 +20,10 @@ from amazon_orders.contract import (
     ContractValidationError,
     JsonLinesParseResult,
     JsonParseResult,
+    MAX_INTEGER_BITS,
     MAX_JSON_DEPTH,
     MAX_JSON_NODES,
+    MAX_SAFE_INTEGER,
     canonical_json,
     create_contract_validator,
     decode_utf8_strict,
@@ -185,6 +187,12 @@ def make_refund(
 
 def to_jsonl(records: list[dict[str, Any]]) -> str:
     return "\n".join(json.dumps(r) for r in records) + "\n"
+
+
+def write_jsonl(path: Path, text: str) -> Path:
+    """Write a UTF-8 JSON Lines fixture with explicit LF endings on every platform."""
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -1627,16 +1635,16 @@ def test_cli_reports_line_numbers_enforces_unverified_identity_and_handles_deep_
     tmp_path: Path,
 ) -> None:
     # Line number included in stderr for semantic failure on line 2
-    stream_file = tmp_path / "bad-line2.jsonl"
-    stream_file.write_text(
+    stream_file = write_jsonl(
+        tmp_path / "bad-line2.jsonl",
         to_jsonl(
             [
                 make_order({"seq": 1, "id": "o1", "rev": 1}),
                 make_order({"seq": 2, "id": "o2", "rev": 1}, data_overrides={"currency": "HRK"}),
             ]
         ),
-        encoding="utf-8",
     )
+    assert b"\r" not in stream_file.read_bytes()
     proc_line = subprocess.run(
         [sys.executable, "-m", "amazon_orders.contract.cli", "--stream", str(stream_file)],
         cwd=REPO_ROOT,
@@ -1672,6 +1680,7 @@ def test_cli_reports_line_numbers_enforces_unverified_identity_and_handles_deep_
     info_file.write_text(
         json.dumps({"v": 1, "source": "amazon", "store_id": "demo", "high_water": 50}),
         encoding="utf-8",
+        newline="\n",
     )
     proc_trunc = subprocess.run(
         [
@@ -1694,8 +1703,8 @@ def test_cli_reports_line_numbers_enforces_unverified_identity_and_handles_deep_
     assert "expired_cursor" in proc_trunc.stderr
 
     # CLI returns structured error (no Python traceback) on deeply nested JSON
-    nested_file = tmp_path / "deep.jsonl"
-    nested_file.write_text(("[" * 5000) + ("]" * 5000) + "\n", encoding="utf-8")
+    nested_file = write_jsonl(tmp_path / "deep.jsonl", ("[" * 5000) + ("]" * 5000) + "\n")
+    assert b"\r" not in nested_file.read_bytes()
     proc_deep = subprocess.run(
         [sys.executable, "-m", "amazon_orders.contract.cli", "--stream", str(nested_file)],
         cwd=REPO_ROOT,
@@ -1897,8 +1906,8 @@ def test_round3_hardening_cursor_stream_binding_retention_floor_exact_floats_sch
     assert res_amt.errors[0].details["instance_path"] == "/data/lines/0/unit_price/amount"
     assert "TOP_SECRET_NEVER_PRINT_ME" not in res_amt.errors[0].message
 
-    bad_amt_file = tmp_path / "bad-amt.jsonl"
-    bad_amt_file.write_text(to_jsonl([bad_amt]), encoding="utf-8")
+    bad_amt_file = write_jsonl(tmp_path / "bad-amt.jsonl", to_jsonl([bad_amt]))
+    assert b"\r" not in bad_amt_file.read_bytes()
     proc_amt = subprocess.run(
         [sys.executable, "-m", "amazon_orders.contract.cli", "--stream", str(bad_amt_file)],
         cwd=REPO_ROOT,
@@ -2175,11 +2184,11 @@ def test_round5_held_fixes_bundled_priority_stream_info_tags_incremental_utf8_di
     assert "\n" not in res_nl_rev.errors[0].message
 
     # 8. CLI malformed JSON on line 3 reports (line 3) and (column ...) without misleading "line 1"
-    malformed_file = tmp_path / "bad-line3.jsonl"
-    malformed_file.write_text(
+    malformed_file = write_jsonl(
+        tmp_path / "bad-line3.jsonl",
         to_jsonl([make_order({"seq": 1, "id": "o1"}), make_order({"seq": 2, "id": "o2"})]) + '{"a":}\n',
-        encoding="utf-8",
     )
+    assert b"\r" not in malformed_file.read_bytes()
     proc_mal = subprocess.run(
         [sys.executable, "-m", "amazon_orders.contract.cli", "--stream", str(malformed_file)],
         cwd=REPO_ROOT,
@@ -2346,3 +2355,336 @@ def test_discriminator_fallback_reports_actual_invalid_discriminator_and_all_all
     assert len(res_tot_scope.errors) == 1
     assert res_tot_scope.errors[0].details["instance_path"] == "/data/totals/0/scope"
     assert "['order', 'delivery_group']" in res_tot_scope.errors[0].message
+
+
+def test_multiline_stream_info_preserves_line_and_column_while_jsonl_uses_stream_line(
+    tmp_path: Path,
+) -> None:
+    multiline_bad_info = (
+        "{\n"
+        '  "v": 1,\n'
+        '  "source": "amazon",\n'
+        '  "store_id": ,\n'
+        '  "high_water": 0\n'
+        "}\n"
+    )
+
+    # Direct parse_json_strict preserves both physical line and column by default
+    direct = parse_json_strict(multiline_bad_info)
+    assert direct.ok is False
+    assert direct.error is not None
+    assert direct.error.code == "malformed_json"
+    assert direct.error.line == 4
+    assert direct.error.details == {"line": 4, "column": 15}
+    assert "(line 4, column 15)" in direct.error.message
+
+    # Explicit include_line=False omits per-record line number while preserving column
+    single_line = parse_json_strict('{"a":}', include_line=False)
+    assert single_line.ok is False
+    assert single_line.error is not None
+    assert single_line.error.line is None
+    assert single_line.error.details == {"column": 6}
+    assert "(column 6)" in single_line.error.message
+    assert "line 1" not in single_line.error.message
+
+    # Multiline stream-info syntax error in validate_stream preserves physical line and column
+    stream_res = VALIDATOR.validate_stream(b"", stream_info=multiline_bad_info.encode("utf-8"))
+    assert stream_res.ok is False
+    assert len(stream_res.errors) == 1
+    info_err = stream_res.errors[0]
+    assert info_err.code == "malformed_json"
+    assert info_err.line == 4
+    assert info_err.details == {"line": 4, "column": 15, "document": "stream-info"}
+    assert info_err.message.startswith("stream-info:")
+    assert "(line 4, column 15)" in info_err.message
+
+    # CRLF multiline stream-info also reports physical line and column accurately
+    crlf_bad_info = multiline_bad_info.replace("\n", "\r\n").encode("utf-8")
+    crlf_res = VALIDATOR.validate_stream(b"", stream_info=crlf_bad_info)
+    assert crlf_res.ok is False
+    assert crlf_res.errors[0].line == 4
+    assert crlf_res.errors[0].details["column"] == 15
+
+    # CLI output for multiline stream-info reports line and column without duplicating (line 4)
+    bad_info_file = tmp_path / "bad-info.json"
+    bad_info_file.write_text(multiline_bad_info, encoding="utf-8", newline="\n")
+    proc_info = subprocess.run(
+        [sys.executable, "-m", "amazon_orders.contract.cli", "--stream-info", str(bad_info_file)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_info.returncode == 1
+    assert "error [malformed_json]: stream-info:" in proc_info.stderr
+    assert "(line 4, column 15)" in proc_info.stderr
+    assert "(line 4):" not in proc_info.stderr
+
+    # JSON Lines syntax error on line 3 reports actual stream line 3 without redundant line 1
+    jsonl_text = (
+        to_jsonl([make_order({"seq": 1, "id": "o1"}), make_order({"seq": 2, "id": "o2"})])
+        + '{"a":}\n'
+    )
+    jsonl_res = VALIDATOR.validate_stream(jsonl_text)
+    assert jsonl_res.ok is False
+    jsonl_err = jsonl_res.errors[0]
+    assert jsonl_err.code == "malformed_json"
+    assert jsonl_err.line == 3
+    assert jsonl_err.details == {"line": 3, "column": 6}
+    assert "(column 6)" in jsonl_err.message
+    assert "line 1" not in jsonl_err.message
+
+    # CLI line formatting is not fooled by opaque store_id containing "Line 2:" or "(line 2, column 1)"
+    tricky_stream = write_jsonl(
+        tmp_path / "tricky-store-id.jsonl",
+        to_jsonl(
+            [
+                make_order({"seq": 1, "id": "o1", "store_id": "demo"}),
+                make_order({"seq": 2, "id": "o2", "store_id": "Line 2: fake (line 2, column 1)"}),
+            ]
+        ),
+    )
+    proc_tricky = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "amazon_orders.contract.cli",
+            "--stream",
+            str(tricky_stream),
+            "--expect-store-id",
+            "demo",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_tricky.returncode == 1
+    assert "error [store_id_mismatch] (line 2):" in proc_tricky.stderr
+
+
+def test_stream_info_channel_substitution_restricted_to_bom_and_preserves_opaque_store_id() -> None:
+    # UTF-8 BOM on stream-info (bytes and str) rewrites channel name to "stream-info JSON"
+    for bom_payload in (b"\xef\xbb\xbf{}", "\ufeff{}"):
+        bom_res = VALIDATOR.validate_stream(b"", stream_info=bom_payload)
+        assert bom_res.ok is False
+        assert bom_res.errors[0].code == "utf8_bom"
+        assert bom_res.errors[0].details.get("document") == "stream-info"
+        assert "stream-info JSON" in bom_res.errors[0].message
+        assert "JSON Lines channel" not in bom_res.errors[0].message
+
+    # Opaque store_id containing literal "JSON Lines channel" survives unchanged (actual and expected)
+    opaque_store = "opaque JSON Lines channel store"
+    actual_mismatch = VALIDATOR.validate_stream(
+        b"",
+        stream_info={"v": 1, "source": "amazon", "store_id": opaque_store, "high_water": 0},
+        expect_store_id="demo",
+    )
+    assert actual_mismatch.ok is False
+    err_actual = actual_mismatch.errors[0]
+    assert err_actual.code == "store_id_mismatch"
+    assert err_actual.details.get("document") == "stream-info"
+    assert err_actual.details["actual"] == opaque_store
+    assert json.dumps(opaque_store) in err_actual.message
+    assert "stream-info JSON" not in err_actual.message
+
+    expected_mismatch = VALIDATOR.validate_stream(
+        b"",
+        stream_info={"v": 1, "source": "amazon", "store_id": "demo", "high_water": 0},
+        expect_store_id=opaque_store,
+    )
+    assert expected_mismatch.ok is False
+    err_expected = expected_mismatch.errors[0]
+    assert err_expected.code == "store_id_mismatch"
+    assert err_expected.details.get("document") == "stream-info"
+    assert err_expected.details["expected"] == opaque_store
+    assert json.dumps(opaque_store) in err_expected.message
+    assert "stream-info JSON" not in err_expected.message
+
+    # Duplicate key named "JSON Lines channel" in stream-info also survives unchanged
+    dup_key_res = VALIDATOR.validate_stream(
+        b"",
+        stream_info=b'{"JSON Lines channel": 1, "JSON Lines channel": 2}',
+    )
+    assert dup_key_res.ok is False
+    assert dup_key_res.errors[0].code == "duplicate_key"
+    assert dup_key_res.errors[0].details.get("document") == "stream-info"
+    assert '"JSON Lines channel"' in dup_key_res.errors[0].message
+    assert "stream-info JSON" not in dup_key_res.errors[0].message
+
+
+def test_cursor_argument_attribution_vs_stream_info_schema_identity_and_high_water_errors(
+    tmp_path: Path,
+) -> None:
+    valid_info = {"v": 1, "source": "amazon", "store_id": "demo", "high_water": 50}
+
+    # 1. Pure caller cursor argument errors remain untagged even when stream_info is present
+    for bad_after in (-1, True, MAX_SAFE_INTEGER + 1):
+        res = VALIDATOR.validate_stream(b"", stream_info=valid_info, after_seq=bad_after)  # type: ignore[arg-type]
+        assert res.ok is False
+        err = res.errors[0]
+        assert err.code == "invalid_cursor"
+        assert "document" not in err.details
+        assert not err.message.startswith("stream-info")
+
+    for bad_min in (0, -5, True, MAX_SAFE_INTEGER + 1):
+        res = VALIDATOR.validate_stream(b"", stream_info=valid_info, min_available_seq=bad_min)  # type: ignore[arg-type]
+        assert res.ok is False
+        err = res.errors[0]
+        assert err.code == "invalid_cursor"
+        assert "document" not in err.details
+        assert not err.message.startswith("stream-info")
+
+    # Out-of-band retention expiry compares caller arguments (after_seq vs min_available_seq)
+    expired = VALIDATOR.validate_stream(
+        b"",
+        stream_info=valid_info,
+        after_seq=5,
+        min_available_seq=20,
+    )
+    assert expired.ok is False
+    assert expired.errors[0].code == "expired_cursor"
+    assert "document" not in expired.errors[0].details
+    assert not expired.errors[0].message.startswith("stream-info")
+
+    # CLI reflects caller attribution for --after-seq -1 even when --stream-info is supplied
+    info_file = tmp_path / "valid-info.json"
+    info_file.write_text(json.dumps(valid_info) + "\n", encoding="utf-8", newline="\n")
+    proc_bad_cur = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "amazon_orders.contract.cli",
+            "--stream-info",
+            str(info_file),
+            "--after-seq",
+            "-1",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bad_cur.returncode == 1
+    assert "error [invalid_cursor]: Cursor after_seq" in proc_bad_cur.stderr
+    assert "stream-info:" not in proc_bad_cur.stderr
+
+    # 2. Metadata schema, identity, and high_water-relative errors keep stream-info attribution
+    bad_schema = VALIDATOR.validate_stream(
+        b"",
+        stream_info={"v": 1, "source": "amazon", "store_id": "demo", "high_water": -1},
+    )
+    assert bad_schema.ok is False
+    assert bad_schema.errors[0].code == "schema_validation_failed"
+    assert bad_schema.errors[0].details.get("document") == "stream-info"
+    assert bad_schema.errors[0].message.startswith("stream-info:")
+
+    bad_identity = VALIDATOR.validate_stream(
+        b"",
+        stream_info=valid_info,
+        expect_source="receipts",
+        expect_store_id="other",
+    )
+    assert bad_identity.ok is False
+    assert [e.code for e in bad_identity.errors] == ["source_mismatch", "store_id_mismatch"]
+    for err in bad_identity.errors:
+        assert err.details.get("document") == "stream-info"
+        assert err.message.startswith("stream-info")
+
+    future_cur = VALIDATOR.validate_stream(b"", stream_info=valid_info, after_seq=51)
+    assert future_cur.ok is False
+    assert future_cur.errors[0].code == "future_cursor"
+    assert future_cur.errors[0].details.get("document") == "stream-info"
+    assert future_cur.errors[0].details.get("high_water") == 50
+    assert future_cur.errors[0].message.startswith("stream-info:")
+
+    high_min = VALIDATOR.validate_stream(b"", stream_info=valid_info, min_available_seq=52)
+    assert high_min.ok is False
+    assert high_min.errors[0].code == "invalid_cursor"
+    assert high_min.errors[0].details.get("document") == "stream-info"
+    assert high_min.errors[0].details.get("high_water") == 50
+    assert high_min.errors[0].message.startswith("stream-info:")
+
+    # 3. Combined call tags identity + high_water-relative errors while leaving caller cursor error untagged
+    mixed = VALIDATOR.validate_stream(
+        b"",
+        stream_info=valid_info,
+        expect_source="other",
+        min_available_seq=52,
+        after_seq=-1,
+    )
+    assert mixed.ok is False
+    assert len(mixed.errors) == 3
+    src_err, min_hw_err, after_arg_err = mixed.errors
+    assert src_err.code == "source_mismatch"
+    assert src_err.details.get("document") == "stream-info"
+    assert min_hw_err.code == "invalid_cursor"
+    assert min_hw_err.details.get("document") == "stream-info"
+    assert min_hw_err.details.get("high_water") == 50
+    assert min_hw_err.message.startswith("stream-info:")
+    assert after_arg_err.code == "invalid_cursor"
+    assert "document" not in after_arg_err.details
+    assert not after_arg_err.message.startswith("stream-info")
+
+
+def test_jsonl_fixture_writes_explicit_lf_bytes_and_cli_rejects_intentional_crlf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert MAX_INTEGER_BITS == 14_000
+
+    # Verify write_jsonl explicitly requests newline="\n" so Windows never translates LF to CRLF
+    recorded_newlines: list[str | None] = []
+    orig_write_text = Path.write_text
+
+    def spy_write_text(
+        self: Path,
+        data: str,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> int:
+        recorded_newlines.append(newline)
+        return orig_write_text(self, data, encoding=encoding, errors=errors, newline=newline)
+
+    monkeypatch.setattr(Path, "write_text", spy_write_text)
+
+    payload = to_jsonl(
+        [
+            make_order({"seq": 1, "id": "o1", "rev": 1}),
+            make_charge({"seq": 2, "id": "c1", "rev": 1}),
+        ]
+    )
+    lf_file = write_jsonl(tmp_path / "portable-lf.jsonl", payload)
+    assert recorded_newlines == ["\n"]
+
+    lf_bytes = lf_file.read_bytes()
+    assert lf_bytes == payload.encode("utf-8")
+    assert b"\r" not in lf_bytes
+    assert lf_bytes.count(b"\n") == 2
+    assert lf_bytes.endswith(b"\n")
+
+    proc_ok = subprocess.run(
+        [sys.executable, "-m", "amazon_orders.contract.cli", "--stream", str(lf_file)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+
+    # Intentional CRLF fixture written as raw bytes is still rejected by CLI with crlf_line_ending
+    crlf_bytes = payload.replace("\n", "\r\n").encode("utf-8")
+    crlf_file = tmp_path / "intentional-crlf.jsonl"
+    crlf_file.write_bytes(crlf_bytes)
+    assert b"\r\n" in crlf_file.read_bytes()
+
+    proc_crlf = subprocess.run(
+        [sys.executable, "-m", "amazon_orders.contract.cli", "--stream", str(crlf_file)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_crlf.returncode == 1
+    assert "crlf_line_ending" in proc_crlf.stderr

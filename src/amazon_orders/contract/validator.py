@@ -312,7 +312,7 @@ class ContractError:
     @property
     def line(self) -> int | None:
         val = self.details.get("line")
-        return val if isinstance(val, int) else None
+        return val if isinstance(val, int) and not isinstance(val, bool) else None
 
     def with_line(self, line: int) -> ContractError:
         merged = dict(self.details)
@@ -605,8 +605,14 @@ def decode_utf8_strict(data: str | bytes | bytearray | memoryview) -> tuple[bool
     )
 
 
-def parse_json_strict(text: str) -> JsonParseResult:
-    """Strictly parse a single RFC 8259 JSON value, preserving exact numeric precision."""
+def parse_json_strict(text: str, *, include_line: bool = True) -> JsonParseResult:
+    """Strictly parse a single RFC 8259 JSON value, preserving exact numeric precision.
+
+    When `include_line` is True (default, for standalone/multiline JSON documents such as
+    `stream-info`), JSON syntax errors preserve both `exc.lineno` and `exc.colno`.
+    Pass `include_line=False` for single-line JSON Lines records so callers can attach
+    the physical stream line without a redundant per-record line number.
+    """
     if not isinstance(text, str):
         return JsonParseResult(
             ok=False,
@@ -653,6 +659,15 @@ def parse_json_strict(text: str) -> JsonParseResult:
             ),
         )
     except json.JSONDecodeError as exc:
+        if include_line:
+            return JsonParseResult(
+                ok=False,
+                error=ContractError(
+                    code="malformed_json",
+                    message=f"Invalid JSON syntax: {exc.msg} (line {exc.lineno}, column {exc.colno})",
+                    details={"line": exc.lineno, "column": exc.colno},
+                ),
+            )
         return JsonParseResult(
             ok=False,
             error=ContractError(
@@ -810,7 +825,7 @@ def parse_json_lines_strict(data: str | bytes | bytearray | memoryview) -> JsonL
                 ),
             )
 
-        parsed = parse_json_strict(raw_line)
+        parsed = parse_json_strict(raw_line, include_line=False)
         if not parsed.ok:
             assert parsed.error is not None
             return JsonLinesParseResult(
@@ -2291,10 +2306,19 @@ class ContractValidator:
             def _tag_stream_info(err: ContractError) -> ContractError:
                 details = dict(err.details)
                 details["document"] = "stream-info"
-                msg = err.message.replace("JSON Lines channel", "stream-info JSON")
+                msg = (
+                    err.message.replace("JSON Lines channel", "stream-info JSON")
+                    if err.code == "utf8_bom"
+                    else err.message
+                )
                 if not msg.startswith("stream-info"):
                     msg = f"stream-info: {msg}"
                 return ContractError(code=err.code, message=msg, details=details)
+
+            def _is_stream_info_attributed(err: ContractError) -> bool:
+                if err.code in ("invalid_cursor", "expired_cursor"):
+                    return "high_water" in err.details
+                return True
 
             info_obj = stream_info
             if isinstance(info_obj, (str, bytes, bytearray, memoryview)):
@@ -2318,7 +2342,10 @@ class ContractValidator:
             if not info_res.ok:
                 return StreamValidationResult(
                     ok=False,
-                    errors=tuple(_tag_stream_info(e) for e in info_res.errors),
+                    errors=tuple(
+                        _tag_stream_info(e) if _is_stream_info_attributed(e) else e
+                        for e in info_res.errors
+                    ),
                 )
             validated_info = info_obj
         else:
