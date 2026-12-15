@@ -99,8 +99,15 @@ def sanitize_command(
         for finding in exc.findings:
             sys.stderr.write(_format_audit_finding(finding))
         raise SystemExit(1) from exc
-    except (SanitizationError, OSError, ValueError) as exc:
+    except (SanitizationError, ValueError) as exc:
         sys.stderr.write(f"error: {exc}\n")
+        raise SystemExit(1) from exc
+    except OSError as exc:
+        # Never echo arbitrary OSError filenames that might carry PII/order IDs
+        detail = exc.strerror or type(exc).__name__
+        if exc.filename is None and str(exc):
+            detail = str(exc)
+        sys.stderr.write(f"error: {detail}\n")
         raise SystemExit(1) from exc
 
     sys.stdout.write(
