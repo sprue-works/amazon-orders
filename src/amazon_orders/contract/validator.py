@@ -429,7 +429,7 @@ def _check_value_safety(
             if node.bit_length() > MAX_INTEGER_BITS:
                 return ContractError(
                     code="malformed_json",
-                    message="Integer magnitude exceeds maximum supported digit limit",
+                    message=f"Integer magnitude exceeds maximum supported bit limit ({MAX_INTEGER_BITS} bits)",
                 )
         elif isinstance(node, float):
             if not math.isfinite(node):
@@ -446,7 +446,7 @@ def _check_value_safety(
             if _integral_decimal_exceeds_bit_limit(node):
                 return ContractError(
                     code="malformed_json",
-                    message="Integer magnitude exceeds maximum supported digit limit",
+                    message=f"Integer magnitude exceeds maximum supported bit limit ({MAX_INTEGER_BITS} bits)",
                 )
         elif isinstance(node, Mapping):
             container_depth = depth + 1
@@ -1386,36 +1386,42 @@ class _StreamState:
     entities: dict[tuple[str, str], _EntityState] = field(default_factory=dict)
 
 
-def _validate_cursor_constraints(
+def _validate_cursor_constraints_with_attribution(
     *,
     after_seq: int | None,
     min_available_seq: int | None,
     high_water: int | None = None,
-) -> list[ContractError]:
-    """Validate after_seq and min_available_seq bounds against optional high_water."""
-    errors: list[ContractError] = []
+) -> list[tuple[ContractError, bool]]:
+    """Validate cursor bounds and tag each error with whether it depends on stream-info high_water."""
+    errors: list[tuple[ContractError, bool]] = []
     min_avail_valid: int | None = None
     if min_available_seq is not None:
         if not _is_safe_int(min_available_seq) or min_available_seq < 1:
             errors.append(
-                ContractError(
-                    code="invalid_cursor",
-                    message=(
-                        "min_available_seq must be a positive safe integer; "
-                        f"got {_safe_error_value(min_available_seq)!r}"
+                (
+                    ContractError(
+                        code="invalid_cursor",
+                        message=(
+                            "min_available_seq must be a positive safe integer; "
+                            f"got {_safe_error_value(min_available_seq)!r}"
+                        ),
+                        details={"min_available_seq": _safe_error_value(min_available_seq)},
                     ),
-                    details={"min_available_seq": _safe_error_value(min_available_seq)},
+                    False,
                 )
             )
         elif high_water is not None and min_available_seq > high_water + 1:
             errors.append(
-                ContractError(
-                    code="invalid_cursor",
-                    message=(
-                        f"min_available_seq ({min_available_seq}) exceeds stream "
-                        f"high_water + 1 ({high_water + 1})"
+                (
+                    ContractError(
+                        code="invalid_cursor",
+                        message=(
+                            f"min_available_seq ({min_available_seq}) exceeds stream "
+                            f"high_water + 1 ({high_water + 1})"
+                        ),
+                        details={"min_available_seq": min_available_seq, "high_water": high_water},
                     ),
-                    details={"min_available_seq": min_available_seq, "high_water": high_water},
+                    True,
                 )
             )
         else:
@@ -1424,42 +1430,68 @@ def _validate_cursor_constraints(
     if after_seq is not None:
         if not _is_safe_int(after_seq) or after_seq < 0:
             errors.append(
-                ContractError(
-                    code="invalid_cursor",
-                    message=(
-                        "Cursor after_seq must be a non-negative safe integer; "
-                        f"got {_safe_error_value(after_seq)!r}"
+                (
+                    ContractError(
+                        code="invalid_cursor",
+                        message=(
+                            "Cursor after_seq must be a non-negative safe integer; "
+                            f"got {_safe_error_value(after_seq)!r}"
+                        ),
+                        details={"after_seq": _safe_error_value(after_seq)},
                     ),
-                    details={"after_seq": _safe_error_value(after_seq)},
+                    False,
                 )
             )
         elif high_water is not None and after_seq > high_water:
             errors.append(
-                ContractError(
-                    code="future_cursor",
-                    message=(
-                        f"Cursor after_seq ({after_seq}) exceeds stream "
-                        f"high_water ({high_water})"
+                (
+                    ContractError(
+                        code="future_cursor",
+                        message=(
+                            f"Cursor after_seq ({after_seq}) exceeds stream "
+                            f"high_water ({high_water})"
+                        ),
+                        details={"after_seq": after_seq, "high_water": high_water},
                     ),
-                    details={"after_seq": after_seq, "high_water": high_water},
+                    True,
                 )
             )
         elif min_avail_valid is not None and after_seq < min_avail_valid - 1:
             errors.append(
-                ContractError(
-                    code="expired_cursor",
-                    message=(
-                        f"Cursor after_seq ({after_seq}) is older than retained stream "
-                        f"history (min_available_seq={min_avail_valid})"
+                (
+                    ContractError(
+                        code="expired_cursor",
+                        message=(
+                            f"Cursor after_seq ({after_seq}) is older than retained stream "
+                            f"history (min_available_seq={min_avail_valid})"
+                        ),
+                        details={
+                            "after_seq": after_seq,
+                            "min_available_seq": min_avail_valid,
+                        },
                     ),
-                    details={
-                        "after_seq": after_seq,
-                        "min_available_seq": min_avail_valid,
-                    },
+                    False,
                 )
             )
 
     return errors
+
+
+def _validate_cursor_constraints(
+    *,
+    after_seq: int | None,
+    min_available_seq: int | None,
+    high_water: int | None = None,
+) -> list[ContractError]:
+    """Validate after_seq and min_available_seq bounds against optional high_water."""
+    return [
+        err
+        for err, _ in _validate_cursor_constraints_with_attribution(
+            after_seq=after_seq,
+            min_available_seq=min_available_seq,
+            high_water=high_water,
+        )
+    ]
 
 
 class StreamSession:
@@ -2215,6 +2247,63 @@ class ContractValidator:
             return ValidationResult(ok=False, errors=semantic_errors)
         return ValidationResult(ok=True)
 
+    def _validate_stream_info_with_attribution(
+        self,
+        info: Any,
+        *,
+        expect_source: str | None = None,
+        expect_store_id: str | None = None,
+        after_seq: int | None = None,
+        min_available_seq: int | None = None,
+    ) -> list[tuple[ContractError, bool]]:
+        """Validate stream-info metadata and tag each error with whether it is stream-info-attributed."""
+        schema_res = self.validate_stream_info_schema(info)
+        if not schema_res.ok:
+            return [(err, True) for err in schema_res.errors]
+
+        assert isinstance(info, Mapping)
+        high_water = _as_exact_int(info["high_water"])
+        assert high_water is not None
+
+        errors: list[tuple[ContractError, bool]] = []
+        if expect_source is not None and info["source"] != expect_source:
+            errors.append(
+                (
+                    ContractError(
+                        code="source_mismatch",
+                        message=(
+                            f"stream-info source {json.dumps(info['source'])} does not match "
+                            f"expected {json.dumps(expect_source)}"
+                        ),
+                        details={"actual": info["source"], "expected": expect_source},
+                    ),
+                    True,
+                )
+            )
+        if expect_store_id is not None and info["store_id"] != expect_store_id:
+            errors.append(
+                (
+                    ContractError(
+                        code="store_id_mismatch",
+                        message=(
+                            f"stream-info store_id {json.dumps(info['store_id'])} does not match "
+                            f"expected {json.dumps(expect_store_id)}"
+                        ),
+                        details={"actual": info["store_id"], "expected": expect_store_id},
+                    ),
+                    True,
+                )
+            )
+
+        errors.extend(
+            _validate_cursor_constraints_with_attribution(
+                after_seq=after_seq,
+                min_available_seq=min_available_seq,
+                high_water=high_water,
+            )
+        )
+        return errors
+
     def validate_stream_info(
         self,
         info: Any,
@@ -2225,47 +2314,15 @@ class ContractValidator:
         min_available_seq: int | None = None,
     ) -> ValidationResult:
         """Validate stream-info metadata and optional identity/cursor constraints."""
-        schema_res = self.validate_stream_info_schema(info)
-        if not schema_res.ok:
-            return schema_res
-
-        assert isinstance(info, Mapping)
-        high_water = _as_exact_int(info["high_water"])
-        assert high_water is not None
-
-        errors: list[ContractError] = []
-        if expect_source is not None and info["source"] != expect_source:
-            errors.append(
-                ContractError(
-                    code="source_mismatch",
-                    message=(
-                        f"stream-info source {json.dumps(info['source'])} does not match "
-                        f"expected {json.dumps(expect_source)}"
-                    ),
-                    details={"actual": info["source"], "expected": expect_source},
-                )
-            )
-        if expect_store_id is not None and info["store_id"] != expect_store_id:
-            errors.append(
-                ContractError(
-                    code="store_id_mismatch",
-                    message=(
-                        f"stream-info store_id {json.dumps(info['store_id'])} does not match "
-                        f"expected {json.dumps(expect_store_id)}"
-                    ),
-                    details={"actual": info["store_id"], "expected": expect_store_id},
-                )
-            )
-
-        errors.extend(
-            _validate_cursor_constraints(
-                after_seq=after_seq,
-                min_available_seq=min_available_seq,
-                high_water=high_water,
-            )
+        attributed = self._validate_stream_info_with_attribution(
+            info,
+            expect_source=expect_source,
+            expect_store_id=expect_store_id,
+            after_seq=after_seq,
+            min_available_seq=min_available_seq,
         )
-
-        return ValidationResult(ok=len(errors) == 0, errors=tuple(errors))
+        errors = tuple(err for err, _ in attributed)
+        return ValidationResult(ok=len(errors) == 0, errors=errors)
 
     def create_stream_session(
         self,
@@ -2315,11 +2372,6 @@ class ContractValidator:
                     msg = f"stream-info: {msg}"
                 return ContractError(code=err.code, message=msg, details=details)
 
-            def _is_stream_info_attributed(err: ContractError) -> bool:
-                if err.code in ("invalid_cursor", "expired_cursor"):
-                    return "high_water" in err.details
-                return True
-
             info_obj = stream_info
             if isinstance(info_obj, (str, bytes, bytearray, memoryview)):
                 ok, text, err = decode_utf8_strict(info_obj)
@@ -2332,19 +2384,19 @@ class ContractValidator:
                     return StreamValidationResult(ok=False, errors=(_tag_stream_info(parsed.error),))
                 info_obj = parsed.value
 
-            info_res = self.validate_stream_info(
+            attributed_errors = self._validate_stream_info_with_attribution(
                 info_obj,
                 expect_source=expect_source,
                 expect_store_id=expect_store_id,
                 after_seq=after_seq,
                 min_available_seq=min_available_seq,
             )
-            if not info_res.ok:
+            if attributed_errors:
                 return StreamValidationResult(
                     ok=False,
                     errors=tuple(
-                        _tag_stream_info(e) if _is_stream_info_attributed(e) else e
-                        for e in info_res.errors
+                        _tag_stream_info(e) if is_stream_info_error else e
+                        for e, is_stream_info_error in attributed_errors
                     ),
                 )
             validated_info = info_obj

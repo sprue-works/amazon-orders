@@ -2203,6 +2203,7 @@ def test_round5_held_fixes_bundled_priority_stream_info_tags_incremental_utf8_di
 
 
 def test_integral_decimal_magnitude_bound_matches_14000_bit_int_limit() -> None:
+    assert MAX_INTEGER_BITS == 14_000
     max_allowed_int = (1 << 14_000) - 1
     min_rejected_int = 1 << 14_000
     max_allowed_str = str(max_allowed_int)
@@ -2268,7 +2269,8 @@ def test_integral_decimal_magnitude_bound_matches_14000_bit_int_limit() -> None:
         res = VALIDATOR.validate_record(order)
         assert res.ok is False, f"Expected value {val!r} to be rejected"
         assert res.errors[0].code == "malformed_json"
-        with pytest.raises(ValueError, match="Integer magnitude"):
+        assert "14000 bits" in res.errors[0].message
+        with pytest.raises(ValueError, match="14000 bits"):
             canonical_json(order)
 
     # Wire JSON scientific-notation integral values exceeding 14,000 bits MUST fail
@@ -2419,6 +2421,20 @@ def test_multiline_stream_info_preserves_line_and_column_while_jsonl_uses_stream
     assert "error [malformed_json]: stream-info:" in proc_info.stderr
     assert "(line 4, column 15)" in proc_info.stderr
     assert "(line 4):" not in proc_info.stderr
+
+    # CLI output for invalid UTF-8 on line 2 of stream-info keeps "stream-info: Line 2:" without duplicating (line 2)
+    bad_utf8_info_file = tmp_path / "bad-utf8-info.json"
+    bad_utf8_info_file.write_bytes(b'{"v":1}\n\xff')
+    proc_utf8_info = subprocess.run(
+        [sys.executable, "-m", "amazon_orders.contract.cli", "--stream-info", str(bad_utf8_info_file)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_utf8_info.returncode == 1
+    assert "error [invalid_utf8]: stream-info: Line 2:" in proc_utf8_info.stderr
+    assert "(line 2):" not in proc_utf8_info.stderr
 
     # JSON Lines syntax error on line 3 reports actual stream line 3 without redundant line 1
     jsonl_text = (
@@ -2631,8 +2647,6 @@ def test_jsonl_fixture_writes_explicit_lf_bytes_and_cli_rejects_intentional_crlf
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert MAX_INTEGER_BITS == 14_000
-
     # Verify write_jsonl explicitly requests newline="\n" so Windows never translates LF to CRLF
     recorded_newlines: list[str | None] = []
     orig_write_text = Path.write_text
