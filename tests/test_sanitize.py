@@ -1276,3 +1276,286 @@ def test_active_payload_vectors_and_non_strict_batch_findings(tmp_path: Path) ->
     assert "input#1" in str(exc_info.value)
     assert "114-3941689-8772232" not in str(exc_info.value)
     assert "user@private.example" not in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# Round 2 Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_single_node_labeled_phone_account_and_claim_code_redaction() -> None:
+    html = """<!DOCTYPE html>
+    <html><body>
+      <p>Phone: 5558675309</p>
+      <p>Account Number: 1234567890</p>
+      <p>Claim Code: ABCD12345678</p>
+    </body></html>
+    """
+    doc = sanitize_html(html)
+    assert "Phone: [REDACTED_PHONE]" in doc.html
+    assert "Account Number: [REDACTED_ACCOUNT_NUMBER]" in doc.html
+    assert "Claim Code: [REDACTED_CLAIM_CODE]" in doc.html
+    for secret in ("5558675309", "1234567890", "ABCD12345678"):
+        assert secret not in doc.html
+
+
+def test_grouped_pan_adjacent_to_dates_and_order_ids_is_scrubbed_and_audited() -> None:
+    html = """<!DOCTYPE html>
+    <html><body>
+      <p>2026-03-05 4111 1111 1111 1111</p>
+      <p>4111 1111 1111 1111 2026-03-05</p>
+      <p>114-3941689-8772232 4111 1111 1111 1111</p>
+    </body></html>
+    """
+    doc = sanitize_html(html)
+    assert "4111" not in doc.html
+    assert "2026-03-05 [REDACTED_CARD_NUMBER]" in doc.html
+    assert "[REDACTED_CARD_NUMBER] 2026-03-05" in doc.html
+    assert "111-0000001-0000001 [REDACTED_CARD_NUMBER]" in doc.html
+
+    # Audit must also catch PANs adjacent to dates or synthetic order IDs!
+    assert any(
+        f.code == "residual_pan"
+        for f in audit_sanitized_html("<p>2026-03-05 4111 1111 1111 1111</p>")
+    )
+    assert any(
+        f.code == "residual_pan"
+        for f in audit_sanitized_html("<p>111-0000001-0000001 4111 1111 1111 1111</p>")
+    )
+
+
+def test_boundary_relaxed_filename_sanitization_for_underscore_and_suffix_stuck_ids(
+    tmp_path: Path,
+) -> None:
+    in_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+
+    f1 = in_dir / "morgan@example.com_order.html"
+    f2 = in_dir / "order-114-3941689-8772232copy.html"
+    f1.write_text("<p>ok</p>", encoding="utf-8")
+    f2.write_text("<p>ok</p>", encoding="utf-8")
+
+    res = sanitize_files([f1, f2], out_dir=out_dir)
+    names = [item.output_path.name for item in res.files]
+    assert "morgan@example.com" not in names[0]
+    assert "@" not in names[0]
+    assert "114-3941689-8772232" not in names[1]
+    assert "111-0000001-0000001" in names[1]
+
+
+def test_mid_word_split_identifiers_bdi_tags_and_body_level_spans() -> None:
+    html = """<!DOCTYPE html>
+    <html><body>
+      <span>Phone:</span><span>5558675309</span>
+      <p><span>morgan</span>@example.com</p>
+      <p><span>jane.doe</span><span>@example.com</span></p>
+      <p>Contact: jane.doe<b>@example.com</b></p>
+      <p>114-<span>3941689</span>-8772232</p>
+      <p>Order # <span>114-3941689-</span><span>8772232</span></p>
+      <p>B08N5<b>WRWNW</b></p>
+      <p><bdi>Visa</bdi> <bdi>****</bdi><bdi>8912</bdi></p>
+    </body></html>
+    """
+    doc = sanitize_html(html)
+    for leaked in (
+        "5558675309",
+        "morgan",
+        "jane.doe",
+        "@example.com",
+        "3941689",
+        "8772232",
+        "WRWNW",
+        "8912",
+    ):
+        assert leaked not in doc.html
+    assert "111-0000001-0000001" in doc.html
+    assert "B000SYN001" in doc.html
+    assert "4242" in doc.html
+
+    # Audit directly catches mid-word split identifiers
+    assert any(
+        f.code == "residual_email"
+        for f in audit_sanitized_html("<p><span>morgan</span>@example.com</p>")
+    )
+    assert any(
+        f.code == "unpseudonymized_order_id"
+        for f in audit_sanitized_html("<p>114-<span>3941689</span>-8772232</p>")
+    )
+
+
+def test_masked_card_span_not_double_mapped_including_real_4242() -> None:
+    ctx1 = SanitizationContext()
+    d1 = sanitize_html(
+        "<div><p>Visa **** 8912</p><p><span>Visa</span><span>**** 8912</span></p></div>",
+        context=ctx1,
+    )
+    assert ctx1.last4_mapped == 1
+    assert d1.html.count("4242") == 2
+    assert "5100" not in d1.html
+
+    ctx2 = SanitizationContext()
+    d2 = sanitize_html(
+        "<div><span>Visa</span><span>**** 4242</span></div>",
+        context=ctx2,
+    )
+    assert ctx2.last4_mapped == 1
+    assert "5100" in d2.html
+    assert "4242" not in d2.html
+
+
+def test_account_headers_customer_name_recipient_and_partial_redact_term_propagation(
+    tmp_path: Path,
+) -> None:
+    in_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+
+    # Nested nav-link-accountList greeting + .customer-name with title + Recipient label
+    f1 = in_dir / "earlier.html"
+    f2 = in_dir / "header.html"
+    f1.write_text(
+        "<p>Package for Mari left at door</p><p>Notes for Morgan Canary and Elena Rostova</p>",
+        encoding="utf-8",
+    )
+    f2.write_text(
+        """<!DOCTYPE html><html><body>
+          <div id="nav-link-accountList">
+            <span id="nav-link-accountList-nav-line-1">Hello, Mari</span>
+            <span class="nav-line-2">Account &amp; Lists</span>
+          </div>
+          <span class="customer-name" title="Morgan Canary">Morgan Canary</span>
+          <p>Recipient: Elena Rostova</p>
+        </body></html>""",
+        encoding="utf-8",
+    )
+
+    sanitize_files(
+        [f1, f2],
+        out_dir=out_dir,
+        options=SanitizeOptions(extra_redact_terms=("Canary",)),
+    )
+    out1 = (out_dir / "earlier.html").read_text(encoding="utf-8")
+    out2 = (out_dir / "header.html").read_text(encoding="utf-8")
+    for leaked in ("Mari", "Morgan", "Canary", "Elena", "Rostova"):
+        assert leaked not in out1
+        assert leaked not in out2
+
+
+def test_url_encoded_and_hyphenated_redact_terms_and_encoded_email() -> None:
+    html = """<!DOCTYPE html>
+    <html><body>
+      <a href="/shop/Morgan%20Canary">Store 1</a>
+      <a href="/shop/Morgan-Canary">Store 2</a>
+      <a href="/shop/morgan%40example.com">Store 3</a>
+    </body></html>
+    """
+    doc = sanitize_html(html, options=SanitizeOptions(extra_redact_terms=("Morgan Canary",)))
+    assert "morgan" not in doc.html.lower()
+    assert "canary" not in doc.html.lower()
+    assert "example.com" not in doc.html.lower()
+    assert audit_sanitized_html(doc.html, extra_forbidden=("Morgan Canary",)) == ()
+
+    # Audit catches encoded email and encoded redact term in URL attribute
+    assert any(
+        f.code == "residual_email"
+        for f in audit_sanitized_html('<a href="/shop/morgan%40example.com">x</a>')
+    )
+    assert any(
+        f.code == "residual_forbidden_term"
+        for f in audit_sanitized_html(
+            '<a href="/shop/Morgan%20Canary">x</a>',
+            extra_forbidden=("Morgan Canary",),
+        )
+    )
+
+
+def test_nested_price_inside_title_gift_message_with_dollar_image_only_link_and_wrapped_seller() -> None:
+    html = """<!DOCTYPE html>
+    <html><body>
+      <a href="/dp/B012345678">
+        <span>Private Socks <span class="price">$19.99</span></span>
+      </a>
+      <div class="gift-message">Happy birthday Morgan! Enjoy the $25 credit.</div>
+      <a href="/dp/B08N5WRWNW" title="Private Image Item" aria-label="Private Image Item">
+        <img alt="Private Image Item">
+      </a>
+      <div><span>Sold by:</span><span>Private Wrapped Shop</span></div>
+    </body></html>
+    """
+    doc = sanitize_html(html)
+    assert "Private Socks" not in doc.html
+    assert "Sample Item 1" in doc.html
+    assert "$19.99" in doc.html
+    assert "Happy birthday Morgan" not in doc.html
+    assert "[REDACTED_GIFT_MESSAGE]" in doc.html
+    assert "Private Image Item" not in doc.html
+    assert 'title="Sample Item 2"' in doc.html
+    assert 'aria-label="Sample Item 2"' in doc.html
+    assert "Private Wrapped Shop" not in doc.html
+    assert "Sample Seller 1" in doc.html
+
+
+def test_invoice_first_alternate_title_reconciliation_and_keep_titles_brand_safety(
+    tmp_path: Path,
+) -> None:
+    in_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+
+    # Invoice BEFORE order AND return that establishes "Socks XL" alias for B012345678
+    f_inv = in_dir / "invoice.html"
+    f_ord = in_dir / "order.html"
+    f_ret = in_dir / "return.html"
+    f_inv.write_text("<p>1 of: Socks XL</p>", encoding="utf-8")
+    f_ord.write_text('<a href="/dp/B012345678">Socks</a>', encoding="utf-8")
+    f_ret.write_text('<a href="/dp/B012345678">Socks XL</a>', encoding="utf-8")
+
+    res = sanitize_files([f_inv, f_ord, f_ret], out_dir=out_dir)
+    assert res.titles_mapped == 1
+    assert "1 of: Sample Item 1" in (out_dir / "invoice.html").read_text(encoding="utf-8")
+    assert ">Sample Item 1<" in (out_dir / "order.html").read_text(encoding="utf-8")
+    assert ">Sample Item 1<" in (out_dir / "return.html").read_text(encoding="utf-8")
+
+    # --keep-titles: single-word customer name "Jordan" does not corrupt kept product title
+    doc = sanitize_html(
+        """<!DOCTYPE html><html><body>
+          <div id="nav-link-accountList"><span id="nav-link-accountList-nav-line-1">Hello, Jordan</span></div>
+          <a href="/dp/B012345678">Nike Air Jordan 1 Mid</a>
+          <p>Package for Jordan delivered</p>
+        </body></html>""",
+        options=SanitizeOptions(scrub_titles=False),
+    )
+    assert "Nike Air Jordan 1 Mid" in doc.html
+    assert "Package for Sample Customer delivered" in doc.html
+
+
+def test_permission_error_in_cli_does_not_leak_raw_input_path(tmp_path: Path) -> None:
+    in_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    src = in_dir / "morgan@example.com_114-3941689-8772232.html"
+    src.write_text("<p>ok</p>", encoding="utf-8")
+
+    runner = "\n".join(
+        [
+            "from pathlib import Path",
+            "from unittest.mock import patch",
+            "import sys",
+            "from amazon_orders.sanitize.cli import app",
+            "err = PermissionError(13, 'Permission denied', sys.argv[2])",
+            "with patch.object(Path, 'read_bytes', side_effect=err):",
+            "    app(['--out', sys.argv[1], sys.argv[2]])",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", runner, str(out_dir), str(src)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "input#1" in proc.stderr
+    assert "Permission denied" in proc.stderr
+    assert "morgan@example.com" not in proc.stderr
+    assert "114-3941689-8772232" not in proc.stderr
