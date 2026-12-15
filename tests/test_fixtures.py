@@ -135,7 +135,9 @@ def test_case08_cli_diagnostics_do_not_leak_privacy_canaries(tmp_path: Path) -> 
         bad_stream.write_text(
             canonical_json(chk["record"]) + "\n",
             encoding="utf-8",
+            newline="\n",
         )
+        assert b"\r" not in bad_stream.read_bytes()
         proc = subprocess.run(
             [
                 sys.executable,
@@ -238,6 +240,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c01_stream.write_text(
         "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in lines),
         encoding="utf-8",
+        newline="\n",
     )
     snaps = json.loads(orig_c01_snaps.decode("utf-8"))
     snaps["streams"]["primary"]["active"][0] = lines[1]
@@ -395,6 +398,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c11_stream.write_text(
         "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c11_lines),
         encoding="utf-8",
+        newline="\n",
     )
     errs = validate_fixture_case(
         load_fixture_suite(copied).get_case("11-late-correction"),
@@ -411,6 +415,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c11_stream.write_text(
         "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c11_seq4),
         encoding="utf-8",
+        newline="\n",
     )
     errs = validate_fixture_case(
         load_fixture_suite(copied).get_case("11-late-correction"),
@@ -453,6 +458,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c12_stream.write_text(
         "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c12_lines),
         encoding="utf-8",
+        newline="\n",
     )
     errs = validate_fixture_case(
         load_fixture_suite(copied).get_case("12-shared-charge"),
@@ -469,6 +475,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c12_stream.write_text(
         "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c12_l2),
         encoding="utf-8",
+        newline="\n",
     )
     s12 = json.loads(orig_c12_snaps.decode("utf-8"))
     for rec in s12["streams"]["primary"]["active"]:
@@ -492,6 +499,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c13_stream.write_text(
         "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c13_lines),
         encoding="utf-8",
+        newline="\n",
     )
     errs = validate_fixture_case(
         load_fixture_suite(copied).get_case("13-refund-first"),
@@ -508,6 +516,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c14_stream.write_text(
         "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c14_lines),
         encoding="utf-8",
+        newline="\n",
     )
     errs = validate_fixture_case(
         load_fixture_suite(copied).get_case("14-restoration"),
@@ -531,6 +540,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c05_stream.write_text(
         "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c05_lines),
         encoding="utf-8",
+        newline="\n",
     )
     s05 = copy.deepcopy(json.loads(orig_c05_snaps.decode("utf-8")))
     for rec in s05["streams"]["primary"]["active"]:
@@ -550,6 +560,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c05_stream.write_text(
         "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c05_swap),
         encoding="utf-8",
+        newline="\n",
     )
     s05_swap = copy.deepcopy(json.loads(orig_c05_snaps.decode("utf-8")))
     for rec in s05_swap["streams"]["primary"]["active"]:
@@ -570,6 +581,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c05_stream.write_text(
         "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c05_hi),
         encoding="utf-8",
+        newline="\n",
     )
     s05_hi = copy.deepcopy(json.loads(orig_c05_snaps.decode("utf-8")))
     for rec in s05_hi["streams"]["primary"]["active"]:
@@ -613,6 +625,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c05_stream.write_text(
         "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c05_ln),
         encoding="utf-8",
+        newline="\n",
     )
     s05_ln = copy.deepcopy(json.loads(orig_c05_snaps.decode("utf-8")))
     for rec in s05_ln["streams"]["primary"]["active"]:
@@ -755,6 +768,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c07_stream.write_text(
         "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in c07_lines),
         encoding="utf-8",
+        newline="\n",
     )
     s07 = json.loads(orig_c07_snaps.decode("utf-8"))
     for rec in s07["streams"]["primary"]["active"]:
@@ -780,7 +794,7 @@ def test_fixture_validator_detects_regressions(tmp_path: Path, monkeypatch: pyte
     c02_rec = json.loads(orig_c02_stream.decode("utf-8").strip())
     c02_rec["observed_at"] = "2016-12-31T23:59:60Z"
     c02_line = json.dumps(c02_rec, separators=(",", ":"))
-    c02_stream.write_text(c02_line + "\n" + c02_line + "\n", encoding="utf-8")
+    c02_stream.write_text(c02_line + "\n" + c02_line + "\n", encoding="utf-8", newline="\n")
     s02 = json.loads(orig_c02_snaps.decode("utf-8"))
     s02["streams"]["primary"]["active"][0]["observed_at"] = "2016-12-31T23:59:60Z"
     c02_snaps.write_text(json.dumps(s02, indent=2) + "\n", encoding="utf-8")
@@ -1107,7 +1121,7 @@ def test_round5_targeted_regression_checks(
         }
     ]
     c11_lines[3] = canonical_json(seq4_rec)
-    c11_stream.write_text("\n".join(c11_lines) + "\n", encoding="utf-8")
+    c11_stream.write_text("\n".join(c11_lines) + "\n", encoding="utf-8", newline="\n")
     errs = validate_fixture_case(
         load_fixture_suite(copied).get_case("11-late-correction"),
         validator=VALIDATOR,
@@ -1120,7 +1134,7 @@ def test_round5_targeted_regression_checks(
     seq4_rec_dg = json.loads(c11_lines_dg[3])
     seq4_rec_dg["data"]["links"]["delivery_groups"] = []
     c11_lines_dg[3] = canonical_json(seq4_rec_dg)
-    c11_stream.write_text("\n".join(c11_lines_dg) + "\n", encoding="utf-8")
+    c11_stream.write_text("\n".join(c11_lines_dg) + "\n", encoding="utf-8", newline="\n")
     errs = validate_fixture_case(
         load_fixture_suite(copied).get_case("11-late-correction"),
         validator=VALIDATOR,
