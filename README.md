@@ -38,6 +38,36 @@ result = validator.validate_stream(
 assert result.ok
 ```
 
+## Offline HTML Sanitization
+
+To sanitize locally saved Amazon HTML pages (order details, printable invoices, related transactions, grocery/returns) completely offline before sharing structural markup or testing HTML extraction:
+
+```sh
+uv run amazon-orders-sanitize \
+  --out /tmp/sanitized-amazon \
+  ~/Downloads/order-details.html \
+  ~/Downloads/printable-invoice.html \
+  ~/Downloads/related-transactions.html
+```
+
+Key guarantees:
+- **Offline & non-in-place**: never makes network or browser calls, never modifies input files in place, and refuses to write into a git repository unless `--allow-repo-output` is explicitly passed.
+- **Deterministic cross-file pseudonymization**: passing related pages together in one invocation maps Amazon order IDs (`111-0000001-0000001`, `D01-0000001-0000001`), ASINs (`B000SYN001`), product titles (`Sample Item 1`, pass `--keep-titles` to preserve), masked card last-4 hints (`4242`), tracking numbers (`TRACKSYN0001`), and seller names (`Sample Seller 1`) consistently across all outputs while preserving DOM layout, card network labels, and signed/currency amount formatting.
+- **Active/session stripping & fail-closed audit**: strips `<script>`, `<style>`, `<iframe>`, `<link>`, `<noscript>`, HTML comments, `<input type="hidden">`, inline `on*` handlers, sensitive `data-*` attributes, cookies/JWT/CSRF/hex/base64 tokens, and URL query strings (preserving clean structural paths like `/dp/B000SYN001`), then audits every sanitized output in memory before writing any file and exits nonzero with strictly redacted stderr diagnostics if any secret or marker survives. Pass repeatable `--redact-term <TEXT>` flags to guarantee redaction of additional owner-specific terms.
+
+To reuse the sanitizer directly from Python code (independent of Cyclopts):
+
+```python
+from pathlib import Path
+from amazon_orders.sanitize import SanitizeOptions, sanitize_files
+
+result = sanitize_files(
+    [Path("/path/to/order-details.html"), Path("/path/to/printable-invoice.html")],
+    out_dir=Path("/tmp/sanitized-amazon"),
+    options=SanitizeOptions(extra_redact_terms=("Owner Name",)),
+)
+```
+
 ## Repository Layout
 
 - [`schemas/orders-v1.schema.json`](schemas/orders-v1.schema.json) — Draft 2020-12 schema for `order`, `charge`, `refund`, and tombstone JSON Lines records.
@@ -49,6 +79,8 @@ assert result.ok
 - [`docs/fixtures-v1.md`](docs/fixtures-v1.md) — Offline fixture suite layout, `observed_pattern` vs. `hypothesis` vs. `contract_invariant` labeling, and per-case assertions.
 - [`src/amazon_orders/contract/`](src/amazon_orders/contract/) — Reusable Python contract validation library (`validator.py`, `currencies.py`) and Cyclopts offline validation wrapper (`cli.py`).
 - [`src/amazon_orders/fixtures/`](src/amazon_orders/fixtures/) — Reusable Python loader and offline validator for the 15-case fixture suite (`suite.py`).
+- [`src/amazon_orders/sanitize/`](src/amazon_orders/sanitize/) — Reusable offline HTML sanitizer and fail-closed audit library (`sanitizer.py`) and Cyclopts CLI wrapper (`cli.py`).
 - [`tests/test_contract.py`](tests/test_contract.py) — Executable pytest suite covering positive, negative, framing, semantic, and cross-record replay contract scenarios.
 - [`tests/test_fixtures.py`](tests/test_fixtures.py) — Executable pytest suite validating all 15 lifecycle fixture cases, CLI stream checks, privacy redaction, and validator regression checks.
+- [`tests/test_sanitize.py`](tests/test_sanitize.py) — Executable offline pytest suite covering HTML DOM preservation, multi-file deterministic pseudonymization, planted privacy canary redaction, fail-closed auditing, non-in-place path safety, and subprocess CLI behavior.
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Minimal GitHub Actions CI running `uv run --frozen pytest` on pull requests and pushes to `main`.

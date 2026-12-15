@@ -9,6 +9,7 @@ description = "Retailer-neutral v1 JSON Lines order history contract, schemas, a
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+  "beautifulsoup4>=4.12.0",
   "cyclopts>=3.0.0",
   "jsonschema>=4.23.0",
   "rfc3339-validator>=0.1.4",
@@ -16,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 amazon-orders-validate = "amazon_orders.contract.cli:main"
+amazon-orders-sanitize = "amazon_orders.sanitize.cli:main"
 
 [dependency-groups]
 dev = [
