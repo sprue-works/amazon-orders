@@ -32,7 +32,7 @@ def _format_audit_finding(finding: AuditFinding) -> str:
     parts: list[str] = []
     if finding.filename:
         parts.append(finding.filename)
-    if finding.line is not None:
+    if finding.line is not None and f"line {finding.line}" not in finding.message:
         parts.append(f"line {finding.line}")
     loc = f" ({', '.join(parts)})" if parts else ""
     return f"audit error [{finding.code}]{loc}: {finding.message}\n"
