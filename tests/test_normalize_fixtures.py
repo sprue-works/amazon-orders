@@ -1,10 +1,15 @@
-"""End-to-end verification of NormalizationEngine against all 15 offline v1 fixture cases."""
+"""End-to-end tests driving all 15 fixtures/v1 lifecycle cases through NormalizationEngine.
+
+Observations are constructed exclusively from each case's `case.json` observation entries and
+minimal explicit synthetic capture-detail supplements (where `case.json` summarizes narrative
+fields like line titles or merchant names). Neither `expected-stream*.jsonl` nor
+`expected-snapshots.json` is ever read when building inputs — they are used strictly for
+assertions after normalization and atomic sequencing.
+"""
 
 from __future__ import annotations
 
-from decimal import Decimal
 import json
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,11 +21,7 @@ from amazon_orders.contract import (
     parse_json_strict,
 )
 from amazon_orders.fixtures import FixtureCase, load_fixture_suite
-from amazon_orders.fixtures.suite import (
-    _derive_link_reconsideration,
-    _evaluate_assertion,
-    _snapshot_state_from_records,
-)
+from amazon_orders.fixtures.suite import _evaluate_assertion, _snapshot_state_from_records
 from amazon_orders.normalize import (
     AllowedExtensions,
     AmazonExtension,
@@ -31,7 +32,6 @@ from amazon_orders.normalize import (
     EntityRestorationObservation,
     EntityRetractionObservation,
     LinkCorrectionObservation,
-    ManualObservation,
     Merchant,
     MoneyAdjustment,
     MoneyMagnitude,
@@ -58,568 +58,1793 @@ from amazon_orders.normalize import (
 )
 
 
-def _record_to_order_input(
-    rec: dict[str, Any],
-    *,
-    explicit_correction: bool = False,
-) -> ObservedOrderInput:
-    """Build an allowlisted ObservedOrderInput from a fixture order record's data."""
-    data = rec["data"]
-    cov = data["coverage"]
-    kwargs: dict[str, Any] = {
-        "local_id": rec["id"],
-        "source_id": rec["source_id"],
-        "placed": data["placed"],
-        "status": data["status"],
-        "currency": data["currency"],
-        "explicit_correction": explicit_correction,
-    }
-    if "merchant" in data and data["merchant"] is not None:
-        kwargs["merchant"] = Merchant(name=data["merchant"]["name"])
-    if data["lines"] is not None:
-        lines_list: list[ObservedOrderLineInput] = []
-        for ln in data["lines"]:
-            ln_kw: dict[str, Any] = {
-                "id": ln["id"],
-                "title": ln["title"],
-                "quantity": ln["quantity"],
-            }
-            if "cancelled_quantity" in ln and ln["cancelled_quantity"] is not None:
-                ln_kw["cancelled_quantity"] = ln["cancelled_quantity"]
-            if "unit_price" in ln and ln["unit_price"] is not None:
-                ln_kw["unit_price"] = MoneyMagnitude(
-                    amount=Decimal(ln["unit_price"]["amount"]),
-                    currency=ln["unit_price"]["currency"],
-                )
-            if "extended_price" in ln and ln["extended_price"] is not None:
-                ln_kw["extended_price"] = MoneyMagnitude(
-                    amount=Decimal(ln["extended_price"]["amount"]),
-                    currency=ln["extended_price"]["currency"],
-                )
-            if "product_ids" in ln and ln["product_ids"] is not None:
-                ln_kw["product_ids"] = tuple(
-                    ProductId(namespace=p["namespace"], value=p["value"])
-                    for p in ln["product_ids"]
-                )
-            lines_list.append(ObservedOrderLineInput(**ln_kw))
-        kwargs["lines"] = tuple(lines_list)
-        kwargs["lines_coverage"] = cov["lines"]["state"]
-        kwargs["section_scope"] = cov["lines"]["scope"]
-    else:
-        kwargs["lines"] = None
-        kwargs["lines_coverage"] = "unknown"
+def _m(amount: str, currency: str = "USD") -> MoneyMagnitude:
+    return MoneyMagnitude(amount=amount, currency=currency)
 
-    if data["delivery_groups"] is not None:
-        kwargs["delivery_groups"] = tuple(
+
+def _adj(adj_type: str, amount: str, currency: str = "USD") -> OrderAdjustment:
+    return OrderAdjustment(type=adj_type, amount=MoneyAdjustment(amount=amount, currency=currency))
+
+
+def _sm(amount: str, currency: str = "USD") -> SignedMoneyInput:
+    return SignedMoneyInput(amount=amount, currency=currency)
+
+
+def _tender(raw: dict[str, Any] | None) -> TenderHint | None:
+    if raw is None:
+        return None
+    return TenderHint(
+        type=raw["type"],
+        network=raw.get("network"),
+        last4=raw.get("last4"),
+    )
+
+
+def _env(obs: dict[str, Any], *, replay_id: str | None = None, event_date: str | None = None) -> dict[str, Any]:
+    return {
+        "observation_id": obs["observation_id"],
+        "source": obs["source"],
+        "store_id": obs["store_id"],
+        "view": obs["view"],
+        "scope": obs["scope"],
+        "observed_at": obs["observed_at"],
+        "event_date": event_date,
+        "parser_version": "fixture-normalizer-v1",
+        "replay_id": replay_id or obs["observation_id"],
+        "completeness": obs["completeness"],
+    }
+
+
+def _build_observation_from_case_json(
+    case_id: str,
+    obs: dict[str, Any],
+    prior_captures: dict[str, Any],
+) -> Any:
+    """Translate one `case.json` observation entry into a typed ManualObservation (or hostile dict)."""
+    oid = obs["observation_id"]
+    p = obs["payload"]
+
+    # --- Case 01: Delivery groups ---
+    if oid == "obs-01-details":
+        asins = {"l1": "B000FIX01A", "l2": "B000FIX01B", "l3": "B000FIX01C"}
+        ccy = p["currency"]
+        lines = tuple(
+            ObservedOrderLineInput(
+                id=ln["id"],
+                title=ln["title"],
+                quantity=ln["quantity"],
+                unit_price=_m(ln["unit_price"], ccy),
+                extended_price=_m(ln["unit_price"], ccy),
+                product_ids=(ProductId(namespace="amazon.asin", value=asins[ln["id"]]),),
+            )
+            for ln in p["lines"]
+        )
+        dgs = tuple(
             DeliveryGroup(
-                id=g["id"],
-                status=g["status"],
-                lines=(
-                    None
-                    if g["lines"] is None
-                    else tuple(
-                        DeliveryGroupLineRef(line_id=r["line_id"], quantity=r["quantity"])
-                        for r in g["lines"]
-                    )
-                ),
+                id=dg_id,
+                status=p["status"],
+                lines=(DeliveryGroupLineRef(line_id=p["lines"][idx]["id"], quantity=1),),
             )
-            for g in data["delivery_groups"]
+            for idx, dg_id in enumerate(p["delivery_groups"])
         )
-    else:
-        kwargs["delivery_groups"] = None
-    if "delivery_groups" in cov:
-        kwargs["delivery_groups_coverage"] = cov["delivery_groups"]["state"]
-
-    if data["adjustments"] is not None:
-        kwargs["adjustments"] = tuple(
-            OrderAdjustment(
-                type=a["type"],
-                amount=MoneyAdjustment(
-                    amount=Decimal(a["amount"]["amount"]),
-                    currency=a["amount"]["currency"],
-                ),
-                line_id=a.get("line_id"),
-                delivery_group_id=a.get("delivery_group_id"),
-            )
-            for a in data["adjustments"]
-        )
-    else:
-        kwargs["adjustments"] = None
-    if "adjustments" in cov:
-        kwargs["adjustments_coverage"] = cov["adjustments"]["state"]
-
-    if data["planned_tenders"] is not None:
-        kwargs["planned_tenders"] = tuple(
-            PlannedTender(
-                id=pt["id"],
-                type=pt["type"],
-                network=pt.get("network"),
-                last4=pt.get("last4"),
-                amount=(
-                    None
-                    if pt["amount"] is None
-                    else MoneyMagnitude(
-                        amount=Decimal(pt["amount"]["amount"]),
-                        currency=pt["amount"]["currency"],
-                    )
-                ),
-            )
-            for pt in data["planned_tenders"]
-        )
-        kwargs["planned_tenders_coverage"] = cov["planned_tenders"]["state"]
-    else:
-        kwargs["planned_tenders"] = None
-        kwargs["planned_tenders_coverage"] = "unknown"
-
-    if data["totals"] is not None:
-        tot_list: list[OrderTotal] = []
-        for t in data["totals"]:
-            t_kw: dict[str, Any] = {
-                "label": t["label"],
-                "value": MoneyMagnitude(
-                    amount=Decimal(t["value"]["amount"]),
-                    currency=t["value"]["currency"],
-                ),
-                "scope": t["scope"],
-                "basis": t["basis"],
-            }
-            if "delivery_group_id" in t:
-                t_kw["delivery_group_id"] = t["delivery_group_id"]
-            if "applied_tender_ids" in t:
-                t_kw["applied_tender_ids"] = (
-                    None if t["applied_tender_ids"] is None else tuple(t["applied_tender_ids"])
-                )
-            tot_list.append(OrderTotal(**t_kw))
-        kwargs["totals"] = tuple(tot_list)
-    else:
-        kwargs["totals"] = None
-    if "totals" in cov:
-        kwargs["totals_coverage"] = cov["totals"]["state"]
-        if "section_scope" not in kwargs and cov["totals"]["state"] != "unknown":
-            kwargs["section_scope"] = cov["totals"]["scope"]
-
-    if "extensions" in rec and rec["extensions"] is not None:
-        amz = rec["extensions"].get("amazon")
-        if isinstance(amz, dict):
-            kwargs["extensions"] = AllowedExtensions(
-                amazon=AmazonExtension(subscribe_and_save=amz.get("subscribe_and_save"))
-            )
-    return ObservedOrderInput(**kwargs)
-
-
-def _record_to_tx_input(
-    rec: dict[str, Any],
-    *,
-    capture_row_index: int | None = None,
-    use_local_id: bool = True,
-    explicit_correction: bool = False,
-) -> ObservedTransactionInput:
-    """Build an allowlisted ObservedTransactionInput from a fixture charge/refund record."""
-    data = rec["data"]
-    links = data["links"]
-    orders_links = (
-        None
-        if links["orders"] is None
-        else tuple(
-            OrderLinkInput(
-                order_id=lnk["order_id"],
-                state=lnk["state"],
-                basis=lnk["basis"],
-                amount=(
-                    None
-                    if lnk.get("amount") is None
-                    else MoneyMagnitude(
-                        amount=Decimal(lnk["amount"]["amount"]),
-                        currency=lnk["amount"]["currency"],
-                    )
-                ),
-            )
-            for lnk in links["orders"]
-        )
-    )
-    links_kw: dict[str, Any] = {
-        "orders": orders_links,
-        "lines": links["lines"],
-        "delivery_groups": links["delivery_groups"],
-    }
-    if rec["kind"] == "refund":
-        links_kw["charges"] = (
-            None
-            if links["charges"] is None
-            else tuple(
-                ChargeLink(
-                    charge_id=lnk["charge_id"],
-                    state=lnk["state"],
-                    basis=lnk["basis"],
-                    amount=(
-                        None
-                        if lnk.get("amount") is None
-                        else MoneyMagnitude(
-                            amount=Decimal(lnk["amount"]["amount"]),
-                            currency=lnk["amount"]["currency"],
-                        )
-                    ),
-                )
-                for lnk in links["charges"]
-            )
-        )
-
-    tender = (
-        None
-        if data["tender"] is None
-        else TenderHint(
-            type=data["tender"]["type"],
-            network=data["tender"].get("network"),
-            last4=data["tender"].get("last4"),
-        )
-    )
-    return ObservedTransactionInput(
-        tx_kind=rec["kind"],
-        local_id=rec["id"] if use_local_id else None,
-        source_id=rec["source_id"],
-        capture_row_index=capture_row_index,
-        status=data["status"],
-        date=data["date"],
-        amount=SignedMoneyInput(
-            amount=Decimal(data["amount"]["amount"]),
-            currency=data["amount"]["currency"],
-        ),
-        tender=tender,
-        links=ObservedTransactionLinksInput(**links_kw),
-        explicit_correction=explicit_correction,
-    )
-
-
-def _load_expected_records_by_stream(case: FixtureCase) -> dict[str, dict[int, dict[str, Any]]]:
-    out: dict[str, dict[int, dict[str, Any]]] = {}
-    for spec in case.definition["streams"]:
-        raw = (case.case_dir / spec["stream_file"]).read_bytes()
-        parsed = parse_json_lines_strict(raw)
-        assert parsed.ok, f"Fixture stream invalid for {case.id}/{spec['name']}: {parsed.errors}"
-        out[spec["name"]] = {pl.record["seq"]: pl.record for pl in parsed.records}
-    return out
-
-
-def _build_observations_for_case(case: FixtureCase) -> list[tuple[dict[str, Any], ManualObservation | dict[str, Any]]]:
-    """Translate every observation step in `case.json` into a strict ManualObservation (or raw bad dict)."""
-    expected_by_stream = _load_expected_records_by_stream(case)
-    built: list[tuple[dict[str, Any], ManualObservation | dict[str, Any]]] = []
-
-    for obs_def in case.definition["observations"]:
-        obs_id = obs_def["observation_id"]
-        stream_name = obs_def["stream"]
-        kind = obs_def["kind"]
-        seqs = obs_def["produces_seqs"]
-        payload = obs_def["payload"]
-        stream_records = expected_by_stream[stream_name]
-
-        # Capture/replay identity: use capture_id / replayed_capture_id when present, else observation_id.
-        replay_id = str(
-            payload.get("replayed_capture_id")
-            or payload.get("capture_id")
-            or obs_id
-        )
-        base = {
-            "observation_id": obs_id,
-            "source": obs_def["source"],
-            "store_id": obs_def["store_id"],
-            "view": obs_def["view"],
-            "scope": obs_def["scope"],
-            "observed_at": obs_def["observed_at"],
-            "parser_version": "fixture-normalizer-v1",
-            "replay_id": replay_id,
-            "completeness": obs_def["completeness"],
-        }
-
-        if kind == "malformed_input":
-            # Case 07 malformed money observation: pass raw dict with malformed money to verify rejection!
-            raw_bad = {
-                **base,
-                "kind": "order_snapshot",
-                "orders": [
-                    {
-                        "local_id": obs_def["scope"],
-                        "status": "placed",
-                        "currency": "USD",
-                        "totals": [
-                            {
-                                "label": "Grand Total",
-                                "value": {"amount": payload["bad_amounts"][0], "currency": "USD"},
-                                "scope": "order",
-                                "basis": "before_tenders",
-                            }
-                        ],
-                    }
-                ],
-            }
-            built.append((obs_def, raw_bad))
-            continue
-
-        if kind == "empty_store_init":
-            built.append(
-                (
-                    obs_def,
-                    EmptyStoreInitObservation(
-                        **base,
-                        replaced_store_id=payload.get("replaced_store_id"),
-                    ),
-                )
-            )
-            continue
-
-        if kind == "return_status":
-            built.append(
-                (
-                    obs_def,
-                    ReturnStatusObservation(
-                        **base,
-                        order_local_id=obs_def["scope"],
-                        order_source_id=payload.get("order_ref"),
-                        resolution=payload.get("resolution", "replacement"),
-                        has_refund_status_link=bool(payload.get("has_refund_status_link", False)),
-                        visible_credit_rows=(),
-                    ),
-                )
-            )
-            continue
-
-        if kind == "order_snapshot":
-            order_inputs = tuple(
-                _record_to_order_input(stream_records[s])
-                for s in seqs
-            )
-            ev_date = order_inputs[0].placed if len(order_inputs) == 1 else None
-            built.append(
-                (
-                    obs_def,
-                    OrderSnapshotObservation(
-                        **base,
-                        event_date=ev_date,
-                        orders=order_inputs,
-                    ),
-                )
-            )
-            continue
-
-        if kind == "sparse_summary":
-            if "charge_id" in payload:
-                # Case 14: sparse payment summary omitting links preserves confirmed links.
-                built.append(
-                    (
-                        obs_def,
-                        SparseSummaryObservation(
-                            **base,
-                            payment=ObservedPaymentSummaryInput(
-                                target_kind="charge",
-                                local_id=payload["charge_id"],
-                                amount=SignedMoneyInput(
-                                    amount=Decimal(payload["amount"]),
-                                    currency="USD",
-                                ),
-                            ),
+        mt = p["masked_tender"]
+        return OrderSnapshotObservation(
+            **_env(obs, event_date=p["placed"]),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed=p["placed"],
+                    status=p["status"],
+                    currency=ccy,
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=lines,
+                    delivery_groups=dgs,
+                    adjustments=(_adj("tax", p["tax"], ccy),),
+                    planned_tenders=(
+                        PlannedTender(
+                            id="pt1",
+                            type=mt["type"],
+                            network=mt.get("network"),
+                            last4=mt.get("last4"),
+                            amount=None,
                         ),
-                    )
-                )
-            else:
-                # Cases 04 & 07: stale sparse order_history summary.
-                tot_tuple = (
-                    (
+                    ),
+                    totals=(
                         OrderTotal(
                             label="Grand Total",
-                            value=MoneyMagnitude(
-                                amount=Decimal(payload["grand_total"]),
-                                currency="USD",
-                            ),
+                            value=_m(p["grand_total"], ccy),
+                            scope="order",
+                            basis=p["total_basis"],
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    delivery_groups_coverage="complete",
+                    adjustments_coverage="complete",
+                    totals_coverage="complete",
+                    planned_tenders_coverage="partial",
+                ),
+            ),
+        )
+
+    if oid == "obs-01-tx":
+        txs = tuple(
+            ObservedTransactionInput(
+                status=tx["status"],
+                date=tx["date"],
+                amount=_sm(tx["amount"], tx["currency"]),
+                tender=_tender(tx.get("tender")),
+                links=ObservedTransactionLinksInput(
+                    orders=(
+                        OrderLinkInput(
+                            order_source_id=tx["order_ref"],
+                            state="confirmed",
+                            basis=obs["view"],
+                            amount=None,
+                        ),
+                    )
+                ),
+            )
+            for tx in p["transactions"]
+        )
+        return PaymentEventsObservation(**_env(obs), transactions=txs)
+
+    # --- Case 02: Subscription ---
+    if oid == "obs-02-details":
+        mt = p["masked_tender"]
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-01-15"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed="2026-01-15",
+                    status="ordered",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="Whole Bean Coffee 12oz",
+                            quantity=1,
+                            unit_price=_m(p["subtotal"]),
+                            extended_price=_m(p["subtotal"]),
+                            product_ids=(ProductId(namespace="amazon.asin", value="B000FIX02A"),),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(
+                        _adj("subscribe_and_save_discount", p["discount"]),
+                        _adj("tax", p["tax"]),
+                    ),
+                    planned_tenders=(
+                        PlannedTender(
+                            id="pt1",
+                            type=mt["type"],
+                            network=mt.get("network"),
+                            last4=mt.get("last4"),
+                            amount=None,
+                        ),
+                    ),
+                    totals=(
+                        OrderTotal(
+                            label="Item(s) Subtotal",
+                            value=_m(p["subtotal"]),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["grand_total"]),
                             scope="order",
                             basis="unknown",
                         ),
-                    )
-                    if "grand_total" in payload
-                    else None
-                )
-                ord_kw: dict[str, Any] = {
-                    "source_id": payload.get("order_ref"),
-                    "status": payload.get("status"),
-                }
-                if tot_tuple is not None:
-                    ord_kw["totals"] = tot_tuple
-                built.append(
-                    (
-                        obs_def,
-                        SparseSummaryObservation(
-                            **base,
-                            order=ObservedOrderInput(**ord_kw),
-                        ),
-                    )
-                )
-            continue
+                    ),
+                    lines_coverage="complete",
+                    delivery_groups_coverage="unknown",
+                    adjustments_coverage="complete",
+                    totals_coverage="complete",
+                    planned_tenders_coverage="partial",
+                    extensions=AllowedExtensions(
+                        amazon=AmazonExtension(subscribe_and_save=p["subscribe_and_save"])
+                    ),
+                ),
+            ),
+        )
 
-        if kind == "payment_events":
-            if not seqs:
-                if obs_id == "obs-02-no-tx":
-                    # Case 02: zero visible transactions.
-                    built.append((obs_def, PaymentEventsObservation(**base, transactions=())))
-                elif obs_id == "obs-03-replay":
-                    # Case 03: replay completed debit (seq 4) and credit (seq 5).
-                    txs = (
-                        _record_to_tx_input(stream_records[4]),
-                        _record_to_tx_input(stream_records[5]),
-                    )
-                    built.append((obs_def, PaymentEventsObservation(**base, transactions=txs)))
-                elif obs_id == "obs-04-reparse-replay":
-                    # Case 04: reparse same twin-charge capture (cap-twin-1) with NO local_id/source_id!
-                    txs = (
-                        _record_to_tx_input(stream_records[2], capture_row_index=0, use_local_id=False),
-                        _record_to_tx_input(stream_records[3], capture_row_index=1, use_local_id=False),
-                    )
-                    built.append(
-                        (
-                            obs_def,
-                            PaymentEventsObservation(
-                                **{**base, "parser_version": "fixture-normalizer-v2"},
-                                transactions=txs,
+    if oid == "obs-02-no-tx":
+        return PaymentEventsObservation(**_env(obs), transactions=())
+
+    # --- Case 03: Replacement vs refund ---
+    if oid == "obs-03-replace-order":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-01-20"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed="2026-01-20",
+                    status="replacement_issued",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="LED Desk Lamp",
+                            quantity=1,
+                            unit_price=_m(p["grand_total"]),
+                            product_ids=(ProductId(namespace="amazon.asin", value="B000FIX03A"),),
+                        ),
+                    ),
+                    delivery_groups=(
+                        DeliveryGroup(
+                            id="dg1",
+                            status="delivered",
+                            lines=(DeliveryGroupLineRef(line_id="l1", quantity=1),),
+                        ),
+                    ),
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["grand_total"]),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    delivery_groups_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-03-replace-charge":
+        return PaymentEventsObservation(
+            **_env(obs, event_date="2026-01-20"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c_replace",
+                    status="completed",
+                    date="2026-01-20",
+                    amount=_sm(p["amount"]),
+                    tender=TenderHint(type="card", network="Visa", last4="3333"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_source_id=p["order_ref"],
+                                state="confirmed",
+                                basis=obs["view"],
+                                amount=None,
                             ),
                         )
-                    )
-                else:
-                    raise AssertionError(f"Unhandled noop payment_events observation {obs_id}")
-                continue
-
-            if obs_id == "obs-04-twin-charges":
-                # Case 04: two identical same-day debits in ONE capture with NO local_id and NO source_id!
-                txs = (
-                    _record_to_tx_input(stream_records[2], capture_row_index=0, use_local_id=False),
-                    _record_to_tx_input(stream_records[3], capture_row_index=1, use_local_id=False),
-                )
-            elif obs_id in ("obs-06-pending-charge", "obs-06-charge-posted"):
-                # Case 06: continuity proven strictly by source_id ("TX-FIX06-01") with NO local_id!
-                txs = tuple(
-                    _record_to_tx_input(stream_records[s], use_local_id=False)
-                    for s in seqs
-                )
-            elif obs_id == "obs-13-amount-correction":
-                # Case 13 rev 3: corrective amount update preserving existing confirmed links!
-                rec = stream_records[seqs[0]]
-                txs = (
-                    ObservedTransactionInput(
-                        tx_kind="refund",
-                        local_id=rec["id"],
-                        source_id=rec["source_id"],
-                        status=rec["data"]["status"],
-                        date=rec["data"]["date"],
-                        amount=SignedMoneyInput(
-                            amount=Decimal(rec["data"]["amount"]["amount"]),
-                            currency=rec["data"]["amount"]["currency"],
-                        ),
-                        tender=TenderHint(
-                            type=rec["data"]["tender"]["type"],
-                            network=rec["data"]["tender"].get("network"),
-                            last4=rec["data"]["tender"].get("last4"),
-                        ),
-                        explicit_correction=True,
                     ),
-                )
-            else:
-                txs = tuple(_record_to_tx_input(stream_records[s]) for s in seqs)
+                ),
+            ),
+        )
 
-            ev_date = txs[0].date if len(txs) == 1 else None
-            built.append((obs_def, PaymentEventsObservation(**base, event_date=ev_date, transactions=txs)))
-            continue
+    if oid == "obs-03-replace-status-link":
+        return ReturnStatusObservation(
+            **_env(obs),
+            order_source_id=p["order_ref"],
+            resolution=p["resolution"],
+            has_refund_status_link=p["has_refund_status_link"],
+            visible_credit_rows=(),
+        )
 
-        if kind == "link_correction":
-            rec = stream_records[seqs[0]]
-            links = rec["data"]["links"]
-            lc_kw: dict[str, Any] = {
-                **base,
-                "target_kind": rec["kind"],
-                "local_id": rec["id"],
-                "source_id": rec["source_id"],
-            }
-            if links["orders"] is not None:
-                lc_kw["orders"] = tuple(
+    if oid == "obs-03-refund-order":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-01-22"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed="2026-01-22",
+                    status="refunded",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="Portable Bluetooth Speaker",
+                            quantity=1,
+                            unit_price=_m(p["grand_total"]),
+                            product_ids=(ProductId(namespace="amazon.asin", value="B000FIX03B"),),
+                        ),
+                    ),
+                    delivery_groups=(
+                        DeliveryGroup(
+                            id="dg1",
+                            status="returned",
+                            lines=(DeliveryGroupLineRef(line_id="l1", quantity=1),),
+                        ),
+                    ),
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["grand_total"]),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                        OrderTotal(
+                            label="Refund Total",
+                            value=_m(p["refund_total"]),
+                            scope="order",
+                            basis="refund_total",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    delivery_groups_coverage="complete",
+                    totals_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-03-refund-charge":
+        tx = ObservedTransactionInput(
+            local_id="c_refund",
+            status="completed",
+            date="2026-01-22",
+            amount=_sm(p["amount"]),
+            tender=TenderHint(type="card", network="Visa", last4="3333"),
+            links=ObservedTransactionLinksInput(
+                orders=(
                     OrderLinkInput(
-                        order_id=lnk["order_id"],
-                        state=lnk["state"],
-                        basis=lnk["basis"],
-                        amount=(
-                            None
-                            if lnk.get("amount") is None
-                            else MoneyMagnitude(
-                                amount=Decimal(lnk["amount"]["amount"]),
-                                currency=lnk["amount"]["currency"],
-                            )
-                        ),
-                    )
-                    for lnk in links["orders"]
-                )
-            if rec["kind"] == "refund" and links["charges"] is not None:
-                lc_kw["charges"] = tuple(
-                    ChargeLink(
-                        charge_id=lnk["charge_id"],
-                        state=lnk["state"],
-                        basis=lnk["basis"],
-                        amount=(
-                            None
-                            if lnk.get("amount") is None
-                            else MoneyMagnitude(
-                                amount=Decimal(lnk["amount"]["amount"]),
-                                currency=lnk["amount"]["currency"],
-                            )
-                        ),
-                    )
-                    for lnk in links["charges"]
-                )
-            built.append((obs_def, LinkCorrectionObservation(**lc_kw)))
-            continue
-
-        if kind == "entity_retraction":
-            rec = stream_records[seqs[0]]
-            built.append(
-                (
-                    obs_def,
-                    EntityRetractionObservation(
-                        **base,
-                        target_kind=rec["kind"],
-                        local_id=rec["id"],
-                        source_id=rec["source_id"],
+                        order_source_id=p["order_ref"],
+                        state="confirmed",
+                        basis=obs["view"],
+                        amount=None,
                     ),
                 )
-            )
-            continue
+            ),
+        )
+        prior_captures["obs-03-refund-charge"] = tx
+        return PaymentEventsObservation(**_env(obs, event_date="2026-01-22"), transactions=(tx,))
 
-        if kind == "entity_restoration":
-            rec = stream_records[seqs[0]]
-            built.append(
-                (
-                    obs_def,
-                    EntityRestorationObservation(
-                        **base,
-                        target_kind=rec["kind"],
-                        local_id=rec["id"],
-                        source_id=rec["source_id"],
-                        transaction=_record_to_tx_input(rec, explicit_correction=True),
+    if oid == "obs-03-refund-credit":
+        tx = ObservedTransactionInput(
+            local_id="r_refund",
+            status="completed",
+            date="2026-01-29",
+            amount=_sm(p["amount"]),
+            tender=TenderHint(type="card", network="Visa", last4="3333"),
+            links=ObservedTransactionLinksInput(
+                orders=(
+                    OrderLinkInput(
+                        order_source_id=p["order_ref"],
+                        state="confirmed",
+                        basis=obs["view"],
+                        amount=None,
                     ),
                 )
+            ),
+        )
+        prior_captures["obs-03-refund-credit"] = tx
+        return PaymentEventsObservation(**_env(obs, event_date="2026-01-29"), transactions=(tx,))
+
+    if oid == "obs-03-replay":
+        return PaymentEventsObservation(
+            **_env(obs, replay_id="cap-03-replay"),
+            transactions=(
+                prior_captures["obs-03-refund-charge"],
+                prior_captures["obs-03-refund-credit"],
+            ),
+        )
+
+    # --- Case 04: Ambiguous twins ---
+    if oid == "obs-04-details":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-02-01"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed="2026-02-01",
+                    status="shipped",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="USB-C Braided Cable 2m",
+                            quantity=p["quantity"],
+                            unit_price=_m(p["unit_price"]),
+                            extended_price=_m("30.00"),
+                            product_ids=(ProductId(namespace="amazon.asin", value="B000FIX04A"),),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=(
+                        PlannedTender(id="pt_gift", type="gift_card", amount=_m(p["gift_funding"])),
+                        PlannedTender(
+                            id="pt_card", type="card", network="Visa", last4="4444", amount=None
+                        ),
+                    ),
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m("30.00"),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                        OrderTotal(
+                            label="Remaining Balance",
+                            value=_m(p["remaining_due"]),
+                            scope="order",
+                            basis="remaining_due",
+                            applied_tender_ids=("pt_gift",),
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    totals_coverage="complete",
+                    planned_tenders_coverage="partial",
+                ),
+            ),
+        )
+
+    if oid == "obs-04-twin-charges":
+        txs = tuple(
+            ObservedTransactionInput(
+                capture_row_index=row["row_index"],
+                status=row["status"],
+                date=row["date"],
+                amount=_sm(row["amount"], row["currency"]),
+                tender=_tender(row.get("tender")),
+                links=ObservedTransactionLinksInput(
+                    orders=(
+                        OrderLinkInput(
+                            order_id=obs["scope"],
+                            state="confirmed",
+                            basis=obs["view"],
+                            amount=None,
+                        ),
+                    )
+                ),
             )
-            continue
+            for row in p["transactions"]
+        )
+        prior_captures[p["capture_id"]] = txs
+        return PaymentEventsObservation(
+            **_env(obs, replay_id=p["capture_id"]),
+            transactions=txs,
+        )
 
-        raise AssertionError(f"Unsupported fixture observation kind {kind!r}")
+    if oid == "obs-04-reparse-replay":
+        cap_id = p["replayed_capture_id"]
+        return PaymentEventsObservation(
+            **_env(obs, replay_id=cap_id),
+            transactions=prior_captures[cap_id],
+        )
 
-    return built
+    if oid == "obs-04-stale-summary":
+        return SparseSummaryObservation(
+            **_env(obs),
+            order=ObservedOrderInput(
+                source_id=p["order_ref"],
+                status=p["status"],
+                currency="USD",
+                totals=(
+                    OrderTotal(
+                        label="Grand Total",
+                        value=_m(p["grand_total"]),
+                        scope="order",
+                        basis="unknown",
+                    ),
+                ),
+            ),
+        )
+
+    if oid == "obs-04-late-refund":
+        txs = tuple(
+            ObservedTransactionInput(
+                status=row["status"],
+                date=row["date"],
+                amount=_sm(row["amount"], row["currency"]),
+                tender=_tender(row.get("tender")),
+                links=ObservedTransactionLinksInput(
+                    orders=(
+                        OrderLinkInput(
+                            order_source_id=row["order_ref"],
+                            state="confirmed",
+                            basis=obs["view"],
+                            amount=None,
+                        ),
+                    )
+                ),
+            )
+            for row in p["transactions"]
+        )
+        return PaymentEventsObservation(**_env(obs), transactions=txs)
+
+    # --- Case 05: Mixed coverage ---
+    if oid == "obs-05-multi-orders":
+        refs = p["order_refs"]
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-02-05"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o_multi_1",
+                    source_id=refs[0],
+                    placed="2026-02-05",
+                    status="shipped",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1", title="Graph Paper Pad", quantity=1, unit_price=_m("20.00")
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m("20.00"),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                ),
+                ObservedOrderInput(
+                    local_id="o_multi_2",
+                    source_id=refs[1],
+                    placed="2026-02-05",
+                    status="shipped",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="Mechanical Pencil Pack",
+                            quantity=1,
+                            unit_price=_m("25.00"),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m("25.00"),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-05-multi-debit":
+        return PaymentEventsObservation(
+            **_env(obs, event_date="2026-02-06"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c_multi",
+                    status="completed",
+                    date="2026-02-06",
+                    amount=_sm(p["amount"]),
+                    tender=TenderHint(type="card", network="Visa", last4="5555"),
+                    links=ObservedTransactionLinksInput(
+                        orders=tuple(
+                            OrderLinkInput(
+                                order_source_id=ref,
+                                state="confirmed",
+                                basis=obs["view"],
+                                amount=None,
+                            )
+                            for ref in p["order_refs"]
+                        )
+                    ),
+                ),
+            ),
+        )
+
+    if oid == "obs-05-gift-only":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-02-07"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed="2026-02-07",
+                    status="delivered",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="Insulated Water Bottle",
+                            quantity=1,
+                            unit_price=_m(p["gift_card"]),
+                        ),
+                    ),
+                    delivery_groups=(
+                        DeliveryGroup(
+                            id="dg1",
+                            status="delivered",
+                            lines=(DeliveryGroupLineRef(line_id="l1", quantity=1),),
+                        ),
+                    ),
+                    adjustments=(),
+                    planned_tenders=(
+                        PlannedTender(id="pt_gift", type="gift_card", amount=_m(p["gift_card"])),
+                    ),
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["gift_card"]),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                        OrderTotal(
+                            label="Remaining Balance",
+                            value=_m(p["remaining_due"]),
+                            scope="order",
+                            basis="remaining_due",
+                            applied_tender_ids=("pt_gift",),
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    delivery_groups_coverage="complete",
+                    totals_coverage="complete",
+                    planned_tenders_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-05-digital":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-02-08"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed="2026-02-08",
+                    status="fulfilled_digital",
+                    currency="USD",
+                    merchant=Merchant(name="Example Digital Store"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="Field Guide to Offline Contracts (eBook)",
+                            quantity=1,
+                            unit_price=_m("9.99"),
+                            product_ids=(ProductId(namespace="amazon.asin", value="B000FIX05D"),),
+                        ),
+                    ),
+                    delivery_groups=tuple(p["delivery_groups"]),
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Order Total",
+                            value=_m("9.99"),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    delivery_groups_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-05-funding-explicit":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-02-09"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed="2026-02-09",
+                    status="ordered",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1", title="Cast Iron Skillet", quantity=1, unit_price=_m(p["gross"])
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=(
+                        PlannedTender(id="pt_gift", type="gift_card", amount=_m(p["gift"])),
+                        PlannedTender(
+                            id="pt_rewards", type="rewards_points", amount=_m(p["rewards"])
+                        ),
+                        PlannedTender(
+                            id="pt_card",
+                            type="card",
+                            network="Visa",
+                            last4="5555",
+                            amount=_m(p["explicit_card"]),
+                        ),
+                    ),
+                    totals=(
+                        OrderTotal(
+                            label="Gross Total",
+                            value=_m(p["gross"]),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                        OrderTotal(
+                            label="Remaining Due",
+                            value=_m(p["remaining_due"]),
+                            scope="order",
+                            basis="remaining_due",
+                            applied_tender_ids=("pt_gift", "pt_rewards"),
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    totals_coverage="complete",
+                    planned_tenders_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-05-funding-unknown":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-02-09"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed="2026-02-09",
+                    status="ordered",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1", title="Kitchen Scale", quantity=1, unit_price=_m("50.00")
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Remaining Balance",
+                            value=_m(p["remaining_due"]),
+                            scope="order",
+                            basis="remaining_due",
+                            applied_tender_ids=None,
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    totals_coverage="partial",
+                ),
+            ),
+        )
+
+    if oid == "obs-05-funding-partial":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-02-09"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed="2026-02-09",
+                    status="ordered",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1", title="Pour-Over Kettle", quantity=1, unit_price=_m(p["gross"])
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=(
+                        PlannedTender(id="pt_gift", type="gift_card", amount=_m(p["gift"])),
+                        PlannedTender(
+                            id="pt_card",
+                            type="card",
+                            network="Visa",
+                            last4="5555",
+                            amount=p["card_amount"],
+                        ),
+                    ),
+                    totals=(
+                        OrderTotal(
+                            label="Gross Total",
+                            value=_m(p["gross"]),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                        OrderTotal(
+                            label="Remaining Due",
+                            value=_m(p["remaining_due"]),
+                            scope="order",
+                            basis="remaining_due",
+                            applied_tender_ids=("pt_gift",),
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    totals_coverage="complete",
+                    planned_tenders_coverage="partial",
+                ),
+            ),
+        )
+
+    # --- Case 06: Changing quantities ---
+    if oid == "obs-06-initial-order":
+        lines = tuple(
+            ObservedOrderLineInput(
+                id=ln["id"],
+                title="AA Alkaline Battery 8-Pack",
+                quantity=ln["qty"],
+                cancelled_quantity=0,
+                unit_price=_m("8.00"),
+                extended_price=_m(f"{8 * ln['qty']}.00"),
+                product_ids=(ProductId(namespace="amazon.asin", value=ln["asin"]),),
+            )
+            for ln in p["lines"]
+        )
+        prior_captures["obs-06-lines"] = p["lines"]
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-02-10"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed="2026-02-10",
+                    status="ordered",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=lines,
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m("40.00"),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    totals_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-06-pending-charge":
+        return PaymentEventsObservation(
+            **_env(obs, event_date="2026-02-10"),
+            transactions=(
+                ObservedTransactionInput(
+                    source_id=p["tx_id"],
+                    status=p["status"],
+                    date="2026-02-10",
+                    amount=_sm(p["amount"]),
+                    tender=TenderHint(type="card", network="Visa", last4="6666"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_id=obs["scope"],
+                                state="confirmed",
+                                basis=obs["view"],
+                                amount=None,
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+
+    if oid == "obs-06-partial-cancel":
+        lines = tuple(
+            ObservedOrderLineInput(
+                id=ln["id"],
+                title="AA Alkaline Battery 8-Pack",
+                quantity=ln["qty"],
+                cancelled_quantity=p["l1_cancelled"] if ln["id"] == "l1" else 0,
+                unit_price=_m("8.00"),
+                extended_price=_m(
+                    f"{8 * (ln['qty'] - (p['l1_cancelled'] if ln['id'] == 'l1' else 0))}.00"
+                ),
+                product_ids=(ProductId(namespace="amazon.asin", value=ln["asin"]),),
+            )
+            for ln in prior_captures["obs-06-lines"]
+        )
+        return OrderSnapshotObservation(
+            **_env(obs),
+            orders=(
+                ObservedOrderInput(
+                    source_id=p["order_ref"],
+                    status="partially_cancelled",
+                    currency="USD",
+                    lines=lines,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["grand_total"]),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    totals_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-06-charge-posted":
+        return PaymentEventsObservation(
+            **_env(obs, event_date="2026-02-12"),
+            transactions=(
+                ObservedTransactionInput(
+                    source_id=p["tx_id"],
+                    status=p["status"],
+                    date="2026-02-12",
+                    amount=_sm(p["amount"]),
+                    tender=TenderHint(type="card", network="Visa", last4="6666"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_id=obs["scope"],
+                                state="confirmed",
+                                basis=obs["view"],
+                                amount=None,
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+
+    # --- Case 07: Recovery ---
+    if oid == "obs-07-o1-placed":
+        l1 = ObservedOrderLineInput(id="l1", title="Paper Clips Box", quantity=2, unit_price=_m("12.00"))
+        prior_captures["obs-07-o1-lines"] = (l1,)
+        return OrderSnapshotObservation(
+            **_env(obs, event_date=p["placed"]),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed=p["placed"],
+                    status=p["status"],
+                    currency=p["currency"],
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(l1,),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["grand_total"], p["currency"]),
+                            scope="order",
+                            basis=p["total_basis"],
+                        ),
+                    ),
+                    lines_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-07-c1-debit":
+        txs = tuple(
+            ObservedTransactionInput(
+                status=row["status"],
+                date=row["date"],
+                amount=_sm(row["amount"], row["currency"]),
+                tender=_tender(row.get("tender")),
+                links=ObservedTransactionLinksInput(
+                    orders=(
+                        OrderLinkInput(
+                            order_source_id=row["order_ref"],
+                            state="confirmed",
+                            basis=obs["view"],
+                            amount=None,
+                        ),
+                    )
+                ),
+            )
+            for row in p["transactions"]
+        )
+        return PaymentEventsObservation(**_env(obs), transactions=txs)
+
+    if oid == "obs-07-o2-placed":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date=p["placed"]),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed=p["placed"],
+                    status=p["status"],
+                    currency=p["currency"],
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="Sticky Notes Pack",
+                            quantity=1,
+                            unit_price=_m(p["grand_total"], p["currency"]),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["grand_total"], p["currency"]),
+                            scope="order",
+                            basis=p["total_basis"],
+                        ),
+                    ),
+                    lines_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-07-o1-delivered":
+        return OrderSnapshotObservation(
+            **_env(obs),
+            orders=(
+                ObservedOrderInput(
+                    source_id=p["order_ref"],
+                    status=p["status"],
+                    lines=prior_captures["obs-07-o1-lines"],
+                    lines_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-07-out-of-order-stale":
+        return SparseSummaryObservation(
+            **_env(obs),
+            order=ObservedOrderInput(source_id=p["order_ref"], status=p["status"]),
+        )
+
+    if oid == "obs-07-malformed-money":
+        return {
+            **_env(obs),
+            "kind": "order_snapshot",
+            "orders": [
+                {
+                    "local_id": obs["scope"],
+                    "status": "placed",
+                    "currency": "USD",
+                    "totals": [
+                        {
+                            "label": "Grand Total",
+                            "value": {"amount": p["bad_amounts"][0], "currency": "USD"},
+                            "scope": "order",
+                            "basis": "before_tenders",
+                        }
+                    ],
+                }
+            ],
+        }
+
+    if oid == "obs-07-manual-refresh-late-refund":
+        return PaymentEventsObservation(
+            **_env(obs, event_date="2026-03-19"),
+            transactions=(
+                ObservedTransactionInput(
+                    status="completed",
+                    date="2026-03-19",
+                    amount=_sm(p["amount"]),
+                    tender=TenderHint(type="card", network="Visa", last4="7777"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_source_id=p["order_ref"],
+                                state="confirmed",
+                                basis=obs["view"],
+                                amount=None,
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+
+    # --- Case 08: Privacy ---
+    if oid == "obs-08-sanitized-order":
+        mt = p["masked_tender"]
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-03-03"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id=p["order_ref"],
+                    placed="2026-03-03",
+                    status="shipped",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="Archival Folder Pack",
+                            quantity=1,
+                            unit_price=_m(p["grand_total"]),
+                            product_ids=(ProductId(namespace="amazon.asin", value="B000FIX08A"),),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=(
+                        PlannedTender(
+                            id="pt1",
+                            type=mt["type"],
+                            network=mt.get("network"),
+                            last4=mt.get("last4"),
+                            amount=None,
+                        ),
+                    ),
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["grand_total"]),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    planned_tenders_coverage="partial",
+                ),
+            ),
+        )
+
+    if oid == "obs-08-sanitized-charge":
+        return PaymentEventsObservation(
+            **_env(obs, event_date="2026-03-04"),
+            transactions=(
+                ObservedTransactionInput(
+                    status="completed",
+                    date="2026-03-04",
+                    amount=_sm(p["amount"]),
+                    tender=_tender(p["masked_tender"]),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_source_id=p["order_ref"],
+                                state="confirmed",
+                                basis=obs["view"],
+                                amount=None,
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+
+    # --- Case 09: Portability (omits optional `amount` on order links!) ---
+    if oid == "obs-09-amazon-ref-order":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date=p["placed"]),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id="DEMO-1",
+                    placed=p["placed"],
+                    status=p["status"],
+                    currency="USD",
+                    merchant=Merchant(name="Example Retailer"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="Sample notebook",
+                            quantity=2,
+                            unit_price=_m("6.00"),
+                            product_ids=(ProductId(namespace="amazon.asin", value="B000DEMO01"),),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["grand_total"]),
+                            scope="order",
+                            basis="unknown",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                    extensions=AllowedExtensions(amazon=AmazonExtension(subscribe_and_save=False)),
+                ),
+            ),
+        )
+
+    if oid == "obs-09-receipts-order":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date=p["placed"]),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    source_id="DEMO-1",
+                    placed=p["placed"],
+                    status=p["status"],
+                    currency="USD",
+                    merchant=Merchant(name=p["merchant"]),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="Sample notebook",
+                            quantity=2,
+                            unit_price=_m("6.00"),
+                            product_ids=(ProductId(namespace="gtin", value=p["gtin"]),),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["grand_total"]),
+                            scope="order",
+                            basis="unknown",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid in (
+        "obs-09-amazon-ref-charge",
+        "obs-09-amazon-ref-refund",
+        "obs-09-receipts-charge",
+        "obs-09-receipts-refund",
+    ):
+        txs = tuple(
+            ObservedTransactionInput(
+                status=row["status"],
+                date=row["date"],
+                amount=_sm(row["amount"]),
+                tender=TenderHint(type="card"),
+                links=ObservedTransactionLinksInput(
+                    orders=(
+                        # Intentionally omit `amount` (not None) to verify optional field omission!
+                        OrderLinkInput(
+                            order_id=obs["scope"],
+                            state="confirmed",
+                            basis=obs["view"],
+                        ),
+                    )
+                ),
+            )
+            for row in p["transactions"]
+        )
+        return PaymentEventsObservation(**_env(obs), transactions=txs)
+
+    # --- Case 10: Sparse receipt ---
+    if oid in ("obs-10-sparse-receipt", "obs-10-other-source"):
+        return OrderSnapshotObservation(
+            **_env(obs, event_date=p["placed"]),
+            orders=(
+                ObservedOrderInput(
+                    local_id=p["local_id"],
+                    placed=p["placed"],
+                    status="recorded",
+                    currency="USD",
+                    merchant=Merchant(name=p["merchant"]),
+                    lines=None,
+                    delivery_groups=None,
+                    adjustments=None,
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Total",
+                            value=_m(p["total"]),
+                            scope="order",
+                            basis="unknown",
+                        ),
+                    ),
+                    lines_coverage="unknown",
+                    delivery_groups_coverage="unknown",
+                    adjustments_coverage="unknown",
+                    totals_coverage="partial",
+                ),
+            ),
+        )
+
+    # --- Case 11: Late correction ---
+    if oid == "obs-11-orders":
+        items = {
+            "oA": ("111-0000011-0000001", "Item A"),
+            "oB": ("111-0000011-0000002", "Item B"),
+            "oC": ("111-0000011-0000003", "Item C"),
+        }
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-03-06"),
+            orders=tuple(
+                ObservedOrderInput(
+                    local_id=ord_id,
+                    source_id=items[ord_id][0],
+                    placed="2026-03-06",
+                    status="shipped",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title=items[ord_id][1],
+                            quantity=1,
+                            unit_price=_m(p["amount"]),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["amount"]),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                )
+                for ord_id in p["orders"]
+            ),
+        )
+
+    if oid == "obs-11-cand-a":
+        return PaymentEventsObservation(
+            **_env(obs, event_date=p["date"]),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id=p["charge_id"],
+                    status=p["status"],
+                    date=p["date"],
+                    amount=_sm(p["amount"], p["currency"]),
+                    tender=_tender(p["tender"]),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_id=p["order_id"],
+                                state=p["state"],
+                                basis=p["basis"],
+                                amount=None,
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+
+    if oid in ("obs-11-confirm-b", "obs-11-correct-c"):
+        return LinkCorrectionObservation(
+            **_env(obs),
+            target_kind="charge",
+            local_id=p["charge_id"],
+            orders=(
+                OrderLinkInput(
+                    order_id=p["order_id"],
+                    state=p["state"],
+                    basis=p["basis"],
+                    amount=None,
+                ),
+            ),
+        )
+
+    # --- Case 12: Shared charge ---
+    if oid == "obs-12-orders":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-03-10"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="oA",
+                    source_id="111-0000012-0000001",
+                    placed="2026-03-10",
+                    status="shipped",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id=p["oA_line"],
+                            title="Pocket Notebook A",
+                            quantity=1,
+                            unit_price=_m("12.00"),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m("12.00"),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                ),
+                ObservedOrderInput(
+                    local_id="oB",
+                    source_id="111-0000012-0000002",
+                    placed="2026-03-10",
+                    status="shipped",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id=p["oB_line"],
+                            title="Desk Organizer B",
+                            quantity=1,
+                            unit_price=_m("18.00"),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m("18.00"),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-12-shared-partial":
+        return PaymentEventsObservation(
+            **_env(obs, event_date="2026-03-11"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id=obs["scope"],
+                    status="completed",
+                    date="2026-03-11",
+                    amount=_sm(p["amount"]),
+                    tender=TenderHint(type="card", network="Visa", last4="8222"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_id="oA",
+                                state="confirmed",
+                                basis=obs["view"],
+                                amount=_m(p["oA_share"]) if p["oA_share"] is not None else None,
+                            ),
+                            OrderLinkInput(
+                                order_id="oB",
+                                state="confirmed",
+                                basis=obs["view"],
+                                amount=_m(p["oB_share"]) if p["oB_share"] is not None else None,
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+
+    if oid == "obs-12-shared-confirmed":
+        return LinkCorrectionObservation(
+            **_env(obs),
+            target_kind="charge",
+            local_id=obs["scope"],
+            orders=(
+                OrderLinkInput(
+                    order_id="oA",
+                    state="confirmed",
+                    basis=obs["view"],
+                    amount=_m(p["oA_share"]),
+                ),
+                OrderLinkInput(
+                    order_id="oB",
+                    state="confirmed",
+                    basis=obs["view"],
+                    amount=_m(p["oB_share"]),
+                ),
+            ),
+        )
+
+    # --- Case 13: Refund first ---
+    if oid == "obs-13-refund-early":
+        return PaymentEventsObservation(
+            **_env(obs, event_date="2026-03-14"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id=p["refund_id"],
+                    status="completed",
+                    date="2026-03-14",
+                    amount=_sm(p["amount"]),
+                    tender=TenderHint(type="card", network="Visa", last4="8333"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_id=p["order_id"],
+                                state="confirmed",
+                                basis=obs["view"],
+                                amount=None,
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+
+    if oid == "obs-13-parent-order":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-03-01"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=p["order_id"],
+                    source_id="111-0000013-0000013",
+                    placed="2026-03-01",
+                    status="partially_refunded",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="Desk Mat",
+                            quantity=1,
+                            unit_price=_m(p["grand_total"]),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["grand_total"]),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-13-parent-charge":
+        return PaymentEventsObservation(
+            **_env(obs, event_date="2026-03-02"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id=p["charge_id"],
+                    status="completed",
+                    date="2026-03-02",
+                    amount=_sm(p["amount"]),
+                    tender=TenderHint(type="card", network="Visa", last4="8333"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_id="o1",
+                                state="confirmed",
+                                basis=obs["view"],
+                                amount=None,
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+
+    if oid == "obs-13-confirm-charge-link":
+        return LinkCorrectionObservation(
+            **_env(obs),
+            target_kind="refund",
+            local_id=p["refund_id"],
+            charges=(
+                ChargeLink(
+                    charge_id=p["charge_id"],
+                    state=p["state"],
+                    basis=obs["view"],
+                    amount=None,
+                ),
+            ),
+        )
+
+    if oid == "obs-13-amount-correction":
+        return PaymentEventsObservation(
+            **_env(obs),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id=p["refund_id"],
+                    status="completed",
+                    amount=_sm(p["corrected_amount"]),
+                    explicit_correction=True,
+                ),
+            ),
+        )
+
+    # --- Case 14: Restoration ---
+    if oid == "obs-14-order":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date="2026-03-17"),
+            orders=(
+                ObservedOrderInput(
+                    local_id=p["order_id"],
+                    source_id="111-0000014-0000014",
+                    placed="2026-03-17",
+                    status="shipped",
+                    currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="Desk Clock",
+                            quantity=1,
+                            unit_price=_m(p["grand_total"]),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(p["grand_total"]),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-14-charge-linked":
+        return PaymentEventsObservation(
+            **_env(obs, event_date=p["date"]),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id=p["charge_id"],
+                    status=p["status"],
+                    date=p["date"],
+                    amount=_sm(p["amount"], p["currency"]),
+                    tender=_tender(p["tender"]),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_id=p["order_id"],
+                                state=p["state"],
+                                basis=obs["view"],
+                                amount=None,
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+
+    if oid == "obs-14-sparse-preserves-link":
+        return SparseSummaryObservation(
+            **_env(obs),
+            payment=ObservedPaymentSummaryInput(
+                target_kind="charge",
+                local_id=p["charge_id"],
+                amount=_sm(p["amount"]),
+            ),
+        )
+
+    if oid == "obs-14-explicit-withdraw":
+        return LinkCorrectionObservation(
+            **_env(obs),
+            target_kind="charge",
+            local_id=p["charge_id"],
+            orders=(),
+        )
+
+    if oid == "obs-14-tombstone":
+        return EntityRetractionObservation(
+            **_env(obs),
+            target_kind="charge",
+            local_id=p["charge_id"],
+        )
+
+    if oid == "obs-14-restore":
+        return EntityRestorationObservation(
+            **_env(obs, event_date=p["date"]),
+            target_kind="charge",
+            local_id=p["charge_id"],
+            transaction=ObservedTransactionInput(
+                local_id=p["charge_id"],
+                status=p["status"],
+                date=p["date"],
+                amount=_sm(p["amount"], p["currency"]),
+                tender=_tender(p["tender"]),
+                links=ObservedTransactionLinksInput(
+                    orders=(
+                        OrderLinkInput(
+                            order_id=p["order_id"],
+                            state=p["state"],
+                            basis=obs["view"],
+                            amount=None,
+                        ),
+                    )
+                ),
+                explicit_correction=True,
+            ),
+        )
+
+    # --- Case 15: Empty replacement stream ---
+    if oid == "obs-15-init-empty-replacement":
+        return EmptyStoreInitObservation(
+            **_env(obs),
+            replaced_store_id=p["replaced_store_id"],
+        )
+
+    if oid == "obs-15-independent-receipts-order":
+        return OrderSnapshotObservation(
+            **_env(obs, event_date=p["placed"]),
+            orders=(
+                ObservedOrderInput(
+                    local_id=obs["scope"],
+                    placed=p["placed"],
+                    status=p["status"],
+                    currency="USD",
+                    merchant=Merchant(name="City Bookshop"),
+                    lines=(
+                        ObservedOrderLineInput(
+                            id="l1",
+                            title="Hardcover Novel",
+                            quantity=1,
+                            unit_price=_m(p["total"]),
+                        ),
+                    ),
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Total",
+                            value=_m(p["total"]),
+                            scope="order",
+                            basis="before_tenders",
+                        ),
+                    ),
+                    lines_coverage="complete",
+                ),
+            ),
+        )
+
+    if oid == "obs-15-independent-receipts-charge":
+        txs = tuple(
+            ObservedTransactionInput(
+                status=row["status"],
+                date=row["date"],
+                amount=_sm(row["amount"]),
+                tender=TenderHint(type="card", network="Mastercard", last4="9555"),
+                links=ObservedTransactionLinksInput(
+                    orders=(
+                        OrderLinkInput(
+                            order_id=obs["scope"],
+                            state="confirmed",
+                            basis=obs["view"],
+                            amount=None,
+                        ),
+                    )
+                ),
+            )
+            for row in p["transactions"]
+        )
+        return PaymentEventsObservation(**_env(obs), transactions=txs)
+
+    raise AssertionError(f"Unhandled fixture observation {case_id}/{oid}")
 
 
-def _normalize_optional_null_link_amounts(record: dict[str, Any]) -> dict[str, Any]:
-    """Normalize omitted optional `amount` on link entries to explicit `null` for semantic comparison."""
-    copied = json.loads(json.dumps(record))
-    data = copied.get("data")
-    if isinstance(data, dict) and isinstance(data.get("links"), dict):
-        for section in ("orders", "lines", "delivery_groups", "charges"):
-            entries = data["links"].get(section)
-            if isinstance(entries, list):
-                for entry in entries:
-                    if isinstance(entry, dict) and "amount" not in entry:
-                        entry["amount"] = None
-    return copied
+def _build_observations_for_case(case: FixtureCase) -> list[tuple[dict[str, Any], Any]]:
+    """Build all manual observations strictly from `case.json` without touching expected outputs."""
+    prior_captures: dict[str, Any] = {}
+    return [
+        (obs_def, _build_observation_from_case_json(case.id, obs_def, prior_captures))
+        for obs_def in case.definition["observations"]
+    ]
 
 
 SUITE = load_fixture_suite()
@@ -685,7 +1910,7 @@ def test_normalizer_passes_every_v1_fixture_case_end_to_end(case: FixtureCase) -
         assert val_res.noops == spec["expected_noops"]
         assert list(val_res.unresolved_references) == spec["expected_unresolved_references"]
 
-        # 2. Compare emitted stream-info and every emitted record against expected fixture stream!
+        # 2. Exact byte-level canonical comparison (preserving omitted vs explicit null link amounts!)
         expected_info = parse_json_strict(
             (case.case_dir / spec["stream_info_file"]).read_text(encoding="utf-8")
         ).value
@@ -696,9 +1921,7 @@ def test_normalizer_passes_every_v1_fixture_case_end_to_end(case: FixtureCase) -
         assert emitted_parsed.ok
         assert len(emitted_parsed.records) == len(expected_parsed.records)
         for em_line, exp_line in zip(emitted_parsed.records, expected_parsed.records, strict=True):
-            assert canonical_json(_normalize_optional_null_link_amounts(em_line.record)) == canonical_json(
-                _normalize_optional_null_link_amounts(exp_line.record)
-            ), (
+            assert canonical_json(em_line.record) == canonical_json(exp_line.record), (
                 f"{case.id}/{stream_name} seq {exp_line.record['seq']} mismatch:\n"
                 f"  emitted : {em_line.record}\n"
                 f"  expected: {exp_line.record}"
@@ -767,12 +1990,10 @@ def test_normalizer_passes_every_v1_fixture_case_end_to_end(case: FixtureCase) -
     assert case.expected_snapshots is not None
     for sname, snap_stream in case.expected_snapshots["streams"].items():
         expected_active_by_key = {
-            f"{rec['kind']}:{rec['id']}": _normalize_optional_null_link_amounts(rec)
-            for rec in snap_stream["active"]
+            f"{rec['kind']}:{rec['id']}": rec for rec in snap_stream["active"]
         }
         actual_active_by_key = {
-            f"{k[0]}:{k[1]}": _normalize_optional_null_link_amounts(rec)
-            for k, rec in active_by_stream[sname].items()
+            f"{k[0]}:{k[1]}": rec for k, rec in active_by_stream[sname].items()
         }
         assert canonical_json(actual_active_by_key) == canonical_json(expected_active_by_key), (
             f"{case.id}/{sname}: active snapshots mismatch"

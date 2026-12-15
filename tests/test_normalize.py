@@ -7,11 +7,13 @@ from decimal import Decimal
 import json
 import subprocess
 import sys
+import traceback
 from types import MappingProxyType
 
 import pytest
 
 from amazon_orders.contract import (
+    ContractError,
     canonical_json,
     create_contract_validator,
     parse_json_lines_strict,
@@ -24,9 +26,11 @@ from amazon_orders.normalize import (
     ChargeLink,
     DeliveryGroup,
     DeliveryGroupLineRef,
+    DeliveryGroupLink,
     EmptyStoreInitObservation,
     EntityRestorationObservation,
     EntityRetractionObservation,
+    LineLink,
     LinkCorrectionObservation,
     Merchant,
     MoneyAdjustment,
@@ -51,7 +55,9 @@ from amazon_orders.normalize import (
     StreamSequencer,
     TenderHint,
     format_exact_decimal,
+    format_redacted_pointer,
     parse_observation,
+    redact_contract_errors,
 )
 
 
@@ -1379,3 +1385,727 @@ def test_self_review_regressions_pointers_coverage_provenance_restoration_and_ti
     assert fresher_sum.changes[0].record.data.tender == TenderHint(  # type: ignore[union-attr]
         type="card", network="Visa", last4="4242"
     )
+
+
+def test_round1_input_redaction_bytes_traceback_subclasses_strictbool_and_timestamps() -> None:
+    """Cover Round 1 findings 1, 2, 3, 4, 19, and 21 (bytes, tracebacks, keys, subclasses, StrictBool, UTC bounds)."""
+    suite = load_fixture_suite()
+    canaries = suite.get_case("08-privacy").definition["privacy_canaries"]["forbidden_substrings"]
+
+    # Finding 1: Valid UTF-8 JSON bytes, invalid UTF-8 bytes, and UTF-8 BOM bytes
+    valid_payload = {
+        **_base_meta("obs-bytes-ok", store_id="bytes-store"),
+        "kind": "empty_store_init",
+    }
+    parsed_bytes = parse_observation(json.dumps(valid_payload).encode("utf-8"))
+    assert parsed_bytes.observation_id == "obs-bytes-ok"
+
+    with pytest.raises(NormalizationError) as exc_utf8:
+        parse_observation(b"\xff\xfe\xfd")
+    assert exc_utf8.value.__cause__ is None
+    assert exc_utf8.value.__suppress_context__ is True
+    assert exc_utf8.value.issues[0].code == "invalid_utf8"
+
+    with pytest.raises(NormalizationError) as exc_bom:
+        parse_observation(b"\xef\xbb\xbf" + json.dumps(valid_payload).encode("utf-8"))
+    assert exc_bom.value.__cause__ is None
+    assert exc_bom.value.issues[0].code in ("utf8_bom_forbidden", "utf8_bom")
+
+    # Finding 2: Exception chaining (`__cause__` / `traceback.format_exception`) never leaks canaries
+    chaining_payloads: list[object] = [
+        f'{{"{canaries[4]}": 1, "{canaries[4]}": 2}}',
+        f'{{"broken": "{canaries[0]} {canaries[6]}"',
+        {
+            **_base_meta("obs-chain-1"),
+            "kind": "order_snapshot",
+            "orders": [
+                {
+                    "local_id": "o1",
+                    "status": "shipped",
+                    "currency": canaries[2],
+                }
+            ],
+        },
+    ]
+    for bad in chaining_payloads:
+        with pytest.raises(NormalizationError) as exc_chain:
+            parse_observation(bad)  # type: ignore[arg-type]
+        err = exc_chain.value
+        assert err.__cause__ is None
+        assert err.__suppress_context__ is True
+        tb_text = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+        for canary in canaries:
+            assert canary.lower() not in tb_text.lower(), f"Canary leaked in traceback: {tb_text!r}"
+
+    # Finding 3: Non-string mapping keys rejected; numeric non-array keys masked; superscripts safe
+    with pytest.raises(NormalizationError) as exc_intkey:
+        parse_observation({**_base_meta("obs-intkey"), "kind": "empty_store_init", 4111111111114242: "x"})  # type: ignore[dict-item]
+    assert exc_intkey.value.issues[0].code == "invalid_key"
+    assert "4111111111114242" not in str(exc_intkey.value)
+
+    assert format_redacted_pointer((4111111111114242,)) == "/<redacted_key>"
+    assert format_redacted_pointer(("orders", 0, "currency")) == "/orders/0/currency"
+    assert format_redacted_pointer(("orders", 0, 4111111111114242)) == "/orders/0/<redacted_key>"
+    sup_issues = redact_contract_errors(
+        (ContractError(code="schema_validation_failed", message="bad", details={"instance_path": "/orders/²/currency"}),)
+    )
+    assert sup_issues[0].path == "/orders/<redacted_key>/currency"
+
+    # Finding 4: Preconstructed model_copy bypasses and model subclasses are rejected + descriptive privacy guards
+    valid_obs = OrderSnapshotObservation(
+        **_base_meta("obs-valid-copy"),
+        orders=(ObservedOrderInput(local_id="o1", status="placed", currency="USD"),),
+    )
+    tampered = valid_obs.model_copy(update={"source": "INVALID SOURCE!"})
+    with pytest.raises(NormalizationError) as exc_tampered:
+        parse_observation(tampered)
+    assert exc_tampered.value.issues[0].code == "invalid_namespace"
+
+    class EvilMerchant(Merchant):
+        shipping_address: str = canaries[0]
+
+    evil_obs = OrderSnapshotObservation(
+        **_base_meta("obs-evil-sub"),
+        orders=(
+            ObservedOrderInput(
+                local_id="o1",
+                status="placed",
+                currency="USD",
+                merchant=EvilMerchant(name="Legit Shop"),
+            ),
+        ),
+    )
+    with pytest.raises(NormalizationError) as exc_sub:
+        NormalizationEngine().ingest(evil_obs)
+    assert exc_sub.value.issues[0].code == "disallowed_field"
+    assert canaries[0] not in str(exc_sub.value)
+
+    # Descriptive fields reject PANs, session cookies, and raw HTML while allowing valid order IDs and GTINs
+    for bad_desc in (canaries[1], canaries[2], canaries[3], canaries[6]):
+        with pytest.raises(NormalizationError) as exc_priv:
+            parse_observation(
+                {
+                    **_base_meta("obs-priv-desc"),
+                    "kind": "order_snapshot",
+                    "orders": [
+                        {
+                            "local_id": "o1",
+                            "status": "placed",
+                            "currency": "USD",
+                            "merchant": {"name": bad_desc},
+                        }
+                    ],
+                }
+            )
+        assert exc_priv.value.issues[0].code == "disallowed_sensitive_content"
+        assert bad_desc not in str(exc_priv.value)
+
+    # Valid Amazon order source_id (17 digits 3-7-7) and 14-digit GTIN stay allowed
+    ok_ids = parse_observation(
+        {
+            **_base_meta("obs-ok-gtin"),
+            "kind": "order_snapshot",
+            "orders": [
+                {
+                    "local_id": "o1",
+                    "source_id": "111-0000008-0000008",
+                    "status": "placed",
+                    "currency": "USD",
+                    "lines": [
+                        {
+                            "id": "l1",
+                            "title": "Sample Notebook",
+                            "quantity": 1,
+                            "product_ids": [{"namespace": "gtin", "value": "00012345678905"}],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    assert ok_ids.kind == "order_snapshot"
+
+    # Finding 19: StrictBool rejects string/int booleans
+    with pytest.raises(NormalizationError) as exc_bool1:
+        parse_observation(
+            {
+                **_base_meta("obs-lax-bool-1"),
+                "kind": "order_snapshot",
+                "orders": [
+                    {
+                        "local_id": "o1",
+                        "status": "placed",
+                        "currency": "USD",
+                        "explicit_correction": "true",
+                    }
+                ],
+            }
+        )
+    assert exc_bool1.value.issues[0].code == "invalid_boolean"
+
+    with pytest.raises(NormalizationError) as exc_bool2:
+        parse_observation(
+            {
+                **_base_meta("obs-lax-bool-2"),
+                "kind": "order_snapshot",
+                "orders": [
+                    {
+                        "local_id": "o1",
+                        "status": "placed",
+                        "currency": "USD",
+                        "extensions": {"amazon": {"subscribe_and_save": 1}},
+                    }
+                ],
+            }
+        )
+    assert exc_bool2.value.issues[0].code == "invalid_boolean"
+
+    # Finding 21: UTC boundary leap-second 9999-12-31T23:59:60Z and datetime.min offset overflow
+    obs_max_leap = parse_observation(
+        {
+            **_base_meta("obs-max-leap", observed_at="9999-12-31T23:59:60Z"),
+            "kind": "empty_store_init",
+        }
+    )
+    assert obs_max_leap.observed_at == "9999-12-31T23:59:60Z"
+
+    with pytest.raises(NormalizationError) as exc_ovf:
+        parse_observation(
+            {
+                **_base_meta(
+                    "obs-min-ovf",
+                    observed_at=dt.datetime.min.replace(tzinfo=dt.timezone(dt.timedelta(hours=2))),  # type: ignore[arg-type]
+                ),
+                "kind": "empty_store_init",
+            }
+        )
+    assert exc_ovf.value.issues[0].code == "invalid_timestamp"
+
+
+def test_round1_engine_merges_provenance_lifecycle_replays_continuity_and_atomicity() -> None:
+    """Cover Round 1 findings 5-18 and 20 in NormalizationEngine and StreamSequencer."""
+    # Finding 5: Bidirectional forward-reference reservations
+    eng5 = NormalizationEngine()
+    eng5.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-f5-1", view="related_transactions", scope="tx-1"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c1",
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-10.00"), currency="USD"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_source_id="SRC-A", state="confirmed", basis="related_transactions"
+                            ),
+                            OrderLinkInput(
+                                order_id="o_custom",
+                                order_source_id="SRC-C",
+                                state="confirmed",
+                                basis="related_transactions",
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+    )
+    # o1 was reserved for SRC-A -> claiming o1 with SRC-B or no source_id fails!
+    with pytest.raises(NormalizationError) as exc_f5a:
+        eng5.ingest(
+            OrderSnapshotObservation(
+                **_base_meta("obs-f5-bad-b"),
+                orders=(ObservedOrderInput(local_id="o1", source_id="SRC-B", status="placed", currency="USD"),),
+            )
+        )
+    assert exc_f5a.value.issues[0].code == "ambiguous_entity_identity"
+    with pytest.raises(NormalizationError) as exc_f5b:
+        eng5.ingest(
+            OrderSnapshotObservation(
+                **_base_meta("obs-f5-bad-none"),
+                orders=(ObservedOrderInput(local_id="o1", status="placed", currency="USD"),),
+            )
+        )
+    assert exc_f5b.value.issues[0].code == "ambiguous_entity_identity"
+    # SRC-C resolves cleanly to reserved local_id "o_custom"
+    out_c = eng5.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-f5-ok-c"),
+            orders=(ObservedOrderInput(source_id="SRC-C", status="placed", currency="USD"),),
+        )
+    )
+    assert out_c.changes[0].record.id == "o_custom"
+
+    # Finding 6: Non-corrective payment updates preserve confirmed links & observed amounts
+    eng6 = NormalizationEngine()
+    eng6.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-f6-1", observed_at="2026-01-10T10:00:00Z", replay_id="cap-6-1"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c1",
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-30.00"), currency="USD"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_id="o1",
+                                state="confirmed",
+                                basis="invoice",
+                                amount=MoneyMagnitude(amount=Decimal("12.00"), currency="USD"),
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+    )
+    out_f6 = eng6.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-f6-2", observed_at="2026-01-11T10:00:00Z", replay_id="cap-6-2"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c1",
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-30.00"), currency="USD"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(order_id="o1", state="candidate", basis="heuristic", amount=None),
+                        )
+                    ),
+                ),
+            ),
+        )
+    )
+    assert out_f6.effect == "noop"
+    c1_snap = eng6.current_snapshot("amazon", "test-store", "charge", "c1")
+    assert c1_snap is not None
+    assert c1_snap.data.links.orders[0].state == "confirmed"  # type: ignore[union-attr,index]
+    assert c1_snap.data.links.orders[0].amount == MoneyMagnitude(amount=Decimal("12.00"), currency="USD")  # type: ignore[union-attr,index]
+
+    # Finding 7: Partial/different-scope section merges + explicit_correction cross-section pruning
+    eng7 = NormalizationEngine()
+    eng7.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-f7-1", observed_at="2026-01-10T10:00:00Z", completeness="partial", replay_id="cap-7-1"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    status="placed",
+                    currency="USD",
+                    lines=(ObservedOrderLineInput(id="l1", title="Item 1", quantity=1),),
+                    delivery_groups=(
+                        DeliveryGroup(id="dg1", status="shipped", lines=(DeliveryGroupLineRef(line_id="l1", quantity=1),)),
+                    ),
+                    adjustments=(
+                        OrderAdjustment(type="tax", amount=MoneyAdjustment(amount=Decimal("1.00"), currency="USD"), line_id="l1"),
+                    ),
+                    lines_coverage="partial",
+                    delivery_groups_coverage="partial",
+                    adjustments_coverage="partial",
+                ),
+            ),
+        )
+    )
+    out_f7_merge = eng7.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-f7-2", observed_at="2026-01-11T10:00:00Z", completeness="partial", replay_id="cap-7-2"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    lines=(ObservedOrderLineInput(id="l2", title="Item 2", quantity=1),),
+                    delivery_groups=(
+                        DeliveryGroup(id="dg2", status="delivered", lines=(DeliveryGroupLineRef(line_id="l2", quantity=1),)),
+                    ),
+                    adjustments=(
+                        OrderAdjustment(type="tax", amount=MoneyAdjustment(amount=Decimal("2.00"), currency="USD"), line_id="l2"),
+                    ),
+                    lines_coverage="partial",
+                    delivery_groups_coverage="partial",
+                    adjustments_coverage="partial",
+                ),
+            ),
+        )
+    )
+    assert out_f7_merge.effect == "emit"
+    merged_order = out_f7_merge.changes[0].record.data
+    assert [ln.id for ln in merged_order.lines] == ["l1", "l2"]  # type: ignore[union-attr]
+    assert [dg.id for dg in merged_order.delivery_groups] == ["dg1", "dg2"]  # type: ignore[union-attr]
+    assert len(merged_order.adjustments) == 2  # type: ignore[union-attr]
+
+    # explicit_correction removing l2 prunes dangling l2 refs from unmodified delivery_groups & adjustments
+    out_f7_prune = eng7.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-f7-3", observed_at="2026-01-12T10:00:00Z", replay_id="cap-7-3"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    lines=(ObservedOrderLineInput(id="l1", title="Item 1", quantity=1),),
+                    lines_coverage="complete",
+                    explicit_correction=True,
+                ),
+            ),
+        )
+    )
+    assert out_f7_prune.effect == "emit"
+    assert any(f.reason == "pruned_dependent_references" for f in out_f7_prune.review_flags)
+    assert [ln.id for ln in out_f7_prune.changes[0].record.data.lines] == ["l1"]  # type: ignore[union-attr]
+    assert len(out_f7_prune.changes[0].record.data.adjustments) == 1  # type: ignore[union-attr]
+
+    # Finding 8: Semantic no-ops commit fresher provenance & line_source_id_map
+    eng8 = NormalizationEngine()
+    eng8.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-f8-1", observed_at="2026-01-10T10:00:00Z", replay_id="cap-8-1"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    status="placed",
+                    currency="USD",
+                    lines=(ObservedOrderLineInput(id="l1", title="Widget", quantity=1),),
+                ),
+            ),
+        )
+    )
+    noop_refresh = eng8.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-f8-2", observed_at="2026-01-12T10:00:00Z", replay_id="cap-8-2"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    status="placed",
+                    lines=(ObservedOrderLineInput(id="l1", source_id="LINE-SRC-1", title="Widget", quantity=1),),
+                ),
+            ),
+        )
+    )
+    assert noop_refresh.effect == "noop"
+    # Public observed_at stays T1, but status_prov is T3 so T2 stale status is ignored!
+    stale_mid = eng8.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-f8-3", observed_at="2026-01-11T10:00:00Z", replay_id="cap-8-3"),
+            orders=(ObservedOrderInput(local_id="o1", status="shipped"),),
+        )
+    )
+    assert stale_mid.effect == "noop"
+    # And LINE-SRC-1 committed during noop resolves directly to l1!
+    by_line_src = eng8.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-f8-4", observed_at="2026-01-13T10:00:00Z", replay_id="cap-8-4"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    lines=(ObservedOrderLineInput(source_id="LINE-SRC-1", title="Widget Updated", quantity=1),),
+                ),
+            ),
+        )
+    )
+    assert by_line_src.effect == "emit"
+    assert by_line_src.changes[0].record.data.lines[0].id == "l1"  # type: ignore[union-attr,index]
+    assert by_line_src.changes[0].record.data.lines[0].title == "Widget Updated"  # type: ignore[union-attr,index]
+
+    # Finding 9 & 16 & 17: Independent per-field payment provenance, sparse source_id enrichment, event_date updates
+    eng9 = NormalizationEngine()
+    eng9.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-f9-1", observed_at="2026-01-10T10:00:00Z", event_date=None, replay_id="cap-9-1"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c1",
+                    status="pending",
+                    amount=SignedMoneyInput(amount=Decimal("-15.00"), currency="USD"),
+                ),
+            ),
+        )
+    )
+    # T3 sparse summary updates ONLY tender + enriches source_id
+    out_sum = eng9.ingest(
+        SparseSummaryObservation(
+            **_base_meta("obs-f9-2", observed_at="2026-01-12T10:00:00Z", event_date=None, completeness="partial", replay_id="cap-9-2"),
+            payment=ObservedPaymentSummaryInput(
+                target_kind="charge",
+                local_id="c1",
+                source_id="TX-ENRICHED-9",
+                tender=TenderHint(type="card", network="Visa", last4="9999"),
+            ),
+        )
+    )
+    assert out_sum.effect == "emit"
+    assert out_sum.changes[0].record.source_id == "TX-ENRICHED-9"
+    # T2 capture (older than T3 tender!) updates status & fills date via envelope event_date using ONLY source_id!
+    out_mid = eng9.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-f9-3", observed_at="2026-01-11T10:00:00Z", event_date="2026-01-11", replay_id="cap-9-3"),
+            transactions=(
+                ObservedTransactionInput(
+                    source_id="TX-ENRICHED-9",
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-15.00"), currency="USD"),
+                ),
+            ),
+        )
+    )
+    assert out_mid.effect == "emit"
+    assert out_mid.changes[0].record.id == "c1"
+    assert out_mid.changes[0].record.data.status == "completed"  # type: ignore[union-attr]
+    assert out_mid.changes[0].record.data.date == "2026-01-11"  # type: ignore[union-attr]
+    assert out_mid.changes[0].record.data.tender == TenderHint(type="card", network="Visa", last4="9999")  # type: ignore[union-attr]
+
+    # Finding 10 & 20: Historical lifecycle replays are safe no-ops + identical post-restoration snapshot is noop
+    eng10 = NormalizationEngine()
+    tx_init = PaymentEventsObservation(
+        **_base_meta("obs-f10-1", observed_at="2026-01-10T10:00:00Z", replay_id="cap-10-init"),
+        transactions=(
+            ObservedTransactionInput(
+                local_id="c1",
+                source_id="TX-OLD",
+                status="completed",
+                date="2026-01-10",
+                amount=SignedMoneyInput(amount=Decimal("-25.00"), currency="USD"),
+            ),
+        ),
+    )
+    ret_obs = EntityRetractionObservation(
+        **_base_meta("obs-f10-2", observed_at="2026-01-11T10:00:00Z", replay_id="cap-10-ret"),
+        target_kind="charge",
+        local_id="c1",
+    )
+    res_obs = EntityRestorationObservation(
+        **_base_meta("obs-f10-3", observed_at="2026-01-12T10:00:00Z", replay_id="cap-10-res"),
+        target_kind="charge",
+        local_id="c1",
+        transaction=ObservedTransactionInput(
+            local_id="c1",
+            source_id="TX-NEW",
+            status="completed",
+            date="2026-01-10",
+            amount=SignedMoneyInput(amount=Decimal("-25.00"), currency="USD"),
+        ),
+    )
+    assert eng10.ingest(tx_init).effect == "emit"
+    assert eng10.ingest(ret_obs).effect == "emit"
+    assert eng10.ingest(res_obs).effect == "emit"
+    # Replaying historical retraction MUST NOT undo restoration; replaying TX-OLD MUST NOT mint duplicate!
+    assert eng10.ingest(ret_obs).effect == "noop"
+    assert eng10.ingest(tx_init).effect == "noop"
+    assert eng10.ingest(res_obs).effect == "noop"
+    assert list(eng10.active_snapshots("amazon", "test-store").keys()) == [("charge", "c1")]
+    # Finding 20: Identical post-restoration snapshot emits noop (not rev 4)
+    post_res_same = eng10.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-f10-same", observed_at="2026-01-13T10:00:00Z", replay_id="cap-10-same"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c1",
+                    source_id="TX-NEW",
+                    status="completed",
+                    date="2026-01-10",
+                    amount=SignedMoneyInput(amount=Decimal("-25.00"), currency="USD"),
+                ),
+            ),
+        )
+    )
+    assert post_res_same.effect == "noop"
+    # Retract c1 again and verify historical link_correction <= retracted_at is noop while newer raises!
+    eng10.ingest(
+        EntityRetractionObservation(
+            **_base_meta("obs-f10-ret2", observed_at="2026-01-15T10:00:00Z", replay_id="cap-10-ret2"),
+            target_kind="charge",
+            local_id="c1",
+        )
+    )
+    stale_lc = eng10.ingest(
+        LinkCorrectionObservation(
+            **_base_meta("obs-f10-lc-old", observed_at="2026-01-14T10:00:00Z", replay_id="cap-10-lc-old"),
+            target_kind="charge",
+            local_id="c1",
+            orders=(),
+        )
+    )
+    assert stale_lc.effect == "noop"
+    with pytest.raises(NormalizationError) as exc_lc_new:
+        eng10.ingest(
+            LinkCorrectionObservation(
+                **_base_meta("obs-f10-lc-new", observed_at="2026-01-16T10:00:00Z", replay_id="cap-10-lc-new"),
+                target_kind="charge",
+                local_id="c1",
+                orders=(),
+            )
+        )
+    assert exc_lc_new.value.issues[0].code == "entity_retracted"
+
+    # Finding 11: Ambiguity detection via links.lines and links.delivery_groups across scopes
+    eng11 = NormalizationEngine()
+    eng11.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-f11-1", scope="scope-A", replay_id="cap-11-1"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c1",
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-10.00"), currency="USD"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(OrderLinkInput(order_id="o1", state="confirmed", basis="tx"),)
+                    ),
+                ),
+            ),
+        )
+    )
+    amb_line = eng11.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-f11-2", scope="scope-B", replay_id="cap-11-2"),
+            transactions=(
+                ObservedTransactionInput(
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-10.00"), currency="USD"),
+                    links=ObservedTransactionLinksInput(
+                        lines=(LineLink(order_id="o1", line_id="l1", state="confirmed", basis="tx"),)
+                    ),
+                ),
+            ),
+        )
+    )
+    assert amb_line.effect == "unresolved"
+    assert amb_line.unresolved[0].candidate_entity_ids == ("c1",)
+    amb_dg = eng11.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-f11-3", scope="scope-C", replay_id="cap-11-3"),
+            transactions=(
+                ObservedTransactionInput(
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-10.00"), currency="USD"),
+                    links=ObservedTransactionLinksInput(
+                        delivery_groups=(
+                            DeliveryGroupLink(order_id="o1", delivery_group_id="dg1", state="confirmed", basis="tx"),
+                        )
+                    ),
+                ),
+            ),
+        )
+    )
+    assert amb_dg.effect == "unresolved"
+    assert amb_dg.unresolved[0].candidate_entity_ids == ("c1",)
+
+    # Finding 12 & 13 & 18: Reserve explicit IDs before minting, bidirectional line IDs + restoration, Decimal scale
+    eng12 = NormalizationEngine()
+    out_resv = eng12.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-f12-1", observed_at="2026-01-10T10:00:00Z", replay_id="cap-12-1"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    status="placed",
+                    currency="USD",
+                    lines=(
+                        ObservedOrderLineInput(title="Anon First", quantity=1, unit_price=MoneyMagnitude(amount="1.0", currency="USD")),
+                        ObservedOrderLineInput(id="l1", source_id="LS-1", title="Explicit l1", quantity=1),
+                    ),
+                ),
+            ),
+        )
+    )
+    assert [ln.id for ln in out_resv.changes[0].record.data.lines] == ["l2", "l1"]  # type: ignore[union-attr]
+
+    # Finding 12 for payments: anonymous row 0 skips explicit c1 appearing at row 1
+    out_pay_resv = eng12.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-f12-pay", scope="pay-resv", replay_id="cap-12-pay"),
+            transactions=(
+                ObservedTransactionInput(status="completed", amount=SignedMoneyInput(amount=Decimal("-5.00"), currency="USD")),
+                ObservedTransactionInput(local_id="c1", status="completed", amount=SignedMoneyInput(amount=Decimal("-10.00"), currency="USD")),
+            ),
+        )
+    )
+    assert [ch.record.id for ch in out_pay_resv.changes] == ["c2", "c1"]
+
+    # Finding 18: Decimal scale correction "1.0" -> "1.00" emits a revision!
+    out_scale = eng12.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-f18-scale", observed_at="2026-01-10T10:00:00Z", replay_id="cap-12-scale"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    lines=(
+                        ObservedOrderLineInput(id="l2", title="Anon First", quantity=1, unit_price=MoneyMagnitude(amount="1.00", currency="USD")),
+                        ObservedOrderLineInput(id="l1", source_id="LS-1", title="Explicit l1", quantity=1),
+                    ),
+                ),
+            ),
+        )
+    )
+    assert out_scale.effect == "emit"
+    assert out_scale.changes[0].record.with_seq(1).to_public_dict()["data"]["lines"][0]["unit_price"]["amount"] == "1.00"
+
+    # Finding 13: Bidirectional line identity conflict + restoration preserves line maps
+    with pytest.raises(NormalizationError) as exc_line_conf:
+        eng12.ingest(
+            OrderSnapshotObservation(
+                **_base_meta("obs-f13-conf", observed_at="2026-01-11T10:00:00Z", replay_id="cap-13-conf"),
+                orders=(
+                    ObservedOrderInput(
+                        local_id="o1",
+                        lines=(ObservedOrderLineInput(id="l1", source_id="LS-CONFLICT", title="X", quantity=1),),
+                    ),
+                ),
+            )
+        )
+    assert exc_line_conf.value.issues[0].code == "ambiguous_entity_identity"
+
+    eng12.ingest(
+        EntityRetractionObservation(
+            **_base_meta("obs-f13-ret", observed_at="2026-01-12T10:00:00Z", replay_id="cap-13-ret"),
+            target_kind="order",
+            local_id="o1",
+        )
+    )
+    eng12.ingest(
+        EntityRestorationObservation(
+            **_base_meta("obs-f13-res", observed_at="2026-01-13T10:00:00Z", replay_id="cap-13-res"),
+            target_kind="order",
+            local_id="o1",
+            order=ObservedOrderInput(
+                local_id="o1",
+                status="placed",
+                currency="USD",
+                lines=(ObservedOrderLineInput(source_id="LS-1", title="Restored l1", quantity=1),),
+            ),
+        )
+    )
+    restored_o1 = eng12.current_snapshot("amazon", "test-store", "order", "o1")
+    assert restored_o1 is not None
+    assert restored_o1.data.lines[0].id == "l1"  # type: ignore[union-attr,index]
+
+    # Finding 14: ingest_batch is atomic across multiple streams
+    eng14 = NormalizationEngine()
+    with pytest.raises(NormalizationError):
+        eng14.ingest_batch(
+            [
+                OrderSnapshotObservation(
+                    **_base_meta("obs-b1", store_id="store-a"),
+                    orders=(ObservedOrderInput(local_id="o1", status="placed", currency="USD"),),
+                ),
+                OrderSnapshotObservation(
+                    **_base_meta("obs-b2", store_id="store-b"),
+                    orders=(ObservedOrderInput(local_id="o1", status="placed", currency="USD"),),
+                ),
+                {"kind": "order_snapshot", "bad": "fail"},
+            ]
+        )
+    assert eng14.registered_stores() == ()
+
+    # Finding 15: StreamSequencer rejects duplicate/non-monotonic revisions atomically
+    seq = StreamSequencer()
+    out_s1 = eng14.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-seq-1", store_id="seq-store"),
+            orders=(ObservedOrderInput(local_id="o1", status="placed", currency="USD"),),
+        )
+    )
+    batch1 = seq.sequence("amazon", "seq-store", out_s1.changes)
+    assert batch1.stream_info.high_water == 1
+    with pytest.raises(NormalizationError) as exc_seq:
+        seq.sequence("amazon", "seq-store", out_s1.changes)
+    assert exc_seq.value.issues[0].code == "non_monotonic_revision"
+    assert seq.stream_info("amazon", "seq-store").high_water == 1
+    assert len(seq.records("amazon", "seq-store")) == 1

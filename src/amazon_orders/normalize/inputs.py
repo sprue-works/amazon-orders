@@ -12,6 +12,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     TypeAdapter,
     ValidationError,
     field_serializer,
@@ -38,16 +39,19 @@ from .errors import (
 )
 from .types import (
     AllowedExtensions,
+    AmazonExtension,
     ChargeLink,
     CoverageState,
     CurrencyCode,
     DeliveryGroup,
+    DeliveryGroupLineRef,
     DeliveryGroupLink,
     EntityKind,
     EventDate,
     LineLink,
     LinkState,
     Merchant,
+    MoneyAdjustment,
     MoneyCredit,
     MoneyDebit,
     MoneyMagnitude,
@@ -58,6 +62,7 @@ from .types import (
     PlannedTender,
     PositiveSafeInt,
     ProductId,
+    SafeDescriptiveStr,
     SourceNamespace,
     TenderHint,
     TransactionStatus,
@@ -86,8 +91,8 @@ def _parse_signed_nonzero_decimal(value: Any) -> Decimal:
             raise PydanticCustomError("invalid_decimal", "Invalid decimal")
         try:
             dec = _validate_decimal_bounds(Decimal(value))
-        except InvalidOperation as exc:
-            raise PydanticCustomError("invalid_decimal", "Invalid decimal") from exc
+        except InvalidOperation:
+            raise PydanticCustomError("invalid_decimal", "Invalid decimal") from None
     else:
         raise PydanticCustomError("invalid_decimal", "Invalid decimal")
     if dec == 0:
@@ -124,7 +129,7 @@ class ObservedOrderLineInput(_StrictInputModel):
     id: NonEmptyStr | None = None
     source_id: NonEmptyStr | None = None
     capture_row_index: NonNegativeSafeInt | None = None
-    title: NonEmptyStr | None = None
+    title: SafeDescriptiveStr | None = None
     quantity: PositiveSafeInt | None = None
     cancelled_quantity: NonNegativeSafeInt | None = None
     unit_price: MoneyMagnitude | None = None
@@ -148,7 +153,7 @@ class ObservedOrderInput(_StrictInputModel):
     local_id: NonEmptyStr | None = None
     source_id: NonEmptyStr | None = None
     placed: EventDate | None = None
-    status: NonEmptyStr | None = None
+    status: SafeDescriptiveStr | None = None
     currency: CurrencyCode | None = None
     merchant: Merchant | None = None
     lines: tuple[ObservedOrderLineInput, ...] | None = None
@@ -162,9 +167,9 @@ class ObservedOrderInput(_StrictInputModel):
     totals_coverage: CoverageState | None = None
     planned_tenders_coverage: CoverageState | None = None
     payments_coverage: CoverageState | None = None
-    section_scope: NonEmptyStr | None = None
+    section_scope: SafeDescriptiveStr | None = None
     extensions: AllowedExtensions | None = None
-    explicit_correction: bool = False
+    explicit_correction: StrictBool = False
 
     @model_validator(mode="after")
     def _validate_identity_and_coverage(self) -> ObservedOrderInput:
@@ -202,7 +207,7 @@ class OrderLinkInput(_StrictInputModel):
     order_id: NonEmptyStr | None = None
     order_source_id: NonEmptyStr | None = None
     state: LinkState
-    basis: NonEmptyStr
+    basis: SafeDescriptiveStr
     amount: MoneyMagnitude | None = None
 
     @model_validator(mode="after")
@@ -234,7 +239,7 @@ class ObservedTransactionInput(_StrictInputModel):
     tender: TenderHint | None = None
     links: ObservedTransactionLinksInput | None = None
     extensions: AllowedExtensions | None = None
-    explicit_correction: bool = False
+    explicit_correction: StrictBool = False
 
     @property
     def resolved_kind(self) -> Literal["charge", "refund"]:
@@ -287,11 +292,11 @@ class ObservationBase(_StrictInputModel):
     observation_id: NonEmptyStr
     source: SourceNamespace
     store_id: NonEmptyStr
-    view: NonEmptyStr
-    scope: NonEmptyStr
+    view: SafeDescriptiveStr
+    scope: SafeDescriptiveStr
     observed_at: UTCDateTime
     event_date: EventDate | None = None
-    parser_version: NonEmptyStr
+    parser_version: SafeDescriptiveStr
     replay_id: NonEmptyStr
     completeness: CoverageState
 
@@ -342,8 +347,8 @@ class ReturnStatusObservation(ObservationBase):
     kind: Literal["return_status"] = "return_status"
     order_local_id: NonEmptyStr | None = None
     order_source_id: NonEmptyStr | None = None
-    resolution: NonEmptyStr
-    has_refund_status_link: bool = False
+    resolution: SafeDescriptiveStr
+    has_refund_status_link: StrictBool = False
     visible_credit_rows: tuple[ObservedTransactionInput, ...] = ()
 
     @model_validator(mode="after")
@@ -376,7 +381,7 @@ class LinkCorrectionObservation(ObservationBase):
     lines: tuple[LineLink, ...] | None = None
     delivery_groups: tuple[DeliveryGroupLink, ...] | None = None
     charges: tuple[ChargeLink, ...] | None = None
-    update_view: bool = True
+    update_view: StrictBool = True
 
     @model_validator(mode="after")
     def _validate_correction(self) -> LinkCorrectionObservation:
@@ -394,7 +399,7 @@ class EntityRetractionObservation(ObservationBase):
     target_kind: EntityKind
     local_id: NonEmptyStr | None = None
     source_id: NonEmptyStr | None = None
-    reason: NonEmptyStr | None = None
+    reason: SafeDescriptiveStr | None = None
 
     @model_validator(mode="after")
     def _validate_identity(self) -> EntityRetractionObservation:
@@ -461,9 +466,111 @@ ManualObservation = Annotated[
 
 _OBSERVATION_ADAPTER: TypeAdapter[ManualObservation] = TypeAdapter(ManualObservation)
 
+# Exact allowlist of concrete Pydantic model classes permitted inside structured inputs.
+# Subclasses (e.g. a Merchant subclass carrying extra private attributes) are rejected so
+# extra fields can never bypass extra="forbid" or leak via model_dump().
+_EXACT_ALLOWED_MODELS: frozenset[type[BaseModel]] = frozenset(
+    {
+        AllowedExtensions,
+        AmazonExtension,
+        ChargeLink,
+        DeliveryGroup,
+        DeliveryGroupLineRef,
+        DeliveryGroupLink,
+        EmptyStoreInitObservation,
+        EntityRestorationObservation,
+        EntityRetractionObservation,
+        LineLink,
+        LinkCorrectionObservation,
+        Merchant,
+        MoneyAdjustment,
+        MoneyCredit,
+        MoneyDebit,
+        MoneyMagnitude,
+        ObservedOrderInput,
+        ObservedOrderLineInput,
+        ObservedPaymentSummaryInput,
+        ObservedTransactionInput,
+        ObservedTransactionLinksInput,
+        OrderAdjustment,
+        OrderLinkInput,
+        OrderSnapshotObservation,
+        OrderTotal,
+        PaymentEventsObservation,
+        PlannedTender,
+        ProductId,
+        ReturnStatusObservation,
+        SignedMoneyInput,
+        SparseSummaryObservation,
+        TenderHint,
+    }
+)
+
+
+def _extract_strict_input(root: Any) -> Any:
+    """Convert strict input models/mappings into fresh plain containers while enforcing limits.
+
+    - Rejects non-string mapping keys (prevents integer/arbitrary keys leaking into pointers).
+    - Rejects subclasses of allowlisted models and models with populated __pydantic_extra__.
+    - Preserves exact model_fields_set so omitted vs explicit-null semantics stay intact during
+      full revalidation (blocking unvalidated model_copy(update=...) bypasses).
+    """
+    nodes = 0
+
+    def _walk(val: Any, depth: int) -> Any:
+        nonlocal nodes
+        nodes += 1
+        if nodes > MAX_JSON_NODES:
+            raise single_issue_error("node_limit_exceeded")
+        if isinstance(val, BaseModel):
+            if depth + 1 > MAX_JSON_DEPTH:
+                raise single_issue_error("nesting_depth_exceeded")
+            if type(val) not in _EXACT_ALLOWED_MODELS:
+                raise single_issue_error("disallowed_field")
+            if getattr(val, "model_extra", None):
+                raise single_issue_error("disallowed_field")
+            declared = type(val).model_fields
+            # Reject any dynamically attached private/extra attributes via __dict__ inspection.
+            extra_attrs = set(val.__dict__.keys()) - set(declared.keys())
+            if extra_attrs:
+                raise single_issue_error("disallowed_field")
+            out: dict[str, Any] = {}
+            fields_to_copy = set(val.model_fields_set)
+            if isinstance(val, ObservationBase):
+                fields_to_copy.add("kind")
+            for fname in fields_to_copy:
+                if fname not in declared:
+                    raise single_issue_error("disallowed_field")
+                out[fname] = _walk(getattr(val, fname), depth + 1)
+            return out
+        if isinstance(val, Mapping):
+            if depth + 1 > MAX_JSON_DEPTH:
+                raise single_issue_error("nesting_depth_exceeded")
+            out_map: dict[str, Any] = {}
+            for k, v in val.items():
+                if not isinstance(k, str):
+                    raise single_issue_error("invalid_key")
+                if _contains_surrogate(k):
+                    raise single_issue_error("invalid_string")
+                out_map[k] = _walk(v, depth + 1)
+            return out_map
+        if isinstance(val, (list, tuple)):
+            if depth + 1 > MAX_JSON_DEPTH:
+                raise single_issue_error("nesting_depth_exceeded")
+            return [_walk(item, depth + 1) for item in val]
+        if isinstance(val, str):
+            if _contains_surrogate(val):
+                raise single_issue_error("invalid_string")
+            return val
+        if isinstance(val, float) and not math.isfinite(val):
+            raise single_issue_error("invalid_json")
+        return val
+
+    return _walk(root, 0)
+
 
 def _check_json_limits(root: Any) -> None:
-    """Enforce defensive depth, node-count, and surrogate bounds without echoing input values."""
+    """Enforce defensive depth, node-count, key-type, and surrogate bounds without echoing values."""
     stack: list[tuple[Any, int]] = [(root, 0)]
     nodes = 0
     while stack:
@@ -475,7 +582,9 @@ def _check_json_limits(root: Any) -> None:
             if depth + 1 > MAX_JSON_DEPTH:
                 raise single_issue_error("nesting_depth_exceeded")
             for k, v in val.items():
-                if isinstance(k, str) and _contains_surrogate(k):
+                if not isinstance(k, str):
+                    raise single_issue_error("invalid_key")
+                if _contains_surrogate(k):
                     raise single_issue_error("invalid_string")
                 stack.append((v, depth + 1))
         elif isinstance(val, (list, tuple)):
@@ -493,19 +602,21 @@ def _check_json_limits(root: Any) -> None:
 def _parse_json_object_redacted(raw: str | bytes) -> dict[str, Any]:
     """Strictly parse a UTF-8 JSON object while keeping JSON floats as float (rejected for money)."""
     if isinstance(raw, bytes):
-        text, utf8_err = decode_utf8_strict(raw)
-        if text is None:
+        ok, text, utf8_err = decode_utf8_strict(raw)
+        if not ok or text is None:
             if utf8_err is not None:
-                raise NormalizationError(redact_contract_errors((utf8_err,)))
-            raise single_issue_error("invalid_utf8")
+                if utf8_err.code == "utf8_bom":
+                    raise single_issue_error("utf8_bom_forbidden") from None
+                raise NormalizationError(redact_contract_errors((utf8_err,))) from None
+            raise single_issue_error("invalid_utf8") from None
     elif isinstance(raw, str):
         if raw.startswith("\ufeff"):
-            raise single_issue_error("utf8_bom_forbidden")
+            raise single_issue_error("utf8_bom_forbidden") from None
         if _contains_surrogate(raw):
-            raise single_issue_error("invalid_string")
+            raise single_issue_error("invalid_string") from None
         text = raw
     else:
-        raise single_issue_error("invalid_root")
+        raise single_issue_error("invalid_root") from None
 
     try:
         parsed = json.loads(
@@ -513,15 +624,15 @@ def _parse_json_object_redacted(raw: str | bytes) -> dict[str, Any]:
             object_pairs_hook=_unique_object_pairs_hook,
             parse_constant=_reject_constant,
         )
-    except _DuplicateKeyError as exc:
-        raise single_issue_error("duplicate_key") from exc
-    except RecursionError as exc:
-        raise single_issue_error("nesting_depth_exceeded") from exc
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise single_issue_error("invalid_json") from exc
+    except _DuplicateKeyError:
+        raise single_issue_error("duplicate_key") from None
+    except RecursionError:
+        raise single_issue_error("nesting_depth_exceeded") from None
+    except (json.JSONDecodeError, ValueError):
+        raise single_issue_error("invalid_json") from None
 
     if not isinstance(parsed, dict):
-        raise single_issue_error("invalid_root")
+        raise single_issue_error("invalid_root") from None
     _check_json_limits(parsed)
     return parsed
 
@@ -530,33 +641,21 @@ def parse_observation(
     raw: ManualObservation | Mapping[str, Any] | str | bytes,
 ) -> ManualObservation:
     """Validate and allowlist a manual normalized observation, raising redacted NormalizationError."""
-    if isinstance(
-        raw,
-        (
-            OrderSnapshotObservation,
-            SparseSummaryObservation,
-            PaymentEventsObservation,
-            ReturnStatusObservation,
-            LinkCorrectionObservation,
-            EntityRetractionObservation,
-            EntityRestorationObservation,
-            EmptyStoreInitObservation,
-        ),
-    ):
-        return raw
-
     if isinstance(raw, (str, bytes)):
         data: Any = _parse_json_object_redacted(raw)
+    elif isinstance(raw, BaseModel):
+        if not isinstance(raw, ObservationBase):
+            raise single_issue_error("invalid_root") from None
+        data = _extract_strict_input(raw)
     elif isinstance(raw, Mapping):
-        data = dict(raw)
-        _check_json_limits(data)
+        data = _extract_strict_input(raw)
     else:
-        raise single_issue_error("invalid_root")
+        raise single_issue_error("invalid_root") from None
 
     try:
         return _OBSERVATION_ADAPTER.validate_python(data)
     except ValidationError as exc:
-        raise NormalizationError(redact_pydantic_error(exc)) from exc
+        raise NormalizationError(redact_pydantic_error(exc)) from None
 
 
 __all__ = [

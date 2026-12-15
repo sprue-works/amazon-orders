@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import datetime as _dt
 from decimal import Decimal, InvalidOperation
 import json
@@ -11,6 +12,7 @@ from typing import Annotated, Any, Literal
 from pydantic import (
     BaseModel,
     ConfigDict,
+    StrictBool,
     field_serializer,
     model_validator,
 )
@@ -46,6 +48,15 @@ _UTC_DATETIME_PARSE_RE = re.compile(
     r"\A(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z\Z",
     re.ASCII,
 )
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?/?>")
+_COOKIE_HEADER_RE = re.compile(
+    r"(?:^|[;\s])(?:cookie\s*:|set-cookie\s*:|authorization\s*:|session[-_]?token\s*=|session[-_]?id\s*=|ubid[-_]main\s*=|at[-_]main\s*=|x[-_]main\s*=)",
+    re.IGNORECASE,
+)
+_PAN_UNBROKEN_RE = re.compile(r"(?<!\d)\d{13,19}(?!\d)")
+_PAN_GROUPED_RE = re.compile(
+    r"(?<!\d)(?:\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5})(?!\d)"
+)
 _MAX_DECIMAL_DIGITS = 4000
 _MAX_DECIMAL_ABS_EXP = 1000
 
@@ -58,6 +69,20 @@ def _validate_nonempty_str(value: Any) -> str:
     if not isinstance(value, str) or not value or _contains_surrogate(value):
         raise PydanticCustomError("invalid_string", "Invalid string")
     return value
+
+
+def _validate_safe_descriptive_str(value: Any) -> str:
+    text = _validate_nonempty_str(value)
+    if (
+        _HTML_TAG_RE.search(text)
+        or _COOKIE_HEADER_RE.search(text)
+        or _PAN_UNBROKEN_RE.search(text)
+        or _PAN_GROUPED_RE.search(text)
+    ):
+        raise PydanticCustomError(
+            "disallowed_sensitive_content", "Value contains prohibited sensitive or raw markup content"
+        )
+    return text
 
 
 def _validate_namespace(value: Any) -> str:
@@ -90,8 +115,8 @@ def _validate_event_date(value: Any) -> str:
         raise PydanticCustomError("invalid_date", "Invalid date")
     try:
         _dt.date.fromisoformat(value)
-    except ValueError as exc:
-        raise PydanticCustomError("invalid_date", "Invalid date") from exc
+    except ValueError:
+        raise PydanticCustomError("invalid_date", "Invalid date") from None
     return value
 
 
@@ -108,15 +133,17 @@ def _is_valid_utc_leap_second(value: str) -> bool:
         return False
     if leap_date <= _LEAP_SECOND_TABLE_THROUGH:
         return leap_date in _HISTORICAL_UTC_LEAP_SECOND_DATES
-    next_day = leap_date + _dt.timedelta(days=1)
-    return next_day.day == 1
+    return day == calendar.monthrange(year, month)[1]
 
 
 def _validate_utc_datetime(value: Any) -> str:
     if isinstance(value, _dt.datetime):
         if value.tzinfo is None or value.utcoffset() is None:
             raise PydanticCustomError("invalid_timestamp", "Invalid timestamp")
-        utc_val = value.astimezone(_dt.timezone.utc)
+        try:
+            utc_val = value.astimezone(_dt.timezone.utc)
+        except OverflowError:
+            raise PydanticCustomError("invalid_timestamp", "Invalid timestamp") from None
         iso = utc_val.isoformat().replace("+00:00", "Z")
         return iso
     if not isinstance(value, str) or _contains_surrogate(value):
@@ -202,8 +229,8 @@ def _parse_exact_decimal(
                 raise PydanticCustomError("invalid_decimal", "Invalid decimal")
         try:
             dec = _validate_decimal_bounds(Decimal(value))
-        except InvalidOperation as exc:
-            raise PydanticCustomError("invalid_decimal", "Invalid decimal") from exc
+        except InvalidOperation:
+            raise PydanticCustomError("invalid_decimal", "Invalid decimal") from None
     else:
         raise PydanticCustomError("invalid_decimal", "Invalid decimal")
 
@@ -226,6 +253,7 @@ def format_exact_decimal(value: Decimal) -> str:
 
 
 NonEmptyStr = Annotated[str, BeforeValidator(_validate_nonempty_str)]
+SafeDescriptiveStr = Annotated[str, BeforeValidator(_validate_safe_descriptive_str)]
 SourceNamespace = Annotated[str, BeforeValidator(_validate_namespace)]
 CurrencyCode = Annotated[str, BeforeValidator(_validate_currency)]
 CardLast4 = Annotated[str, BeforeValidator(_validate_last4)]
@@ -266,6 +294,9 @@ class MoneyMagnitude(_StrictModel):
     def _serialize_amount(self, value: Decimal) -> str:
         return format_exact_decimal(value)
 
+    def to_public_dict(self) -> dict[str, Any]:
+        return {"amount": format_exact_decimal(self.amount), "currency": self.currency}
+
 
 class MoneyAdjustment(_StrictModel):
     """Signed exact decimal adjustment amount (negative, zero, or positive; never -0)."""
@@ -276,6 +307,9 @@ class MoneyAdjustment(_StrictModel):
     @field_serializer("amount", when_used="json")
     def _serialize_amount(self, value: Decimal) -> str:
         return format_exact_decimal(value)
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {"amount": format_exact_decimal(self.amount), "currency": self.currency}
 
 
 class MoneyDebit(_StrictModel):
@@ -288,6 +322,9 @@ class MoneyDebit(_StrictModel):
     def _serialize_amount(self, value: Decimal) -> str:
         return format_exact_decimal(value)
 
+    def to_public_dict(self) -> dict[str, Any]:
+        return {"amount": format_exact_decimal(self.amount), "currency": self.currency}
+
 
 class MoneyCredit(_StrictModel):
     """Strictly positive exact decimal refund credit."""
@@ -299,6 +336,9 @@ class MoneyCredit(_StrictModel):
     def _serialize_amount(self, value: Decimal) -> str:
         return format_exact_decimal(value)
 
+    def to_public_dict(self) -> dict[str, Any]:
+        return {"amount": format_exact_decimal(self.amount), "currency": self.currency}
+
 
 class ProductId(_StrictModel):
     """Namespaced product identifier preserving leading zeros."""
@@ -306,12 +346,15 @@ class ProductId(_StrictModel):
     namespace: SourceNamespace
     value: NonEmptyStr
 
+    def to_public_dict(self) -> dict[str, Any]:
+        return {"namespace": self.namespace, "value": self.value}
+
 
 class TenderHint(_StrictModel):
     """Minimal masked tender hint (never carries full PAN)."""
 
-    type: NonEmptyStr
-    network: NonEmptyStr | None = None
+    type: SafeDescriptiveStr
+    network: SafeDescriptiveStr | None = None
     last4: CardLast4 | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -326,15 +369,18 @@ class TenderHint(_StrictModel):
 class Merchant(_StrictModel):
     """Descriptive retailer identity separate from source namespace."""
 
-    name: NonEmptyStr
+    name: SafeDescriptiveStr
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {"name": self.name}
 
 
 class CoverageEntry(_StrictModel):
     """Section coverage metadata distinguishing unknown, partial, and complete within scope."""
 
     state: CoverageState
-    scope: NonEmptyStr | None = None
-    view: NonEmptyStr | None = None
+    scope: SafeDescriptiveStr | None = None
+    view: SafeDescriptiveStr | None = None
     observed_at: UTCDateTime | None = None
 
     @model_validator(mode="after")
@@ -366,7 +412,7 @@ class OrderLine(_StrictModel):
     """Public order line item with local line ID and preserved ordered/cancelled quantities."""
 
     id: NonEmptyStr
-    title: NonEmptyStr | None
+    title: SafeDescriptiveStr | None
     quantity: PositiveSafeInt | None
     cancelled_quantity: NonNegativeSafeInt | None = None
     unit_price: MoneyMagnitude | None = None
@@ -392,11 +438,11 @@ class OrderLine(_StrictModel):
         if self.cancelled_quantity is not None:
             out["cancelled_quantity"] = self.cancelled_quantity
         if self.unit_price is not None:
-            out["unit_price"] = self.unit_price.model_dump(mode="json")
+            out["unit_price"] = self.unit_price.to_public_dict()
         if self.extended_price is not None:
-            out["extended_price"] = self.extended_price.model_dump(mode="json")
+            out["extended_price"] = self.extended_price.to_public_dict()
         if self.product_ids is not None:
-            out["product_ids"] = [pid.model_dump(mode="json") for pid in self.product_ids]
+            out["product_ids"] = [pid.to_public_dict() for pid in self.product_ids]
         return out
 
 
@@ -406,12 +452,15 @@ class DeliveryGroupLineRef(_StrictModel):
     line_id: NonEmptyStr
     quantity: PositiveSafeInt | None
 
+    def to_public_dict(self) -> dict[str, Any]:
+        return {"line_id": self.line_id, "quantity": self.quantity}
+
 
 class DeliveryGroup(_StrictModel):
     """Observed fulfillment/delivery group."""
 
     id: NonEmptyStr
-    status: NonEmptyStr
+    status: SafeDescriptiveStr
     lines: tuple[DeliveryGroupLineRef, ...] | None
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -421,7 +470,7 @@ class DeliveryGroup(_StrictModel):
             "lines": (
                 None
                 if self.lines is None
-                else [ref.model_dump(mode="json") for ref in self.lines]
+                else [ref.to_public_dict() for ref in self.lines]
             ),
         }
 
@@ -429,7 +478,7 @@ class DeliveryGroup(_StrictModel):
 class OrderAdjustment(_StrictModel):
     """Observed order/line/group adjustment (tax, shipping, discount, credit)."""
 
-    type: NonEmptyStr
+    type: SafeDescriptiveStr
     amount: MoneyAdjustment
     line_id: NonEmptyStr | None = None
     delivery_group_id: NonEmptyStr | None = None
@@ -437,7 +486,7 @@ class OrderAdjustment(_StrictModel):
     def to_public_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "type": self.type,
-            "amount": self.amount.model_dump(mode="json"),
+            "amount": self.amount.to_public_dict(),
         }
         if self.line_id is not None:
             out["line_id"] = self.line_id
@@ -449,7 +498,7 @@ class OrderAdjustment(_StrictModel):
 class OrderTotal(_StrictModel):
     """Observed order or delivery-group total preserving explicit basis."""
 
-    label: NonEmptyStr
+    label: SafeDescriptiveStr
     value: MoneyMagnitude
     scope: TotalScope
     basis: TotalBasis
@@ -471,7 +520,7 @@ class OrderTotal(_StrictModel):
     def to_public_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "label": self.label,
-            "value": self.value.model_dump(mode="json"),
+            "value": self.value.to_public_dict(),
             "scope": self.scope,
             "basis": self.basis,
         }
@@ -488,9 +537,9 @@ class PlannedTender(_StrictModel):
     """Expected or applied planned funding tender (never an actual charge)."""
 
     id: NonEmptyStr
-    type: NonEmptyStr
+    type: SafeDescriptiveStr
     amount: MoneyMagnitude | None = None
-    network: NonEmptyStr | None = None
+    network: SafeDescriptiveStr | None = None
     last4: CardLast4 | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -502,7 +551,7 @@ class PlannedTender(_StrictModel):
             out["network"] = self.network
         if self.last4 is not None:
             out["last4"] = self.last4
-        out["amount"] = None if self.amount is None else self.amount.model_dump(mode="json")
+        out["amount"] = None if self.amount is None else self.amount.to_public_dict()
         return out
 
 
@@ -536,16 +585,18 @@ class OrderLink(_StrictModel):
 
     order_id: NonEmptyStr
     state: LinkState
-    basis: NonEmptyStr
+    basis: SafeDescriptiveStr
     amount: MoneyMagnitude | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "order_id": self.order_id,
             "state": self.state,
             "basis": self.basis,
-            "amount": None if self.amount is None else self.amount.model_dump(mode="json"),
         }
+        if self.amount is not None or "amount" in self.model_fields_set:
+            out["amount"] = None if self.amount is None else self.amount.to_public_dict()
+        return out
 
 
 class LineLink(_StrictModel):
@@ -554,7 +605,7 @@ class LineLink(_StrictModel):
     order_id: NonEmptyStr
     line_id: NonEmptyStr
     state: LinkState
-    basis: NonEmptyStr
+    basis: SafeDescriptiveStr
     amount: MoneyMagnitude | None = None
     quantity: PositiveSafeInt | None = None
 
@@ -564,8 +615,9 @@ class LineLink(_StrictModel):
             "line_id": self.line_id,
             "state": self.state,
             "basis": self.basis,
-            "amount": None if self.amount is None else self.amount.model_dump(mode="json"),
         }
+        if self.amount is not None or "amount" in self.model_fields_set:
+            out["amount"] = None if self.amount is None else self.amount.to_public_dict()
         if self.quantity is not None or "quantity" in self.model_fields_set:
             out["quantity"] = self.quantity
         return out
@@ -577,17 +629,19 @@ class DeliveryGroupLink(_StrictModel):
     order_id: NonEmptyStr
     delivery_group_id: NonEmptyStr
     state: LinkState
-    basis: NonEmptyStr
+    basis: SafeDescriptiveStr
     amount: MoneyMagnitude | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "order_id": self.order_id,
             "delivery_group_id": self.delivery_group_id,
             "state": self.state,
             "basis": self.basis,
-            "amount": None if self.amount is None else self.amount.model_dump(mode="json"),
         }
+        if self.amount is not None or "amount" in self.model_fields_set:
+            out["amount"] = None if self.amount is None else self.amount.to_public_dict()
+        return out
 
 
 class ChargeLink(_StrictModel):
@@ -595,16 +649,18 @@ class ChargeLink(_StrictModel):
 
     charge_id: NonEmptyStr
     state: LinkState
-    basis: NonEmptyStr
+    basis: SafeDescriptiveStr
     amount: MoneyMagnitude | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "charge_id": self.charge_id,
             "state": self.state,
             "basis": self.basis,
-            "amount": None if self.amount is None else self.amount.model_dump(mode="json"),
         }
+        if self.amount is not None or "amount" in self.model_fields_set:
+            out["amount"] = None if self.amount is None else self.amount.to_public_dict()
+        return out
 
 
 class ChargeLinks(_StrictModel):
@@ -675,7 +731,7 @@ class RefundLinks(_StrictModel):
 class AmazonExtension(_StrictModel):
     """Strictly allowlisted Amazon-specific extension metadata."""
 
-    subscribe_and_save: bool | None = None
+    subscribe_and_save: StrictBool | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -702,7 +758,7 @@ class OrderData(_StrictModel):
     """Full public v1 order snapshot payload."""
 
     placed: EventDate | None
-    status: NonEmptyStr
+    status: SafeDescriptiveStr
     currency: CurrencyCode
     lines: tuple[OrderLine, ...] | None
     delivery_groups: tuple[DeliveryGroup, ...] | None
@@ -802,7 +858,7 @@ class OrderData(_StrictModel):
             "coverage": self.coverage.to_public_dict(),
         }
         if self.merchant is not None:
-            out["merchant"] = self.merchant.model_dump(mode="json")
+            out["merchant"] = self.merchant.to_public_dict()
         return out
 
 
@@ -813,14 +869,14 @@ class ChargeData(_StrictModel):
     date: EventDate | None
     amount: MoneyDebit
     tender: TenderHint | None
-    view: NonEmptyStr
+    view: SafeDescriptiveStr
     links: ChargeLinks
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
             "status": self.status,
             "date": self.date,
-            "amount": self.amount.model_dump(mode="json"),
+            "amount": self.amount.to_public_dict(),
             "tender": None if self.tender is None else self.tender.to_public_dict(),
             "view": self.view,
             "links": self.links.to_public_dict(),
@@ -834,14 +890,14 @@ class RefundData(_StrictModel):
     date: EventDate | None
     amount: MoneyCredit
     tender: TenderHint | None
-    view: NonEmptyStr
+    view: SafeDescriptiveStr
     links: RefundLinks
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
             "status": self.status,
             "date": self.date,
-            "amount": self.amount.model_dump(mode="json"),
+            "amount": self.amount.to_public_dict(),
             "tender": None if self.tender is None else self.tender.to_public_dict(),
             "view": self.view,
             "links": self.links.to_public_dict(),
@@ -859,7 +915,7 @@ class PendingRecord(_StrictModel):
     rev: PositiveSafeInt
     source_id: NonEmptyStr | None
     observed_at: UTCDateTime
-    retracted: bool | None = None
+    retracted: StrictBool | None = None
     data: OrderData | ChargeData | RefundData | None = None
     extensions: AllowedExtensions | None = None
 
@@ -907,7 +963,7 @@ class PublicRecord(_StrictModel):
     rev: PositiveSafeInt
     source_id: NonEmptyStr | None
     observed_at: UTCDateTime
-    retracted: bool | None = None
+    retracted: StrictBool | None = None
     data: OrderData | ChargeData | RefundData | None = None
     extensions: AllowedExtensions | None = None
 
@@ -1013,6 +1069,7 @@ __all__ = [
     "PublicRecord",
     "RefundData",
     "RefundLinks",
+    "SafeDescriptiveStr",
     "SourceNamespace",
     "StreamInfoRecord",
     "TenderHint",

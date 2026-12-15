@@ -137,6 +137,7 @@ _CUSTOM_SAFE_CODES: dict[str, str] = {
     "conflicting_tx_kind_sign": "Transaction amount sign conflicts with tx_kind",
     "coverage_mismatch": "Section coverage state conflicts with section value",
     "disallowed_field": "Field is not permitted by the input allowlist",
+    "disallowed_sensitive_content": "Value contains prohibited sensitive or raw markup content",
     "duplicate_key": "Input JSON contains duplicate object member names",
     "duplicate_local_id": "Collection contains duplicate local identifiers",
     "entity_not_retracted": "Restoration requires an existing retracted entity",
@@ -148,6 +149,7 @@ _CUSTOM_SAFE_CODES: dict[str, str] = {
     "invalid_delivery_group_scope": "delivery_group_id is required iff total scope is 'delivery_group'",
     "invalid_integer": "Expected a safe non-boolean integer",
     "invalid_json": "Input is not valid strict UTF-8 JSON",
+    "invalid_key": "Object keys must be valid UTF-8 strings",
     "invalid_last4": "Card last4 must be exactly four ASCII digits",
     "invalid_line_ref": "Reference targets a line_id absent from lines",
     "invalid_link_section": "Link section is not permitted for this entity kind",
@@ -164,8 +166,10 @@ _CUSTOM_SAFE_CODES: dict[str, str] = {
     "missing_order_required_fields": "Initial order observation requires status and currency",
     "nesting_depth_exceeded": "Input JSON exceeds maximum nesting depth",
     "node_limit_exceeded": "Input JSON exceeds maximum node limit",
+    "non_monotonic_revision": "Entity revision must strictly increase within a stream",
     "reused_store_id": "Replacement store_id must differ from replaced_store_id",
     "unknown_entity": "Target entity does not exist in this stream",
+    "utf8_bom": "UTF-8 BOM is not permitted",
     "utf8_bom_forbidden": "UTF-8 BOM is not permitted",
 }
 
@@ -183,6 +187,24 @@ _INTERNAL_UNION_TAGS: frozenset[str] = frozenset(
     }
 )
 
+# Static set of allowlisted array-valued fields whose immediate child segment may be an integer index.
+# Numeric keys in any other position (e.g. a Python dict with an integer PAN key) are always masked.
+_ARRAY_DIAGNOSTIC_FIELDS: frozenset[str] = frozenset(
+    {
+        "adjustments",
+        "applied_tender_ids",
+        "charges",
+        "delivery_groups",
+        "lines",
+        "orders",
+        "planned_tenders",
+        "product_ids",
+        "totals",
+        "transactions",
+        "visible_credit_rows",
+    }
+)
+
 
 def _escape_pointer_token(token: str) -> str:
     return token.replace("~", "~0").replace("/", "~1")
@@ -195,24 +217,40 @@ def format_redacted_pointer(
 ) -> str:
     """Format a Pydantic error location as a redacted RFC 6901 JSON Pointer.
 
-    Only non-negative integer array indices and statically allowlisted field names are kept.
-    All other string segments (union branch names, unknown keys, etc.) are filtered or masked
-    so raw user input can never appear in diagnostic output.
+    Only non-negative integer array indices under known array fields and statically allowlisted
+    field names are kept. All other segments (union branch names, unknown or numeric dict keys,
+    etc.) are filtered or masked so raw user input can never appear in diagnostic output.
     """
     tokens: list[str] = []
     last_idx = len(loc) - 1
+    prev_field: str | None = None
     for idx, part in enumerate(loc):
         if isinstance(part, int) and not isinstance(part, bool) and part >= 0:
-            tokens.append(str(part))
+            if prev_field in _ARRAY_DIAGNOSTIC_FIELDS and not (
+                mask_last_as_disallowed and idx == last_idx
+            ):
+                tokens.append(str(part))
+            elif mask_last_as_disallowed and idx == last_idx:
+                tokens.append("<disallowed_field>")
+            else:
+                tokens.append("<redacted_key>")
+            prev_field = None
             continue
         if not isinstance(part, str):
-            tokens.append("<redacted_key>")
+            tokens.append(
+                "<disallowed_field>"
+                if (mask_last_as_disallowed and idx == last_idx)
+                else "<redacted_key>"
+            )
+            prev_field = None
             continue
         if mask_last_as_disallowed and idx == last_idx:
             tokens.append("<disallowed_field>")
+            prev_field = None
             continue
         if part in ALLOWLISTED_DIAGNOSTIC_FIELDS:
             tokens.append(_escape_pointer_token(part))
+            prev_field = part
             continue
         # Pydantic inserts internal union branch class/tag names (e.g. "order_snapshot",
         # "OrderSnapshotObservation", "function-after[...]") that are not JSON object keys;
@@ -226,6 +264,7 @@ def format_redacted_pointer(
         ):
             continue
         tokens.append("<redacted_key>")
+        prev_field = None
     if not tokens:
         return ""
     return "/" + "/".join(tokens)
@@ -294,7 +333,9 @@ def redact_contract_errors(errors: Iterable[ContractError]) -> tuple[DiagnosticI
         if isinstance(raw_path, str) and raw_path.startswith("/"):
             raw_parts = raw_path[1:].split("/")
             loc: list[int | str] = [
-                int(tok) if tok.isdigit() else tok.replace("~1", "/").replace("~0", "~")
+                int(tok)
+                if (tok.isascii() and tok.isdigit())
+                else tok.replace("~1", "/").replace("~0", "~")
                 for tok in raw_parts
             ]
             path = format_redacted_pointer(loc)
