@@ -2297,6 +2297,48 @@ def test_integral_decimal_magnitude_bound_matches_14000_bit_int_limit() -> None:
     assert stream_res.ok is False
     assert stream_res.errors[0].code == "malformed_json"
 
+    # Under a lowered CPython int_max_str_digits limit:
+    # - plain JSON integer tokens exceeding the decimal-digit limit fail in json.loads as malformed_json
+    # - integral Decimal values (.0 / e0) never hit int_max_str_digits (bounded only by MAX_INTEGER_BITS)
+    # - direct Python ints exceeding the lowered decimal-digit limit report malformed_json if formatted during schema validation
+    prev_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(640)
+
+        plain_641 = parse_json_strict('{"x": ' + ("9" * 641) + "}")
+        assert plain_641.ok is False
+        assert plain_641.error is not None
+        assert plain_641.error.code == "malformed_json"
+
+        for suffix in (".0", "e0"):
+            dec_641_token = ("9" * 641) + suffix
+            parsed_dec = parse_json_strict(f'{{"x": {dec_641_token}}}')
+            assert parsed_dec.ok is True, parsed_dec.error
+
+            info_bad_v = VALIDATOR.validate_stream_info(
+                {
+                    "v": Decimal(dec_641_token),
+                    "source": "amazon",
+                    "store_id": "demo",
+                    "high_water": 0,
+                }
+            )
+            assert info_bad_v.ok is False
+            assert info_bad_v.errors[0].code == "unsupported_version"
+
+            rec_bad_v = VALIDATOR.validate_record(make_order({"v": Decimal(dec_641_token)}))
+            assert rec_bad_v.ok is False
+            assert rec_bad_v.errors[0].code == "unsupported_version"
+
+        ext_ok = VALIDATOR.validate_record(make_order({"extensions": {"ns": {"x": 10**700}}}))
+        assert ext_ok.ok is True, ext_ok.errors
+
+        ext_bad = VALIDATOR.validate_record(make_order({"extensions": {"ns": 10**700}}))
+        assert ext_bad.ok is False
+        assert ext_bad.errors[0].code == "malformed_json"
+    finally:
+        sys.set_int_max_str_digits(prev_limit)
+
 
 def test_discriminator_fallback_reports_actual_invalid_discriminator_and_all_allowed_values() -> None:
     # 1. Active order with invalid kind AND explicit retracted=false reports /kind, never retracted=True
