@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 import json
@@ -564,7 +565,9 @@ def _extract_strict_input(root: Any) -> Any:
             return val
         if isinstance(val, float) and not math.isfinite(val):
             raise single_issue_error("invalid_json")
-        return val
+        if val is None or isinstance(val, (bool, int, float, Decimal, _dt.date, _dt.datetime)):
+            return val
+        raise single_issue_error("invalid_object")
 
     return _walk(root, 0)
 
@@ -618,6 +621,8 @@ def _parse_json_object_redacted(raw: str | bytes) -> dict[str, Any]:
     else:
         raise single_issue_error("invalid_root") from None
 
+    parse_err: NormalizationError | None = None
+    parsed: Any = None
     try:
         parsed = json.loads(
             text,
@@ -625,14 +630,16 @@ def _parse_json_object_redacted(raw: str | bytes) -> dict[str, Any]:
             parse_constant=_reject_constant,
         )
     except _DuplicateKeyError:
-        raise single_issue_error("duplicate_key") from None
+        parse_err = single_issue_error("duplicate_key")
     except RecursionError:
-        raise single_issue_error("nesting_depth_exceeded") from None
+        parse_err = single_issue_error("nesting_depth_exceeded")
     except (json.JSONDecodeError, ValueError):
-        raise single_issue_error("invalid_json") from None
+        parse_err = single_issue_error("invalid_json")
+    if parse_err is not None:
+        raise parse_err
 
     if not isinstance(parsed, dict):
-        raise single_issue_error("invalid_root") from None
+        raise single_issue_error("invalid_root")
     _check_json_limits(parsed)
     return parsed
 
@@ -645,17 +652,19 @@ def parse_observation(
         data: Any = _parse_json_object_redacted(raw)
     elif isinstance(raw, BaseModel):
         if not isinstance(raw, ObservationBase):
-            raise single_issue_error("invalid_root") from None
+            raise single_issue_error("invalid_root")
         data = _extract_strict_input(raw)
     elif isinstance(raw, Mapping):
         data = _extract_strict_input(raw)
     else:
-        raise single_issue_error("invalid_root") from None
+        raise single_issue_error("invalid_root")
 
+    val_err: NormalizationError | None = None
     try:
         return _OBSERVATION_ADAPTER.validate_python(data)
     except ValidationError as exc:
-        raise NormalizationError(redact_pydantic_error(exc)) from None
+        val_err = NormalizationError(redact_pydantic_error(exc))
+    raise val_err
 
 
 __all__ = [

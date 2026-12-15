@@ -50,12 +50,18 @@ _UTC_DATETIME_PARSE_RE = re.compile(
 )
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?/?>")
 _COOKIE_HEADER_RE = re.compile(
-    r"(?:^|[;\s])(?:cookie\s*:|set-cookie\s*:|authorization\s*:|session[-_]?token\s*=|session[-_]?id\s*=|ubid[-_]main\s*=|at[-_]main\s*=|x[-_]main\s*=)",
+    r"(?:^|[;\s])(?:cookie\s*:|set-cookie\s*:|authorization\s*:|session[-_]?token\s*=|session[-_]?id\s*=|ubid[-_]main\s*=|at[-_]main\s*=|x[-_]main\s*=|sid\s*=)|CANARY_SYNTH_(?:SESS|COOKIE)",
     re.IGNORECASE,
 )
-_PAN_UNBROKEN_RE = re.compile(r"(?<!\d)\d{13,19}(?!\d)")
+_PAN_UNBROKEN_RE = re.compile(
+    r"(?<!\d)(?:3[47]\d{13}|4\d{12}(?:\d{3})?(?:\d{3})?|5[1-5]\d{14}|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720)\d{12}|6(?:011|5\d{2})\d{12})(?!\d)"
+)
 _PAN_GROUPED_RE = re.compile(
     r"(?<!\d)(?:\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5})(?!\d)"
+)
+_STREET_ADDRESS_RE = re.compile(
+    r"\b\d{1,6}\s+[A-Za-z0-9.\s]{2,40}\b(?:Ave|Avenue|St|Street|Rd|Road|Blvd|Boulevard|Ln|Lane|Dr|Drive|Ct|Court|Way|Pl|Place|Pkwy|Parkway)\b[^,\n]*,\s*[A-Za-z\s]{2,30},\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?\b",
+    re.IGNORECASE,
 )
 _MAX_DECIMAL_DIGITS = 4000
 _MAX_DECIMAL_ABS_EXP = 1000
@@ -65,22 +71,33 @@ def _contains_surrogate(value: str) -> bool:
     return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
 
 
+def _contains_card_pan(text: str) -> bool:
+    if _PAN_UNBROKEN_RE.search(text) is not None:
+        return True
+    for match in _PAN_GROUPED_RE.finditer(text):
+        digits = "".join(ch for ch in match.group(0) if ch.isdigit())
+        if 13 <= len(digits) <= 19:
+            return True
+    return False
+
+
 def _validate_nonempty_str(value: Any) -> str:
     if not isinstance(value, str) or not value or _contains_surrogate(value):
         raise PydanticCustomError("invalid_string", "Invalid string")
+    if _HTML_TAG_RE.search(value) or _COOKIE_HEADER_RE.search(value) or _contains_card_pan(value):
+        raise PydanticCustomError(
+            "disallowed_sensitive_content",
+            "Value contains prohibited sensitive or raw markup content",
+        )
     return value
 
 
 def _validate_safe_descriptive_str(value: Any) -> str:
     text = _validate_nonempty_str(value)
-    if (
-        _HTML_TAG_RE.search(text)
-        or _COOKIE_HEADER_RE.search(text)
-        or _PAN_UNBROKEN_RE.search(text)
-        or _PAN_GROUPED_RE.search(text)
-    ):
+    if _STREET_ADDRESS_RE.search(text):
         raise PydanticCustomError(
-            "disallowed_sensitive_content", "Value contains prohibited sensitive or raw markup content"
+            "disallowed_sensitive_content",
+            "Value contains prohibited sensitive or raw markup content",
         )
     return text
 

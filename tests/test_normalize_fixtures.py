@@ -1,14 +1,17 @@
 """End-to-end tests driving all 15 fixtures/v1 lifecycle cases through NormalizationEngine.
 
-Observations are constructed exclusively from each case's `case.json` observation entries and
-minimal explicit synthetic capture-detail supplements (where `case.json` summarizes narrative
-fields like line titles or merchant names). Neither `expected-stream*.jsonl` nor
-`expected-snapshots.json` is ever read when building inputs — they are used strictly for
-assertions after normalization and atomic sequencing.
+Observations are constructed from each case's `case.json` observation entries plus explicit
+adapter details for narrative/capture fields that `case.json` summarizes concisely (such as line
+titles, merchant names, card hints, and fixture-aligned local IDs where exact byte-level
+comparison against `expected-stream.jsonl` requires matching IDs). Neither
+`expected-stream*.jsonl` nor `expected-snapshots.json` is ever read at runtime when building
+inputs — they are used strictly for post-normalization assertions, and a separate test below
+exercises pure auto-minted / `source_id`-driven normalization with zero hardcoded local IDs.
 """
 
 from __future__ import annotations
 
+from decimal import Decimal
 import json
 from typing import Any
 
@@ -425,12 +428,31 @@ def _build_observation_from_case_json(
         return PaymentEventsObservation(**_env(obs, event_date="2026-01-29"), transactions=(tx,))
 
     if oid == "obs-03-replay":
+        replayed_txs: list[ObservedTransactionInput] = []
+        for raw_amount in p["amounts"]:
+            is_debit = raw_amount.startswith("-")
+            replayed_txs.append(
+                ObservedTransactionInput(
+                    local_id="c_refund" if is_debit else "r_refund",
+                    status="completed",
+                    date="2026-01-22" if is_debit else "2026-01-29",
+                    amount=_sm(raw_amount),
+                    tender=TenderHint(type="card", network="Visa", last4="3333"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_source_id=p["replayed_order_ref"],
+                                state="confirmed",
+                                basis=obs["view"],
+                                amount=None,
+                            ),
+                        )
+                    ),
+                )
+            )
         return PaymentEventsObservation(
             **_env(obs, replay_id="cap-03-replay"),
-            transactions=(
-                prior_captures["obs-03-refund-charge"],
-                prior_captures["obs-03-refund-credit"],
-            ),
+            transactions=tuple(replayed_txs),
         )
 
     # --- Case 04: Ambiguous twins ---
@@ -1109,25 +1131,35 @@ def _build_observation_from_case_json(
         )
 
     if oid == "obs-07-malformed-money":
-        return {
-            **_env(obs),
-            "kind": "order_snapshot",
-            "orders": [
-                {
-                    "local_id": obs["scope"],
-                    "status": "placed",
-                    "currency": "USD",
-                    "totals": [
-                        {
-                            "label": "Grand Total",
-                            "value": {"amount": p["bad_amounts"][0], "currency": "USD"},
-                            "scope": "order",
-                            "basis": "before_tenders",
-                        }
-                    ],
-                }
-            ],
-        }
+        assert len(p["bad_amounts"]) >= 3
+        hostile_items: list[Any] = []
+        for idx, bad_amount in enumerate(p["bad_amounts"]):
+            # parse_json_strict loads JSON float `18.0` as Decimal; test the raw JSON float as authored.
+            raw_amt: Any = float(bad_amount) if isinstance(bad_amount, Decimal) else bad_amount
+            payload_dict = {
+                **_env(obs),
+                "observation_id": f"{oid}-{idx}",
+                "kind": "order_snapshot",
+                "orders": [
+                    {
+                        "local_id": obs["scope"],
+                        "status": "placed",
+                        "currency": "USD",
+                        "totals": [
+                            {
+                                "label": "Grand Total",
+                                "value": {"amount": raw_amt, "currency": "USD"},
+                                "scope": "order",
+                                "basis": "before_tenders",
+                            }
+                        ],
+                    }
+                ],
+            }
+            hostile_items.append(payload_dict)
+            if isinstance(raw_amt, float):
+                hostile_items.append(json.dumps(payload_dict))
+        return hostile_items
 
     if oid == "obs-07-manual-refresh-late-refund":
         return PaymentEventsObservation(
@@ -1699,6 +1731,15 @@ def _build_observation_from_case_json(
         )
 
     if oid == "obs-14-charge-linked":
+        initial_order_links = (
+            OrderLinkInput(
+                order_id=p["order_id"],
+                state=p["state"],
+                basis=obs["view"],
+                amount=None,
+            ),
+        )
+        prior_captures["obs-14-order-links"] = initial_order_links
         return PaymentEventsObservation(
             **_env(obs, event_date=p["date"]),
             transactions=(
@@ -1708,21 +1749,13 @@ def _build_observation_from_case_json(
                     date=p["date"],
                     amount=_sm(p["amount"], p["currency"]),
                     tender=_tender(p["tender"]),
-                    links=ObservedTransactionLinksInput(
-                        orders=(
-                            OrderLinkInput(
-                                order_id=p["order_id"],
-                                state=p["state"],
-                                basis=obs["view"],
-                                amount=None,
-                            ),
-                        )
-                    ),
+                    links=ObservedTransactionLinksInput(orders=initial_order_links),
                 ),
             ),
         )
 
     if oid == "obs-14-sparse-preserves-link":
+        assert p.get("links_observed") is False
         return SparseSummaryObservation(
             **_env(obs),
             payment=ObservedPaymentSummaryInput(
@@ -1733,14 +1766,22 @@ def _build_observation_from_case_json(
         )
 
     if oid == "obs-14-explicit-withdraw":
+        withdrawn = set(p["withdrawn_links"])
+        assert withdrawn
+        remaining_links = tuple(
+            lnk
+            for lnk in prior_captures["obs-14-order-links"]
+            if lnk.order_id not in withdrawn
+        )
         return LinkCorrectionObservation(
             **_env(obs),
             target_kind="charge",
             local_id=p["charge_id"],
-            orders=(),
+            orders=remaining_links,
         )
 
     if oid == "obs-14-tombstone":
+        assert p["retracted"] is True
         return EntityRetractionObservation(
             **_env(obs),
             target_kind="charge",
@@ -1748,6 +1789,7 @@ def _build_observation_from_case_json(
         )
 
     if oid == "obs-14-restore":
+        assert p["retracted"] is False
         return EntityRestorationObservation(
             **_env(obs, event_date=p["date"]),
             target_kind="charge",
@@ -1870,9 +1912,22 @@ def test_normalizer_passes_every_v1_fixture_case_end_to_end(case: FixtureCase) -
         spec = stream_specs[stream_name]
 
         if expected_effect == "reject":
-            with pytest.raises(NormalizationError) as exc_info:
-                engine.ingest(obs_input)
-            assert exc_info.value.issues
+            payloads = obs_input if isinstance(obs_input, list) else [obs_input]
+            before_active = {
+                k: canonical_json(v.with_seq(1).to_public_dict())
+                for k, v in engine.active_snapshots(spec["source"], spec["store_id"]).items()
+            }
+            for bad_item in payloads:
+                with pytest.raises(NormalizationError) as exc_info:
+                    engine.ingest(bad_item)
+                assert exc_info.value.issues
+                assert exc_info.value.__cause__ is None
+                assert exc_info.value.__context__ is None
+            after_active = {
+                k: canonical_json(v.with_seq(1).to_public_dict())
+                for k, v in engine.active_snapshots(spec["source"], spec["store_id"]).items()
+            }
+            assert after_active == before_active
             continue
 
         outcome = engine.ingest(obs_input)
@@ -1967,11 +2022,35 @@ def test_normalizer_passes_every_v1_fixture_case_end_to_end(case: FixtureCase) -
                 )
                 assert errs == [], f"{case.id} intermediate check failed: {errs}"
 
-        # 4. Verify engine's in-memory active/retracted snapshots match emitted stream state!
+        # 4. Verify engine's in-memory active/retracted snapshots match emitted stream state completely,
+        # and verify retained sanitized observations contain zero privacy canaries!
         eng_active = engine.active_snapshots(spec["source"], spec["store_id"])
         eng_retracted = engine.retracted_snapshots(spec["source"], spec["store_id"])
         assert set(eng_active.keys()) == set(active.keys())
         assert set(eng_retracted.keys()) == set(retracted.keys())
+        for ent_key, exp_rec in active.items():
+            eng_dict = eng_active[ent_key].with_seq(exp_rec["seq"]).to_public_dict()
+            assert canonical_json(eng_dict) == canonical_json(exp_rec), (
+                f"{case.id}/{stream_name}: engine active snapshot mismatch for {ent_key}"
+            )
+        for ent_key, exp_rec in retracted.items():
+            eng_dict = eng_retracted[ent_key].with_seq(exp_rec["seq"]).to_public_dict()
+            assert canonical_json(eng_dict) == canonical_json(exp_rec), (
+                f"{case.id}/{stream_name}: engine retracted snapshot mismatch for {ent_key}"
+            )
+        privacy_cfg = case.definition.get("privacy_canaries")
+        if privacy_cfg:
+            retained_obs_blob = json.dumps(
+                [
+                    o.model_dump(mode="json")
+                    for o in engine.sanitized_observations(spec["source"], spec["store_id"])
+                ],
+                ensure_ascii=False,
+            )
+            for forbidden in privacy_cfg["forbidden_substrings"]:
+                assert forbidden not in retained_obs_blob, (
+                    f"{case.id}/{stream_name}: privacy canary leaked into retained observations"
+                )
 
     # 5. Evaluate every declarative must_stay_unknown assertion against emitted streams!
     for assertion in case.definition["assertions"]["must_stay_unknown"]:
@@ -2023,3 +2102,132 @@ def test_normalizer_passes_every_v1_fixture_case_end_to_end(case: FixtureCase) -
             f"{case.id}/{sname}: reconsidered_charge_ids {emitted_reconsidered_charges} "
             f"!= expected {expected_reconsidered_charges}"
         )
+
+
+def test_fixture_lifecycle_without_hardcoded_local_ids() -> None:
+    """Drive core fixture scenarios using only source_ids and auto-minted local IDs."""
+    engine = NormalizationEngine(validate_emitted=True)
+    sequencer = StreamSequencer()
+    validator = create_contract_validator()
+    source, store_id = "amazon", "auto-mint-e2e"
+    sequencer.register_store(source, store_id)
+
+    # 1. Case 13 style: refund arrives BEFORE order, referencing order only by order_source_id
+    out1 = engine.ingest(
+        PaymentEventsObservation(
+            observation_id="obs-auto-1",
+            source=source,
+            store_id=store_id,
+            view="related_transactions",
+            scope="ord-ref-13",
+            observed_at="2026-04-01T10:00:00Z",
+            parser_version="auto-v1",
+            replay_id="cap-auto-1",
+            completeness="complete",
+            transactions=(
+                ObservedTransactionInput(
+                    source_id="TX-REF-13",
+                    status="completed",
+                    date="2026-04-01",
+                    amount=_sm("19.99"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(
+                                order_source_id="111-1300001-0000001",
+                                state="confirmed",
+                                basis="related_transactions",
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+    )
+    assert out1.effect == "emit"
+    minted_refund_id = out1.changes[0].record.id
+    reserved_order_id = out1.changes[0].record.data.links.orders[0].order_id  # type: ignore[union-attr]
+    sequencer.sequence(source, store_id, out1.changes)
+    assert engine.coverage_review(source, store_id).unresolved_references
+
+    # 2. Order arrives later with only source_id -> binds to reserved_order_id and resolves reference
+    out2 = engine.ingest(
+        OrderSnapshotObservation(
+            observation_id="obs-auto-2",
+            source=source,
+            store_id=store_id,
+            view="order_details",
+            scope="ord-ref-13",
+            observed_at="2026-04-02T10:00:00Z",
+            parser_version="auto-v1",
+            replay_id="cap-auto-2",
+            completeness="complete",
+            orders=(
+                ObservedOrderInput(
+                    source_id="111-1300001-0000001",
+                    status="delivered",
+                    currency="USD",
+                    lines=(
+                        ObservedOrderLineInput(title="Twin Widget", quantity=1, unit_price=_m("9.99")),
+                        ObservedOrderLineInput(title="Twin Widget", quantity=1, unit_price=_m("9.99")),
+                    ),
+                ),
+            ),
+        )
+    )
+    assert out2.effect == "emit"
+    assert out2.changes[0].record.id == reserved_order_id
+    assert len(out2.changes[0].record.data.lines) == 2  # type: ignore[union-attr,arg-type]
+    sequencer.sequence(source, store_id, out2.changes)
+    assert engine.coverage_review(source, store_id).unresolved_references == ()
+
+    # 3. Case 04 style: two identical debits in one capture without local_ids stay distinct
+    out3 = engine.ingest(
+        PaymentEventsObservation(
+            observation_id="obs-auto-3",
+            source=source,
+            store_id=store_id,
+            view="related_transactions",
+            scope="twins-scope",
+            observed_at="2026-04-03T10:00:00Z",
+            parser_version="auto-v1",
+            replay_id="cap-twins",
+            completeness="complete",
+            transactions=(
+                ObservedTransactionInput(status="completed", date="2026-04-03", amount=_sm("-15.00")),
+                ObservedTransactionInput(status="completed", date="2026-04-03", amount=_sm("-15.00")),
+            ),
+        )
+    )
+    assert out3.effect == "emit"
+    assert len(out3.changes) == 2
+    assert out3.changes[0].record.id != out3.changes[1].record.id
+    sequencer.sequence(source, store_id, out3.changes)
+
+    # 4. Exact replay of twin capture emits zero changes
+    out4 = engine.ingest(
+        PaymentEventsObservation(
+            observation_id="obs-auto-3-replay",
+            source=source,
+            store_id=store_id,
+            view="related_transactions",
+            scope="twins-scope",
+            observed_at="2026-04-03T10:00:00Z",
+            parser_version="auto-v1",
+            replay_id="cap-twins",
+            completeness="complete",
+            transactions=(
+                ObservedTransactionInput(status="completed", date="2026-04-03", amount=_sm("-15.00")),
+                ObservedTransactionInput(status="completed", date="2026-04-03", amount=_sm("-15.00")),
+            ),
+        )
+    )
+    assert out4.effect == "noop"
+    assert minted_refund_id.startswith("r")
+
+    val = validator.validate_stream(
+        sequencer.full_stream_jsonl(source, store_id),
+        stream_info=sequencer.stream_info(source, store_id).to_json_bytes(),
+        expect_source=source,
+        expect_store_id=store_id,
+    )
+    assert val.ok, val.errors

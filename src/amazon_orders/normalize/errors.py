@@ -142,6 +142,7 @@ _CUSTOM_SAFE_CODES: dict[str, str] = {
     "duplicate_local_id": "Collection contains duplicate local identifiers",
     "entity_not_retracted": "Restoration requires an existing retracted entity",
     "entity_retracted": "Retracted entity cannot be updated without explicit restoration",
+    "implicit_restoration": "Restoring a retracted entity requires explicit retracted=false",
     "invalid_currency": "Currency must be an active ISO 4217 three-letter code",
     "invalid_date": "Event date must be a valid RFC 3339 calendar date (YYYY-MM-DD)",
     "invalid_decimal": "Amount must be a finite exact decimal string or Decimal matching contract sign rules",
