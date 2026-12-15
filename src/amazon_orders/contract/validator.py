@@ -134,6 +134,20 @@ def _is_decimal_integral(value: Decimal) -> bool:
     return exp >= 0
 
 
+def _decimal_digits_to_int(digits: tuple[int, ...], start: int, end: int, exp: int) -> int:
+    """Convert normalized Decimal digits[start:end] * 10**exp to int without int(long_str)."""
+    sig_int = 0
+    pos = start
+    while pos < end:
+        chunk_end = min(pos + 9, end)
+        chunk = 0
+        for d in digits[pos:chunk_end]:
+            chunk = chunk * 10 + d
+        sig_int = sig_int * (10 ** (chunk_end - pos)) + chunk
+        pos = chunk_end
+    return sig_int * (10**exp)
+
+
 def _integral_decimal_exceeds_bit_limit(value: Decimal) -> bool:
     """Return True iff `value` is a finite integral Decimal with |value| >= 2**MAX_INTEGER_BITS.
 
@@ -161,16 +175,7 @@ def _integral_decimal_exceeds_bit_limit(value: Decimal) -> bool:
         return False
     if total_digits > _MAX_INTEGER_DECIMAL_DIGITS:
         return True
-    sig_int = 0
-    pos = start
-    while pos < end:
-        chunk_end = min(pos + 9, end)
-        chunk = 0
-        for d in digits[pos:chunk_end]:
-            chunk = chunk * 10 + d
-        sig_int = sig_int * (10 ** (chunk_end - pos)) + chunk
-        pos = chunk_end
-    abs_int = sig_int * (10 ** exp)
+    abs_int = _decimal_digits_to_int(digits, start, end, exp)
     return abs_int >= _MAX_INTEGER_EXCLUSIVE
 
 
@@ -251,7 +256,7 @@ def _as_exact_int(value: Any) -> int | None:
         # Guard against huge exponent allocations (e.g., 1e1000000).
         if (end - start) + exp > 4000:
             return None
-        magnitude = int("".join(str(d) for d in digits[start:end])) * (10**exp)
+        magnitude = _decimal_digits_to_int(digits, start, end, exp)
         return -magnitude if sign else magnitude
     return None
 
@@ -429,7 +434,10 @@ def _check_value_safety(
             if node.bit_length() > MAX_INTEGER_BITS:
                 return ContractError(
                     code="malformed_json",
-                    message=f"Integer magnitude exceeds maximum supported bit limit ({MAX_INTEGER_BITS} bits)",
+                    message=(
+                        "Integer magnitude exceeds maximum supported bit limit "
+                        f"({MAX_INTEGER_BITS} bits)"
+                    ),
                 )
         elif isinstance(node, float):
             if not math.isfinite(node):
@@ -446,7 +454,10 @@ def _check_value_safety(
             if _integral_decimal_exceeds_bit_limit(node):
                 return ContractError(
                     code="malformed_json",
-                    message=f"Integer magnitude exceeds maximum supported bit limit ({MAX_INTEGER_BITS} bits)",
+                    message=(
+                        "Integer magnitude exceeds maximum supported bit limit "
+                        f"({MAX_INTEGER_BITS} bits)"
+                    ),
                 )
         elif isinstance(node, Mapping):
             container_depth = depth + 1
