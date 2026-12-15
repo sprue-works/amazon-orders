@@ -2776,3 +2776,581 @@ def test_round2_commutativity_multisets_tender_provenance_and_sequencer_guards()
     assert exc_imp.value.issues[0].code == "implicit_restoration"
     assert seq13.stream_info("amazon", "seq-imp").high_water == 2
     assert len(seq13.records("amazon", "seq-imp")) == 2
+
+
+def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
+    """Cover every verified Round 3 finding from Claude Opus 5.5 and GPT-6.3 Astra."""
+    suite = load_fixture_suite()
+    canaries = suite.get_case("08-privacy").definition["privacy_canaries"]["forbidden_substrings"]
+
+    # Claude H1: Explicit correction clearing order/line/payment fields resists unseen older observations
+    eng_h1 = NormalizationEngine()
+    eng_h1.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-r3-h1-1", observed_at="2026-01-10T10:00:00Z", replay_id="cap-h1-1"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    status="placed",
+                    currency="USD",
+                    merchant=Merchant(name="Wrong Seller"),
+                    lines=(ObservedOrderLineInput(id="l1", title="Wrong Title", quantity=1),),
+                ),
+            ),
+        )
+    )
+    eng_h1.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-r3-h1-2", observed_at="2026-01-12T10:00:00Z", replay_id="cap-h1-2"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    merchant=None,
+                    lines=(ObservedOrderLineInput(id="l1", title=None, quantity=1),),
+                    explicit_correction=True,
+                ),
+            ),
+        )
+    )
+    out_h1_old = eng_h1.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-r3-h1-3", observed_at="2026-01-11T10:00:00Z", replay_id="cap-h1-3"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    merchant=Merchant(name="Wrong Seller"),
+                    lines=(ObservedOrderLineInput(id="l1", title="Wrong Title", quantity=1),),
+                    lines_coverage="partial",
+                ),
+            ),
+        )
+    )
+    assert out_h1_old.effect == "noop"
+    s_h1 = eng_h1.current_snapshot("amazon", "test-store", "order", "o1")
+    assert s_h1 is not None
+    assert s_h1.data.merchant is None  # type: ignore[union-attr]
+    assert s_h1.data.lines[0].title is None  # type: ignore[union-attr,index]
+
+    # GPT #1: Reparsing an unchanged historical capture at a later observed_at must NOT regress state
+    eng_g1 = NormalizationEngine()
+    cap_pending = PaymentEventsObservation(
+        **_base_meta("obs-r3-g1-1", observed_at="2026-01-10T10:00:00Z", replay_id="cap-g1-pending"),
+        transactions=(
+            ObservedTransactionInput(
+                local_id="c1",
+                status="pending",
+                amount=SignedMoneyInput(amount=Decimal("-40.00"), currency="USD"),
+                links=ObservedTransactionLinksInput(
+                    orders=(OrderLinkInput(order_id="o1", state="confirmed", basis="invoice"),)
+                ),
+            ),
+        ),
+    )
+    eng_g1.ingest(cap_pending)
+    eng_g1.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-r3-g1-2", observed_at="2026-01-11T10:00:00Z", replay_id="cap-g1-final"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c1",
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-32.00"), currency="USD"),
+                ),
+            ),
+        )
+    )
+    eng_g1.ingest(
+        LinkCorrectionObservation(
+            **_base_meta("obs-r3-g1-3", observed_at="2026-01-12T10:00:00Z", replay_id="cap-g1-withdraw"),
+            target_kind="charge",
+            local_id="c1",
+            orders=(),
+        )
+    )
+    # Reparse unchanged cap-g1-pending at T4 (2026-01-15) -> MUST be safe noop!
+    out_g1_reparse = eng_g1.ingest(
+        cap_pending.model_copy(
+            update={"observation_id": "obs-r3-g1-reparse", "observed_at": "2026-01-15T10:00:00Z"}
+        )
+    )
+    assert out_g1_reparse.effect == "noop"
+    c1_g1 = eng_g1.current_snapshot("amazon", "test-store", "charge", "c1")
+    assert c1_g1 is not None
+    assert c1_g1.data.status == "completed"  # type: ignore[union-attr]
+    assert c1_g1.data.amount.amount == Decimal("-32.00")  # type: ignore[union-attr]
+    assert c1_g1.data.links.orders == ()  # type: ignore[union-attr]
+
+    # GPT #2: Reparsing A's old capture cannot overwrite B after source_id reuse
+    eng_g2 = NormalizationEngine()
+    out_a = eng_g2.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-r3-g2-a1", observed_at="2026-01-10T10:00:00Z", scope="s2", replay_id="cap-a"),
+            transactions=(
+                ObservedTransactionInput(
+                    source_id="SRC-REUSED",
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-12.00"), currency="USD"),
+                ),
+            ),
+        )
+    )
+    id_a = out_a.changes[0].record.id
+    eng_g2.ingest(
+        EntityRetractionObservation(
+            **_base_meta("obs-r3-g2-a2", observed_at="2026-01-11T10:00:00Z", scope="s2", replay_id="cap-a-ret"),
+            target_kind="charge",
+            local_id=id_a,
+        )
+    )
+    eng_g2.ingest(
+        EntityRestorationObservation(
+            **_base_meta("obs-r3-g2-a3", observed_at="2026-01-12T10:00:00Z", scope="s2", replay_id="cap-a-res"),
+            target_kind="charge",
+            local_id=id_a,
+            transaction=ObservedTransactionInput(
+                local_id=id_a,
+                source_id="SRC-NEW",
+                status="completed",
+                amount=SignedMoneyInput(amount=Decimal("-12.00"), currency="USD"),
+            ),
+        )
+    )
+    out_b = eng_g2.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-r3-g2-b1", observed_at="2026-01-13T10:00:00Z", scope="s2", replay_id="cap-b"),
+            transactions=(
+                ObservedTransactionInput(
+                    source_id="SRC-REUSED",
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-30.00"), currency="USD"),
+                ),
+            ),
+        )
+    )
+    id_b = out_b.changes[0].record.id
+    assert id_b != id_a
+    # Reparse cap-a with a slight parser change (status="pending") and later timestamp -> MUST NOT touch B!
+    out_a_reparse = eng_g2.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-r3-g2-a4", observed_at="2026-01-14T10:00:00Z", scope="s2", replay_id="cap-a"),
+            transactions=(
+                ObservedTransactionInput(
+                    source_id="SRC-REUSED",
+                    status="pending",
+                    amount=SignedMoneyInput(amount=Decimal("-12.00"), currency="USD"),
+                ),
+            ),
+        )
+    )
+    assert out_a_reparse.effect == "noop"
+    snap_b = eng_g2.current_snapshot("amazon", "test-store", "charge", id_b)
+    assert snap_b is not None
+    assert snap_b.data.amount.amount == Decimal("-30.00")  # type: ignore[union-attr]
+    assert snap_b.data.status == "completed"  # type: ignore[union-attr]
+
+    # GPT #3 + Claude M1 + Claude M2: Tied/stale evidence cannot undo explicit link corrections,
+    # and tied-timestamp ordinary link merges are 100% commutative.
+    eng_g3 = NormalizationEngine()
+    eng_g3.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-r3-g3-1", observed_at="2026-01-10T10:00:00Z", replay_id="cap-g3-1"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c1",
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-25.00"), currency="USD"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(order_id="o1", state="confirmed", basis="invoice", amount=MoneyMagnitude(amount=Decimal("10.00"), currency="USD")),
+                            OrderLinkInput(order_id="o2", state="confirmed", basis="invoice", amount=MoneyMagnitude(amount=Decimal("15.00"), currency="USD")),
+                        )
+                    ),
+                ),
+            ),
+        )
+    )
+    # T12 correction withdraws o1, clears o2 amount, demotes o2 to candidate
+    eng_g3.ingest(
+        LinkCorrectionObservation(
+            **_base_meta("obs-r3-g3-2", observed_at="2026-01-12T10:00:00Z", parser_version="p1", replay_id="cap-g3-2"),
+            target_kind="charge",
+            local_id="c1",
+            orders=(OrderLinkInput(order_id="o2", state="candidate", basis="manual", amount=None),),
+        )
+    )
+    # Tied T12 ordinary observation (even with higher parser_version="p9") must NOT resurrect o1, amount, or confirmed state!
+    out_g3_tied = eng_g3.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-r3-g3-3", observed_at="2026-01-12T10:00:00Z", parser_version="p9", replay_id="cap-g3-3"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c1",
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-25.00"), currency="USD"),
+                    links=ObservedTransactionLinksInput(
+                        orders=(
+                            OrderLinkInput(order_id="o1", state="confirmed", basis="invoice", amount=MoneyMagnitude(amount=Decimal("10.00"), currency="USD")),
+                            OrderLinkInput(order_id="o2", state="confirmed", basis="invoice", amount=MoneyMagnitude(amount=Decimal("15.00"), currency="USD")),
+                        )
+                    ),
+                ),
+            ),
+        )
+    )
+    assert out_g3_tied.effect == "noop"
+    c1_g3 = eng_g3.current_snapshot("amazon", "test-store", "charge", "c1")
+    assert c1_g3 is not None
+    assert [(l.order_id, l.state, l.amount) for l in c1_g3.data.links.orders] == [("o2", "candidate", None)]  # type: ignore[union-attr]
+
+    # Claude M2: Tied ordinary link merges are commutative
+    obs_x = PaymentEventsObservation(
+        **_base_meta("obs-r3-m2-x", observed_at="2026-01-10T10:00:00Z", replay_id="cap-m2-x"),
+        transactions=(
+            ObservedTransactionInput(
+                local_id="c1",
+                status="completed",
+                amount=SignedMoneyInput(amount=Decimal("-20.00"), currency="USD"),
+                links=ObservedTransactionLinksInput(
+                    orders=(OrderLinkInput(order_id="o1", state="confirmed", basis="invoice"),)
+                ),
+            ),
+        ),
+    )
+    obs_y = PaymentEventsObservation(
+        **_base_meta("obs-r3-m2-y", observed_at="2026-01-10T10:00:00Z", replay_id="cap-m2-y"),
+        transactions=(
+            ObservedTransactionInput(
+                local_id="c1",
+                status="completed",
+                amount=SignedMoneyInput(amount=Decimal("-20.00"), currency="USD"),
+                links=ObservedTransactionLinksInput(
+                    orders=(
+                        OrderLinkInput(order_id="o2", state="confirmed", basis="invoice"),
+                        OrderLinkInput(order_id="o1", state="confirmed", basis="statement"),
+                    )
+                ),
+            ),
+        ),
+    )
+    em2_xy, em2_yx = NormalizationEngine(), NormalizationEngine()
+    em2_xy.ingest(obs_x)
+    em2_xy.ingest(obs_y)
+    em2_yx.ingest(obs_y)
+    em2_yx.ingest(obs_x)
+    assert em2_xy.current_snapshot("amazon", "test-store", "charge", "c1").data.to_public_dict() == (  # type: ignore[union-attr]
+        em2_yx.current_snapshot("amazon", "test-store", "charge", "c1").data.to_public_dict()  # type: ignore[union-attr]
+    )
+
+    # GPT #4 + Claude M3 + Claude L1: Street address rejected on source_id & multi-order local_id;
+    # real EAN-13/JAN barcodes starting with 4 accepted; generic session/cookie tokens rejected cleanly.
+    addr_canary = canaries[0]
+    for bad_field in ("source_id", "local_id"):
+        with pytest.raises(NormalizationError) as exc_addr:
+            NormalizationEngine().ingest(
+                {
+                    **_base_meta("obs-r3-addr"),
+                    "kind": "order_snapshot",
+                    "orders": [
+                        {bad_field: addr_canary, "status": "placed", "currency": "USD"},
+                        {"local_id": "o2", "status": "placed", "currency": "USD"},
+                    ],
+                }
+            )
+        assert exc_addr.value.issues[0].code == "disallowed_sensitive_content"
+        assert addr_canary.lower() not in str(exc_addr.value).lower()
+        assert exc_addr.value.__context__ is None
+
+    # German & Japanese EAN-13/JAN barcodes starting with 4 + normal cookie/session product titles stay allowed
+    ean_obs = parse_observation(
+        {
+            **_base_meta("obs-r3-ean13"),
+            "kind": "order_snapshot",
+            "orders": [
+                {
+                    "local_id": "o1",
+                    "status": "placed",
+                    "currency": "USD",
+                    "lines": [
+                        {
+                            "id": "l1",
+                            "title": "Chocolate Chip Cookie Mix",
+                            "quantity": 1,
+                            "product_ids": [{"namespace": "gtin", "value": "4006381333931"}],
+                        },
+                        {
+                            "id": "l2",
+                            "title": "Session IPA 12-Pack",
+                            "quantity": 1,
+                            "product_ids": [{"namespace": "gtin", "value": "4901234567894"}],
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+    assert ean_obs.kind == "order_snapshot"
+
+    # Generic structured session/cookie tokens (not containing "CANARY_SYNTH") are also rejected
+    for generic_tok in ("PROD_SESSION_8F9A2B", "AMZN_COOKIE_12345"):
+        with pytest.raises(NormalizationError) as exc_tok:
+            parse_observation(
+                {
+                    **_base_meta("obs-r3-tok"),
+                    "kind": "order_snapshot",
+                    "orders": [{"local_id": "o1", "source_id": generic_tok, "status": "placed", "currency": "USD"}],
+                }
+            )
+        assert exc_tok.value.issues[0].code == "disallowed_sensitive_content"
+
+    # GPT #5: Forward-referenced line_id is reserved against anonymous line minting
+    eng_g5 = NormalizationEngine()
+    eng_g5.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-r3-g5-1", observed_at="2026-01-10T10:00:00Z", replay_id="cap-g5-1"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c1",
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-10.00"), currency="USD"),
+                    links=ObservedTransactionLinksInput(
+                        lines=(LineLink(order_id="o1", line_id="l1", state="confirmed", basis="invoice"),)
+                    ),
+                ),
+            ),
+        )
+    )
+    out_g5_o = eng_g5.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-r3-g5-2", observed_at="2026-01-11T10:00:00Z", replay_id="cap-g5-2"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    status="placed",
+                    currency="USD",
+                    lines=(ObservedOrderLineInput(title="Unrelated Anonymous Item", quantity=1),),
+                ),
+            ),
+        )
+    )
+    assert out_g5_o.changes[0].record.data.lines[0].id != "l1"  # type: ignore[union-attr,index]
+    rev_g5 = eng_g5.coverage_review("amazon", "test-store")
+    assert any(u.link_type == "line" and u.target_line_id == "l1" for u in rev_g5.unresolved_references)
+
+    # GPT #6: Repeated same-label USD totals & per-key freshness
+    eng_g6a = NormalizationEngine()
+    eng_g6a.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-r3-g6a-1", observed_at="2026-01-10T10:00:00Z", completeness="partial", replay_id="cap-g6a-1"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    status="placed",
+                    currency="USD",
+                    totals=(
+                        OrderTotal(label="Grand Total", value=MoneyMagnitude(amount=Decimal("10.00"), currency="USD"), scope="order", basis="before_tenders"),
+                        OrderTotal(label="Grand Total", value=MoneyMagnitude(amount=Decimal("20.00"), currency="USD"), scope="order", basis="before_tenders"),
+                    ),
+                    totals_coverage="partial",
+                ),
+            ),
+        )
+    )
+    eng_g6a.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-r3-g6a-2", observed_at="2026-01-11T10:00:00Z", completeness="partial", replay_id="cap-g6a-2"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    totals=(
+                        OrderTotal(label="Grand Total", value=MoneyMagnitude(amount=Decimal("20.00"), currency="USD"), scope="order", basis="before_tenders"),
+                    ),
+                    totals_coverage="partial",
+                ),
+            ),
+        )
+    )
+    s_g6a = eng_g6a.current_snapshot("amazon", "test-store", "order", "o1")
+    assert sorted(t.value.amount for t in s_g6a.data.totals) == [Decimal("10.00"), Decimal("20.00")]  # type: ignore[union-attr]
+
+    eng_g6b = NormalizationEngine()
+    eng_g6b.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-r3-g6b-1", observed_at="2026-01-10T10:00:00Z", completeness="partial", replay_id="cap-g6b-1"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    status="placed",
+                    currency="USD",
+                    totals=(OrderTotal(label="Grand Total", value=MoneyMagnitude(amount=Decimal("10.00"), currency="USD"), scope="order", basis="before_tenders"),),
+                    totals_coverage="partial",
+                ),
+            ),
+        )
+    )
+    eng_g6b.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-r3-g6b-3", observed_at="2026-01-12T10:00:00Z", completeness="partial", replay_id="cap-g6b-3"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    totals=(OrderTotal(label="Tax", value=MoneyMagnitude(amount=Decimal("3.00"), currency="USD"), scope="order", basis="before_tenders"),),
+                    totals_coverage="partial",
+                ),
+            ),
+        )
+    )
+    eng_g6b.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-r3-g6b-2", observed_at="2026-01-11T10:00:00Z", completeness="partial", replay_id="cap-g6b-2"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    totals=(OrderTotal(label="Grand Total", value=MoneyMagnitude(amount=Decimal("12.00"), currency="USD"), scope="order", basis="before_tenders"),),
+                    totals_coverage="partial",
+                ),
+            ),
+        )
+    )
+    s_g6b = eng_g6b.current_snapshot("amazon", "test-store", "order", "o1")
+    totals_map = {t.label: t.value.amount for t in s_g6b.data.totals}  # type: ignore[union-attr]
+    assert totals_map == {"Grand Total": Decimal("12.00"), "Tax": Decimal("3.00")}
+
+    # GPT #7: 3-observation multi-scope preservation (complete scope B cannot erase scope A line)
+    obs_sa = OrderSnapshotObservation(
+        **_base_meta("obs-r3-g7-a", observed_at="2026-01-10T10:00:00Z", scope="scope-A", completeness="complete", replay_id="cap-g7-a"),
+        orders=(ObservedOrderInput(local_id="o1", status="placed", currency="USD", lines=(ObservedOrderLineInput(id="la", title="A", quantity=1),), lines_coverage="complete"),),
+    )
+    obs_sb1 = OrderSnapshotObservation(
+        **_base_meta("obs-r3-g7-b1", observed_at="2026-01-11T10:00:00Z", scope="scope-B", completeness="partial", replay_id="cap-g7-b1"),
+        orders=(ObservedOrderInput(local_id="o1", status="placed", currency="USD", lines=(ObservedOrderLineInput(id="lb", title="B", quantity=1),), lines_coverage="partial"),),
+    )
+    obs_sb2 = OrderSnapshotObservation(
+        **_base_meta("obs-r3-g7-b2", observed_at="2026-01-12T10:00:00Z", scope="scope-B", completeness="complete", replay_id="cap-g7-b2"),
+        orders=(ObservedOrderInput(local_id="o1", status="placed", currency="USD", lines=(ObservedOrderLineInput(id="lb", title="B", quantity=1),), lines_coverage="complete"),),
+    )
+    e7_1, e7_2 = NormalizationEngine(), NormalizationEngine()
+    for o in (obs_sa, obs_sb1, obs_sb2):
+        e7_1.ingest(o)
+    for o in (obs_sb1, obs_sb2, obs_sa):
+        e7_2.ingest(o)
+    d7_1 = e7_1.current_snapshot("amazon", "test-store", "order", "o1").data.to_public_dict()  # type: ignore[union-attr]
+    d7_2 = e7_2.current_snapshot("amazon", "test-store", "order", "o1").data.to_public_dict()  # type: ignore[union-attr]
+    assert [ln["id"] for ln in d7_1["lines"]] == ["la", "lb"]
+    assert d7_1["lines"] == d7_2["lines"]
+    assert d7_1["coverage"]["lines"]["state"] == d7_2["coverage"]["lines"]["state"] == "partial"
+    assert d7_1["coverage"]["lines"]["scope"] == d7_2["coverage"]["lines"]["scope"] == "scope-B"
+
+    # GPT #8: Tied complete line observations preserve complementary fields in both arrival orders
+    obs_t1 = OrderSnapshotObservation(
+        **_base_meta("obs-r3-g8-1", observed_at="2026-01-10T10:00:00Z", scope="o1", completeness="complete", replay_id="cap-g8-1"),
+        orders=(ObservedOrderInput(local_id="o1", status="placed", currency="USD", lines=(ObservedOrderLineInput(id="l1", title="Widget"),), lines_coverage="complete"),),
+    )
+    obs_t2 = OrderSnapshotObservation(
+        **_base_meta("obs-r3-g8-2", observed_at="2026-01-10T10:00:00Z", scope="o1", completeness="complete", replay_id="cap-g8-2"),
+        orders=(ObservedOrderInput(local_id="o1", status="placed", currency="USD", lines=(ObservedOrderLineInput(id="l1", quantity=2),), lines_coverage="complete"),),
+    )
+    e8_1, e8_2 = NormalizationEngine(), NormalizationEngine()
+    e8_1.ingest(obs_t1)
+    e8_1.ingest(obs_t2)
+    e8_2.ingest(obs_t2)
+    e8_2.ingest(obs_t1)
+    l8_1 = e8_1.current_snapshot("amazon", "test-store", "order", "o1").data.lines[0]  # type: ignore[union-attr,index]
+    l8_2 = e8_2.current_snapshot("amazon", "test-store", "order", "o1").data.lines[0]  # type: ignore[union-attr,index]
+    assert l8_1 == l8_2
+    assert l8_1.title == "Widget" and l8_1.quantity == 2
+
+    # GPT #9, #10 & Claude L2: Pre-restoration payment observations, repeated retractions, older restoration noop
+    eng_lc = NormalizationEngine()
+    eng_lc.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-r3-lc-1", observed_at="2026-01-10T10:00:00Z", replay_id="cap-lc-1"),
+            transactions=(ObservedTransactionInput(local_id="c1", status="completed", amount=SignedMoneyInput(amount=Decimal("-10.00"), currency="USD")),),
+        )
+    )
+    eng_lc.ingest(EntityRetractionObservation(**_base_meta("obs-r3-lc-ret1", observed_at="2026-01-13T10:00:00Z", replay_id="cap-lc-ret1"), target_kind="charge", local_id="c1"))
+    # Repeated retraction at T15 advances retracted_at to T15
+    eng_lc.ingest(EntityRetractionObservation(**_base_meta("obs-r3-lc-ret2", observed_at="2026-01-15T10:00:00Z", replay_id="cap-lc-ret2"), target_kind="charge", local_id="c1"))
+    # Unseen restoration at T14 (< T15) must NOT reactivate!
+    out_lc_oldres = eng_lc.ingest(
+        EntityRestorationObservation(
+            **_base_meta("obs-r3-lc-res14", observed_at="2026-01-14T10:00:00Z", replay_id="cap-lc-res14"),
+            target_kind="charge",
+            local_id="c1",
+            transaction=ObservedTransactionInput(local_id="c1", status="completed", amount=SignedMoneyInput(amount=Decimal("-10.00"), currency="USD")),
+        )
+    )
+    assert out_lc_oldres.effect == "noop"
+    assert eng_lc.current_snapshot("amazon", "test-store", "charge", "c1").retracted is True  # type: ignore[union-attr]
+
+    # Restore at T16 WITHOUT links
+    eng_lc.ingest(
+        EntityRestorationObservation(
+            **_base_meta("obs-r3-lc-res16", observed_at="2026-01-16T10:00:00Z", replay_id="cap-lc-res16"),
+            target_kind="charge",
+            local_id="c1",
+            transaction=ObservedTransactionInput(local_id="c1", status="completed", amount=SignedMoneyInput(amount=Decimal("-10.00"), currency="USD")),
+        )
+    )
+    # Unseen pre-restoration T12 payment observation must NOT repopulate links!
+    out_lc_pre = eng_lc.ingest(
+        PaymentEventsObservation(
+            **_base_meta("obs-r3-lc-pre12", observed_at="2026-01-12T10:00:00Z", replay_id="cap-lc-pre12"),
+            transactions=(
+                ObservedTransactionInput(
+                    local_id="c1",
+                    status="completed",
+                    amount=SignedMoneyInput(amount=Decimal("-10.00"), currency="USD"),
+                    links=ObservedTransactionLinksInput(orders=(OrderLinkInput(order_id="o1", state="confirmed", basis="invoice"),)),
+                ),
+            ),
+        )
+    )
+    assert out_lc_pre.effect == "noop"
+    assert eng_lc.current_snapshot("amazon", "test-store", "charge", "c1").data.links.orders is None  # type: ignore[union-attr]
+
+    # Claude L2: Unseen older restoration at T14 arriving while active after T16 restoration is safe noop
+    out_lc_older_active = eng_lc.ingest(
+        EntityRestorationObservation(
+            **_base_meta("obs-r3-lc-res14b", observed_at="2026-01-14T12:00:00Z", replay_id="cap-lc-res14b"),
+            target_kind="charge",
+            local_id="c1",
+            transaction=ObservedTransactionInput(local_id="c1", status="completed", amount=SignedMoneyInput(amount=Decimal("-10.00"), currency="USD")),
+        )
+    )
+    assert out_lc_older_active.effect == "noop"
+
+    # GPT #11: Planned-tender merge never combines incompatible funding types
+    eng_g11 = NormalizationEngine()
+    eng_g11.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-r3-g11-1", observed_at="2026-01-10T10:00:00Z", completeness="partial", replay_id="cap-g11-1"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    status="placed",
+                    currency="USD",
+                    planned_tenders=(
+                        PlannedTender(id="pt1", type="card", network="Visa", last4="4242", amount=MoneyMagnitude(amount=Decimal("12.00"), currency="USD")),
+                    ),
+                    planned_tenders_coverage="partial",
+                ),
+            ),
+        )
+    )
+    eng_g11.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-r3-g11-2", observed_at="2026-01-11T10:00:00Z", completeness="partial", replay_id="cap-g11-2"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    planned_tenders=(PlannedTender(id="pt1", type="gift_card", amount=None),),
+                    planned_tenders_coverage="partial",
+                ),
+            ),
+        )
+    )
+    pt1 = eng_g11.current_snapshot("amazon", "test-store", "order", "o1").data.planned_tenders[0]  # type: ignore[union-attr,index]
+    assert pt1.type == "gift_card"
+    assert pt1.network is None
+    assert pt1.last4 is None
+    assert pt1.amount is None

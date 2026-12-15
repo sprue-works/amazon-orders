@@ -220,6 +220,7 @@ class _OrderSectionState:
     in_public_coverage: bool
     parser_version: str
     freshness_at: str | None = None
+    observed_scopes: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -252,6 +253,9 @@ class _OrderEntityState:
     line_id_to_source_id: dict[str, str] = field(default_factory=dict)
     line_capture_map: dict[tuple[str, int], str] = field(default_factory=dict)
     line_field_provs: dict[str, dict[str, _ScalarProvenance]] = field(default_factory=dict)
+    totals_group_provs: dict[tuple[str, str, str | None, str, str], _ScalarProvenance] = field(
+        default_factory=dict
+    )
     line_replay_ids: set[str] = field(default_factory=set)
     line_counter: int = 0
     replay_ids: set[str] = field(default_factory=set)
@@ -288,6 +292,10 @@ class _PaymentEntityState:
     links_lines_prov: _ScalarProvenance | None = None
     links_delivery_groups_prov: _ScalarProvenance | None = None
     links_charges_prov: _ScalarProvenance | None = None
+    links_orders_corrected_at: str | None = None
+    links_lines_corrected_at: str | None = None
+    links_delivery_groups_corrected_at: str | None = None
+    links_charges_corrected_at: str | None = None
     restored_at: str | None = None
     scopes: set[str] = field(default_factory=set)
     origin_replay_id: str = ""
@@ -308,6 +316,7 @@ class _StreamState:
     referenced_local_ids: dict[EntityKind, set[str]] = field(
         default_factory=lambda: {"order": set(), "charge": set(), "refund": set()}
     )
+    referenced_line_ids: dict[str, set[str]] = field(default_factory=dict)
     capture_row_index: dict[tuple[str, EntityKind, str, int], str] = field(default_factory=dict)
     capture_source_entity: dict[tuple[str, EntityKind, str, str], str] = field(default_factory=dict)
     local_id_counters: dict[EntityKind, int] = field(
@@ -397,8 +406,8 @@ def _should_replace_scalar(
     explicit_correction: bool,
 ) -> bool:
     if incoming_val is None:
-        return explicit_correction and existing_val is not None
-    if existing_val is None or existing_prov is None:
+        return explicit_correction and (existing_val is not None or existing_prov is None)
+    if existing_prov is None:
         return True
     if explicit_correction:
         return True
@@ -408,6 +417,9 @@ def _should_replace_scalar(
         return False
     if in_ts > cur_ts:
         return True
+    # Preserve explicit clear (existing_val is None with non-None provenance) on tied timestamp.
+    if existing_val is None:
+        return False
     # Total antisymmetric precedence on tied observed_at:
     # completeness rank -> lexical parser_version -> canonical serialized value.
     if _COVERAGE_RANK[incoming_prov.completeness] > _COVERAGE_RANK[existing_prov.completeness]:
@@ -510,6 +522,13 @@ def _section_update_mode(
     if incoming_cov.state == "unknown":
         return "ignore"
     if existing.coverage.state == "unknown":
+        if (
+            existing.freshness_at is not None
+            and incoming_cov.observed_at is not None
+            and utc_datetime_sort_key(incoming_cov.observed_at)
+            <= utc_datetime_sort_key(existing.freshness_at)
+        ):
+            return "ignore"
         return "replace"
 
     assert incoming_cov.observed_at is not None
@@ -519,7 +538,9 @@ def _section_update_mode(
     cur_ts = utc_datetime_sort_key(cur_obs)
     in_rank = _COVERAGE_RANK[incoming_cov.state]
     cur_rank = _COVERAGE_RANK[existing.coverage.state]
-    same_scope = incoming_cov.scope == existing.coverage.scope
+    same_scope = incoming_cov.scope == existing.coverage.scope and (
+        not existing.observed_scopes or existing.observed_scopes == {incoming_cov.scope}
+    )
 
     if not same_scope:
         # Different scope never erases entries observed in another scope.
@@ -785,6 +806,11 @@ def _merge_keyed_planned_tenders(
         inc_wins = prov_cmp > 0 or (
             prov_cmp == 0 and _canonical_value_key(pt) > _canonical_value_key(cur)
         )
+        if cur.type != pt.type:
+            # Never combine amount/network/last4 across incompatible tender types.
+            if inc_wins:
+                by_id[pt.id] = pt
+            continue
         if inc_wins:
             by_id[pt.id] = PlannedTender(
                 id=pt.id,
@@ -832,36 +858,94 @@ def _merge_keyed_adjustments(
     return tuple(merged)
 
 
+def _total_group_key(tot: OrderTotal) -> tuple[str, str, str | None, str, str]:
+    return (tot.label, tot.scope, tot.delivery_group_id, tot.basis, tot.value.currency)
+
+
+def _merge_totals_multiset(
+    cur_items: list[OrderTotal],
+    inc_items: list[OrderTotal],
+) -> list[OrderTotal]:
+    counts_cur: dict[str, int] = {}
+    sample: dict[str, OrderTotal] = {}
+    for tot in cur_items:
+        k = _canonical_value_key(tot)
+        counts_cur[k] = counts_cur.get(k, 0) + 1
+        sample[k] = tot
+    counts_inc: dict[str, int] = {}
+    for tot in inc_items:
+        k = _canonical_value_key(tot)
+        counts_inc[k] = counts_inc.get(k, 0) + 1
+        sample[k] = tot
+    out: list[OrderTotal] = []
+    for k in sorted(sample.keys()):
+        out.extend([sample[k]] * max(counts_cur.get(k, 0), counts_inc.get(k, 0)))
+    return out
+
+
 def _merge_keyed_totals(
     existing: tuple[OrderTotal, ...] | None,
     incoming: tuple[OrderTotal, ...],
     *,
-    prov_cmp: int,
+    incoming_prov: _ScalarProvenance,
+    group_provs: dict[tuple[str, str, str | None, str, str], _ScalarProvenance],
 ) -> tuple[OrderTotal, ...]:
-    """Merge totals across partial/different-scope captures, preserving currency and repeated rows."""
+    """Merge totals using per-key freshness while preserving repeated same-key totals."""
     if not existing:
+        for tot in incoming:
+            gk = _total_group_key(tot)
+            picked = _pick_fresher_provenance(group_provs.get(gk), incoming_prov)
+            if picked is not None:
+                group_provs[gk] = picked
         return tuple(sorted(incoming, key=_canonical_value_key))
 
-    def _slot_keys(items: tuple[OrderTotal, ...]) -> list[tuple[tuple[str, str, str | None, str, str, int], OrderTotal]]:
-        seen_counts: dict[tuple[str, str, str | None, str, str], int] = {}
-        out: list[tuple[tuple[str, str, str | None, str, str, int], OrderTotal]] = []
-        for tot in items:
-            base = (tot.label, tot.scope, tot.delivery_group_id, tot.basis, tot.value.currency)
-            occ = seen_counts.get(base, 0)
-            seen_counts[base] = occ + 1
-            out.append(((*base, occ), tot))
-        return out
+    cur_groups: dict[tuple[str, str, str | None, str, str], list[OrderTotal]] = {}
+    for tot in existing:
+        cur_groups.setdefault(_total_group_key(tot), []).append(tot)
+    inc_groups: dict[tuple[str, str, str | None, str, str], list[OrderTotal]] = {}
+    for tot in incoming:
+        inc_groups.setdefault(_total_group_key(tot), []).append(tot)
 
-    by_key: dict[tuple[str, str, str | None, str, str, int], OrderTotal] = dict(_slot_keys(existing))
-    for k, tot in _slot_keys(incoming):
-        cur = by_key.get(k)
-        if cur is None:
-            by_key[k] = tot
-        elif prov_cmp > 0 or (
-            prov_cmp == 0 and _canonical_value_key(tot) > _canonical_value_key(cur)
-        ):
-            by_key[k] = tot
-    return tuple(sorted(by_key.values(), key=_canonical_value_key))
+    merged_all: list[OrderTotal] = []
+    for gk in sorted(set(cur_groups.keys()) | set(inc_groups.keys())):
+        cur_list = cur_groups.get(gk)
+        inc_list = inc_groups.get(gk)
+        if cur_list is None:
+            assert inc_list is not None
+            merged_all.extend(inc_list)
+            picked = _pick_fresher_provenance(group_provs.get(gk), incoming_prov)
+            if picked is not None:
+                group_provs[gk] = picked
+            continue
+        if inc_list is None:
+            merged_all.extend(cur_list)
+            continue
+
+        cur_gp = group_provs.get(gk)
+        g_cmp = 1 if cur_gp is None else _compare_provenance(incoming_prov, cur_gp)
+        if len(cur_list) == 1 and len(inc_list) == 1:
+            cur_t = cur_list[0]
+            inc_t = inc_list[0]
+            if g_cmp > 0 or (
+                g_cmp == 0 and _canonical_value_key(inc_t) > _canonical_value_key(cur_t)
+            ):
+                merged_all.append(inc_t)
+            else:
+                merged_all.append(cur_t)
+            picked = _pick_fresher_provenance(cur_gp, incoming_prov)
+            if picked is not None:
+                group_provs[gk] = picked
+        elif len(inc_list) >= len(cur_list) and g_cmp > 0:
+            # Complete/larger fresher replacement of a repeated group; preserve exact counts.
+            merged_all.extend(inc_list)
+            group_provs[gk] = incoming_prov
+        else:
+            # Partial subset of repeated totals: merge as multiset without duplicating/clobbering.
+            merged_all.extend(_merge_totals_multiset(cur_list, inc_list))
+            picked = _pick_fresher_provenance(cur_gp, incoming_prov)
+            if picked is not None:
+                group_provs[gk] = picked
+    return tuple(sorted(merged_all, key=_canonical_value_key))
 
 
 def _merge_link_entries(
@@ -869,31 +953,35 @@ def _merge_link_entries(
     incoming: tuple[Any, ...],
     *,
     key_fn: Any,
-    incoming_is_fresher: bool,
+    prov_cmp: int,
     allow_append: bool = True,
 ) -> tuple[Any, ...]:
-    """Conservatively merge non-corrective link tuples without withdrawing, demoting, or promoting unconfirmed shares."""
+    """Conservatively merge non-corrective link tuples commutatively without withdrawing or demoting."""
     if existing is None:
         return incoming
     if not existing:
         return incoming if allow_append else existing
     by_key: dict[Any, Any] = {key_fn(lnk): lnk for lnk in existing}
-    order: list[Any] = [key_fn(lnk) for lnk in existing]
     for inc in incoming:
         k = key_fn(inc)
         cur = by_key.get(k)
         if cur is None:
             if allow_append:
                 by_key[k] = inc
-                order.append(k)
             continue
         # Never demote confirmed -> candidate without explicit correction.
         if cur.state == "confirmed" and inc.state == "candidate":
             continue
         promote = cur.state == "candidate" and inc.state == "confirmed"
-        use_inc = promote or incoming_is_fresher
         merged_state = "confirmed" if (cur.state == "confirmed" or inc.state == "confirmed") else "candidate"
-        merged_basis = inc.basis if use_inc else cur.basis
+        if promote:
+            merged_basis = inc.basis
+        elif prov_cmp > 0:
+            merged_basis = inc.basis
+        elif prov_cmp < 0:
+            merged_basis = cur.basis
+        else:
+            merged_basis = max(cur.basis, inc.basis)
 
         # On promotion (candidate -> confirmed), NEVER carry over unconfirmed candidate
         # allocation shares or line quantities; retain only fields supported by confirmed evidence.
@@ -909,12 +997,20 @@ def _merge_link_entries(
                 or cur_amt is not None
                 or inc_amt is not None
             )
-            if use_inc and inc_amt is not None:
+            if cur_amt is None:
                 merged_amt = inc_amt
-            elif cur_amt is not None:
+            elif inc_amt is None:
+                merged_amt = cur_amt
+            elif prov_cmp > 0:
+                merged_amt = inc_amt
+            elif prov_cmp < 0:
                 merged_amt = cur_amt
             else:
-                merged_amt = inc_amt
+                merged_amt = (
+                    inc_amt
+                    if _canonical_value_key(inc_amt) > _canonical_value_key(cur_amt)
+                    else cur_amt
+                )
 
         if isinstance(cur, OrderLink):
             kwargs: dict[str, Any] = {
@@ -946,11 +1042,16 @@ def _merge_link_entries(
                     or cur_qty is not None
                     or inc_qty is not None
                 ):
-                    kwargs["quantity"] = (
-                        inc_qty
-                        if (use_inc and inc_qty is not None)
-                        else (cur_qty if cur_qty is not None else inc_qty)
-                    )
+                    if cur_qty is None:
+                        kwargs["quantity"] = inc_qty
+                    elif inc_qty is None:
+                        kwargs["quantity"] = cur_qty
+                    elif prov_cmp > 0:
+                        kwargs["quantity"] = inc_qty
+                    elif prov_cmp < 0:
+                        kwargs["quantity"] = cur_qty
+                    else:
+                        kwargs["quantity"] = max(cur_qty, inc_qty)
             by_key[k] = LineLink(**kwargs)
         elif isinstance(cur, DeliveryGroupLink):
             kwargs = {
@@ -971,7 +1072,7 @@ def _merge_link_entries(
             if has_amt_field:
                 kwargs["amount"] = merged_amt
             by_key[k] = ChargeLink(**kwargs)
-    return tuple(by_key[k] for k in order)
+    return tuple(by_key[k] for k in sorted(by_key.keys()))
 
 
 def _build_order_pending_record(
@@ -1107,8 +1208,8 @@ def _merge_single_line(
         if field_name not in fset:
             return current
         if incoming is None:
-            if explicit_correction and current is not None:
-                line_field_provs.pop(field_name, None)
+            if explicit_correction:
+                line_field_provs[field_name] = incoming_prov
                 return None
             return current
         cur_prov = line_field_provs.get(field_name)
@@ -1179,10 +1280,13 @@ def _merge_tender_fields(
     """Merge TenderHint subfields (type, network, last4) with independent per-subfield provenance."""
     if incoming is None:
         if explicit_correction:
-            return None, None, None, None
+            return None, incoming_prov, incoming_prov, incoming_prov
         return current, type_prov, network_prov, last4_prov
 
     if current is None:
+        if not explicit_correction and type_prov is not None:
+            if _compare_provenance(incoming_prov, type_prov) <= 0:
+                return None, type_prov, network_prov, last4_prov
         return (
             incoming,
             incoming_prov,
@@ -1262,6 +1366,7 @@ def _record_links_referenced_ids(
     if links_in.lines:
         for llnk in links_in.lines:
             stream.referenced_local_ids["order"].add(llnk.order_id)
+            stream.referenced_line_ids.setdefault(llnk.order_id, set()).add(llnk.line_id)
     if links_in.delivery_groups:
         for dlnk in links_in.delivery_groups:
             stream.referenced_local_ids["order"].add(dlnk.order_id)
@@ -1324,10 +1429,7 @@ class NormalizationEngine:
 
         replay_key = _canonical_observation_replay_key(obs)
         prev_replay_obs_at = staged.processed_replays.get(replay_key)
-        is_exact_historical_replay = prev_replay_obs_at is not None and (
-            obs.kind in ("entity_retraction", "entity_restoration", "link_correction")
-            or utc_datetime_sort_key(obs.observed_at) <= utc_datetime_sort_key(prev_replay_obs_at)
-        )
+        is_exact_historical_replay = prev_replay_obs_at is not None
 
         if not is_exact_historical_replay:
             if isinstance(obs, EmptyStoreInitObservation):
@@ -1413,6 +1515,9 @@ class NormalizationEngine:
                 if obs.lines:
                     for llnk in obs.lines:
                         staged.referenced_local_ids["order"].add(llnk.order_id)
+                        staged.referenced_line_ids.setdefault(llnk.order_id, set()).add(
+                            llnk.line_id
+                        )
                 if obs.delivery_groups:
                     for dlnk in obs.delivery_groups:
                         staged.referenced_local_ids["order"].add(dlnk.order_id)
@@ -1437,10 +1542,10 @@ class NormalizationEngine:
         else:
             effect = "noop"
 
-        if effect != "unresolved":
+        if effect != "unresolved" and not is_exact_historical_replay:
             if prev_replay_obs_at is None or utc_datetime_sort_key(
                 obs.observed_at
-            ) > utc_datetime_sort_key(prev_replay_obs_at):
+            ) < utc_datetime_sort_key(prev_replay_obs_at):
                 staged.processed_replays[replay_key] = obs.observed_at
 
         staged.sanitized_observations.append(obs)
@@ -1521,24 +1626,23 @@ class NormalizationEngine:
         unresolved: list[UnresolvedObservation],
         review_flags: list[ReviewFlag],
     ) -> None:
-        # Preserve historical capture-to-entity bindings independently of current source_id ownership.
-        if (
-            order_in.local_id is None
-            and order_in.source_id is not None
-            and ("order", order_in.source_id) not in stream.source_id_index
-        ):
+        # Preserve historical capture-to-entity bindings independently of current source_id ownership,
+        # even if the old source_id was subsequently reassigned to a different order!
+        if order_in.local_id is None and order_in.source_id is not None:
             hist_id = stream.capture_source_entity.get(
                 (obs.replay_id, "order", obs.scope, order_in.source_id)
             )
             if hist_id is not None:
-                hist_ent = stream.orders.get(hist_id)
-                if hist_ent is not None and (
-                    hist_ent.retracted
-                    or hist_ent.restored_at is not None
-                    or (hist_ent.source_id is not None and hist_ent.source_id != order_in.source_id)
-                ):
-                    hist_ent.replay_ids.add(obs.replay_id)
-                    return
+                cur_owner = stream.source_id_index.get(("order", order_in.source_id))
+                if cur_owner != hist_id:
+                    hist_ent = stream.orders.get(hist_id)
+                    if hist_ent is not None and (
+                        hist_ent.retracted
+                        or hist_ent.restored_at is not None
+                        or (hist_ent.source_id is not None and hist_ent.source_id != order_in.source_id)
+                    ):
+                        hist_ent.replay_ids.add(obs.replay_id)
+                        return
 
         local_id, existing = _resolve_order_identity(
             stream,
@@ -1633,6 +1737,16 @@ class NormalizationEngine:
                 return
             raise single_issue_error("entity_retracted")
 
+        # Unseen ordinary observation predating the current restoration must not alter restored state.
+        if (
+            existing.restored_at is not None
+            and not order_in.explicit_correction
+            and utc_datetime_sort_key(obs.observed_at)
+            < utc_datetime_sort_key(existing.restored_at)
+        ):
+            existing.replay_ids.add(obs.replay_id)
+            return
+
         assert existing.last_record is not None
         prev_fingerprint = _strip_observed_at_for_fingerprint(existing.last_record)
         working = copy.deepcopy(existing)
@@ -1649,8 +1763,8 @@ class NormalizationEngine:
                 explicit_correction=order_in.explicit_correction,
             ):
                 working.placed = order_in.placed
-                working.placed_prov = scalar_prov if order_in.placed is not None else None
-        elif obs.event_date is not None and working.placed is None:
+                working.placed_prov = scalar_prov
+        elif obs.event_date is not None and working.placed is None and working.placed_prov is None:
             working.placed = obs.event_date
             working.placed_prov = scalar_prov
 
@@ -1682,7 +1796,7 @@ class NormalizationEngine:
             explicit_correction=order_in.explicit_correction,
         ):
             working.merchant = order_in.merchant
-            working.merchant_prov = scalar_prov if order_in.merchant is not None else None
+            working.merchant_prov = scalar_prov
 
         if "extensions" in fset and _should_replace_scalar(
             working.extensions,
@@ -1692,7 +1806,7 @@ class NormalizationEngine:
             explicit_correction=order_in.explicit_correction,
         ):
             working.extensions = order_in.extensions
-            working.extensions_prov = scalar_prov if order_in.extensions is not None else None
+            working.extensions_prov = scalar_prov
 
         self._merge_order_sections_into_state(
             stream,
@@ -1734,6 +1848,10 @@ class NormalizationEngine:
                     picked = _pick_fresher_provenance(cur_fprovs.get(fname), fprov)
                     if picked is not None:
                         cur_fprovs[fname] = picked
+            for gk, gprov in working.totals_group_provs.items():
+                picked = _pick_fresher_provenance(existing.totals_group_provs.get(gk), gprov)
+                if picked is not None:
+                    existing.totals_group_provs[gk] = picked
             if order_in.source_id is not None:
                 stream.capture_source_entity[
                     (obs.replay_id, "order", obs.scope, order_in.source_id)
@@ -1757,6 +1875,7 @@ class NormalizationEngine:
             for attr in ("lines", "delivery_groups", "adjustments", "planned_tenders", "totals"):
                 cur_sec: _OrderSectionState = getattr(existing, attr)
                 wrk_sec: _OrderSectionState = getattr(working, attr)
+                cur_sec.observed_scopes.update(wrk_sec.observed_scopes)
                 cur_fresh = cur_sec.freshness_at or cur_sec.coverage.observed_at
                 wrk_fresh = wrk_sec.freshness_at or wrk_sec.coverage.observed_at
                 if wrk_fresh is not None and (
@@ -1950,10 +2069,11 @@ class NormalizationEngine:
                 explicit_correction=order_in.explicit_correction,
             )
             if mode != "ignore":
+                in_scope_set = {in_lines_cov.scope} if in_lines_cov.scope is not None else set()
                 if order_in.lines is None:
                     if mode == "replace":
                         order.lines = _OrderSectionState(
-                            None, in_lines_cov, True, obs.parser_version, obs.observed_at
+                            None, in_lines_cov, True, obs.parser_version, obs.observed_at, set()
                         )
                         if order_in.explicit_correction:
                             order.line_field_provs.clear()
@@ -1973,10 +2093,37 @@ class NormalizationEngine:
                             review_flags=review_flags,
                         )
                         if probe_res is not None:
-                            probe_lines, _ = probe_res
-                            if order.lines.value is None or _canonical_value_key(
-                                probe_lines
-                            ) > _canonical_value_key(order.lines.value):
+                            probe_lines, probe_in_ids = probe_res
+                            # Tied complete observations over identical line IDs merge complementary
+                            # fields via per-field canonical precedence (100% commutative).
+                            if probe_in_ids == existing_line_ids:
+                                accept_tie = True
+                            else:
+                                # Different line sets on tied complete capture: compare fresh incoming vs existing.
+                                fresh_order = copy.deepcopy(order)
+                                fresh_order.lines = _OrderSectionState(
+                                    None, CoverageEntry(state="unknown"), True, obs.parser_version
+                                )
+                                fresh_order.line_field_provs = {}
+                                fresh_res = self._merge_order_lines(
+                                    stream,
+                                    obs,
+                                    fresh_order,
+                                    order_in.lines,
+                                    replace_all=True,
+                                    explicit_correction=False,
+                                    unresolved=unresolved,
+                                    review_flags=review_flags,
+                                )
+                                accept_tie = fresh_res is not None and (
+                                    order.lines.value is None
+                                    or _canonical_value_key(fresh_res[0])
+                                    > _canonical_value_key(order.lines.value)
+                                )
+                                if accept_tie and fresh_res is not None:
+                                    probe_order = fresh_order
+                                    probe_lines = fresh_res[0]
+                            if accept_tie:
                                 order.line_source_id_map = probe_order.line_source_id_map
                                 order.line_id_to_source_id = probe_order.line_id_to_source_id
                                 order.line_capture_map = probe_order.line_capture_map
@@ -1992,6 +2139,7 @@ class NormalizationEngine:
                                         order.lines.freshness_at or order.lines.coverage.observed_at,
                                         obs.observed_at,
                                     ),
+                                    in_scope_set,
                                 )
                     else:
                         merged_res = self._merge_order_lines(
@@ -2018,6 +2166,11 @@ class NormalizationEngine:
                                 obs.observed_at
                                 if order_in.explicit_correction
                                 else _max_timestamp(cur_fresh, obs.observed_at)
+                            )
+                            new_scopes = (
+                                set(in_scope_set)
+                                if is_replace
+                                else (set(order.lines.observed_scopes) | in_scope_set)
                             )
                             # Determine resulting coverage symmetrically when merging partial/different-scope updates.
                             if is_replace:
@@ -2072,6 +2225,7 @@ class NormalizationEngine:
                                     True,
                                     new_pv,
                                     new_fresh,
+                                    new_scopes,
                                 )
                             elif cur_fresh is None or utc_datetime_sort_key(
                                 obs.observed_at
@@ -2085,7 +2239,10 @@ class NormalizationEngine:
                                     True,
                                     obs.parser_version,
                                     obs.observed_at,
+                                    new_scopes,
                                 )
+                            else:
+                                order.lines.observed_scopes.update(new_scopes)
 
         # 2. Other structured sections: delivery_groups, adjustments, planned_tenders, totals
         section_specs: list[tuple[str, Any, CoverageState | None, bool]] = [
@@ -2131,6 +2288,12 @@ class NormalizationEngine:
             )
             if mode == "ignore":
                 continue
+            in_sec_scopes = {in_cov.scope} if in_cov.scope is not None else set()
+            in_prov = _ScalarProvenance(
+                observed_at=obs.observed_at,
+                completeness=in_cov.state,
+                parser_version=obs.parser_version,
+            )
             if mode == "replace_tie":
                 if in_val is not None and (
                     existing_sec.value is None
@@ -2140,9 +2303,18 @@ class NormalizationEngine:
                         order,
                         attr,
                         _OrderSectionState(
-                            in_val, in_cov, include_cov, obs.parser_version, obs.observed_at
+                            in_val,
+                            in_cov,
+                            include_cov,
+                            obs.parser_version,
+                            obs.observed_at,
+                            in_sec_scopes,
                         ),
                     )
+                    if attr == "totals":
+                        order.totals_group_provs = {
+                            _total_group_key(tot): in_prov for tot in in_val
+                        }
                 continue
             if mode == "replace" or in_val is None:
                 if mode == "replace":
@@ -2150,9 +2322,20 @@ class NormalizationEngine:
                         order,
                         attr,
                         _OrderSectionState(
-                            in_val, in_cov, include_cov, obs.parser_version, obs.observed_at
+                            in_val,
+                            in_cov,
+                            include_cov,
+                            obs.parser_version,
+                            obs.observed_at,
+                            in_sec_scopes if in_val is not None else set(),
                         ),
                     )
+                    if attr == "totals":
+                        order.totals_group_provs = (
+                            {_total_group_key(tot): in_prov for tot in in_val}
+                            if in_val is not None
+                            else {}
+                        )
                 continue
 
             # Keyed merge preserving unobserved entries across partial or different-scope views.
@@ -2165,11 +2348,6 @@ class NormalizationEngine:
                 )
                 if cur_fresh is not None
                 else None
-            )
-            in_prov = _ScalarProvenance(
-                observed_at=obs.observed_at,
-                completeness=in_cov.state,
-                parser_version=obs.parser_version,
             )
             prov_cmp = 1 if cur_prov is None else _compare_provenance(in_prov, cur_prov)
             if attr == "delivery_groups":
@@ -2186,7 +2364,10 @@ class NormalizationEngine:
                 )
             else:
                 merged_val = _merge_keyed_totals(
-                    existing_sec.value, in_val, prov_cmp=prov_cmp
+                    existing_sec.value,
+                    in_val,
+                    incoming_prov=in_prov,
+                    group_provs=order.totals_group_provs,
                 )
 
             cur_cov = existing_sec.coverage
@@ -2239,6 +2420,7 @@ class NormalizationEngine:
                     default_observed_at=obs.observed_at,
                 )
             new_fresh = _max_timestamp(cur_fresh, obs.observed_at)
+            merged_scopes = set(existing_sec.observed_scopes) | in_sec_scopes
             setattr(
                 order,
                 attr,
@@ -2248,6 +2430,7 @@ class NormalizationEngine:
                     include_cov,
                     obs.parser_version if prov_cmp > 0 else existing_sec.parser_version,
                     new_fresh,
+                    merged_scopes,
                 ),
             )
 
@@ -2297,7 +2480,11 @@ class NormalizationEngine:
     ) -> tuple[tuple[OrderLine, ...], set[str]] | None:
         existing_lines: tuple[OrderLine, ...] = order.lines.value or ()
         existing_by_id: dict[str, OrderLine] = {ln.id: ln for ln in existing_lines}
-        used_ids: set[str] = set(existing_by_id.keys()) | set(order.line_source_id_map.values())
+        used_ids: set[str] = (
+            set(existing_by_id.keys())
+            | set(order.line_source_id_map.values())
+            | set(stream.referenced_line_ids.get(order.local_id, set()))
+        )
         # Reserve explicit IDs appearing anywhere in this capture before minting anonymous IDs.
         for ln in incoming_lines:
             if ln.id is not None:
@@ -2455,14 +2642,28 @@ class NormalizationEngine:
         explicit_correction: bool,
         incoming_prov: _ScalarProvenance | None = None,
         existing_section_provs: dict[str, _ScalarProvenance | None] | None = None,
-    ) -> tuple[ChargeLinks | RefundLinks, dict[str, _ScalarProvenance | None]]:
+        existing_corrected_at: dict[str, str | None] | None = None,
+    ) -> tuple[
+        ChargeLinks | RefundLinks,
+        dict[str, _ScalarProvenance | None],
+        dict[str, str | None],
+    ]:
         provs: dict[str, _ScalarProvenance | None] = dict(existing_section_provs or {})
+        corrected_ats: dict[str, str | None] = dict(existing_corrected_at or {})
         if links_in is None:
             if existing is not None:
-                return existing, provs
+                return existing, provs, corrected_ats
             if kind == "charge":
-                return ChargeLinks(orders=None, lines=None, delivery_groups=None), provs
-            return RefundLinks(orders=None, lines=None, delivery_groups=None, charges=None), provs
+                return (
+                    ChargeLinks(orders=None, lines=None, delivery_groups=None),
+                    provs,
+                    corrected_ats,
+                )
+            return (
+                RefundLinks(orders=None, lines=None, delivery_groups=None, charges=None),
+                provs,
+                corrected_ats,
+            )
 
         fset = links_in.model_fields_set
         _record_links_referenced_ids(stream, links_in)
@@ -2481,30 +2682,42 @@ class NormalizationEngine:
             resolved_inc: tuple[Any, ...] | None,
             key_fn: Any,
         ) -> tuple[Any, ...] | None:
-            if resolved_inc is None:
-                if explicit_correction:
-                    provs[sec] = incoming_prov
-                    return None
-                return cur
             if explicit_correction:
                 provs[sec] = incoming_prov
+                if incoming_prov is not None:
+                    corrected_ats[sec] = _max_timestamp(
+                        corrected_ats.get(sec), incoming_prov.observed_at
+                    )
                 return resolved_inc
+
+            if resolved_inc is None:
+                return cur
+
+            # Never let non-corrective evidence at or before an explicit correction/restoration
+            # resurrect withdrawn links, restore cleared shares, or alter corrected states.
+            corr_at = corrected_ats.get(sec)
+            if (
+                corr_at is not None
+                and incoming_prov is not None
+                and utc_datetime_sort_key(incoming_prov.observed_at)
+                <= utc_datetime_sort_key(corr_at)
+            ):
+                return cur
+
             cur_p = provs.get(sec)
             cmp = _prov_cmp(sec)
             if cur is None:
                 if cur_p is not None and cmp <= 0:
-                    # Explicitly cleared at cur_p >= incoming: do not resurrect from stale evidence.
                     return None
                 provs[sec] = _pick_fresher_provenance(cur_p, incoming_prov)
                 return resolved_inc
             if len(cur) == 0 and cur_p is not None and cmp <= 0:
-                # Explicitly withdrawn at cur_p >= incoming: do not resurrect from stale evidence.
                 return cur
             merged = _merge_link_entries(
                 cur,
                 resolved_inc,
                 key_fn=key_fn,
-                incoming_is_fresher=(cmp > 0),
+                prov_cmp=cmp,
                 allow_append=(cmp >= 0),
             )
             if cmp > 0:
@@ -2537,7 +2750,11 @@ class NormalizationEngine:
         )
 
         if kind == "charge":
-            return ChargeLinks(orders=orders, lines=lines, delivery_groups=delivery_groups), provs
+            return (
+                ChargeLinks(orders=orders, lines=lines, delivery_groups=delivery_groups),
+                provs,
+                corrected_ats,
+            )
 
         cur_charges = existing.charges if isinstance(existing, RefundLinks) else None
         if "charges" not in fset:
@@ -2553,6 +2770,7 @@ class NormalizationEngine:
                 charges=charges,
             ),
             provs,
+            corrected_ats,
         )
 
     def _apply_transaction_input(
@@ -2599,23 +2817,24 @@ class NormalizationEngine:
                 raise single_issue_error("ambiguous_entity_identity")
             target_id = tx_in.local_id
         elif tx_in.source_id is not None:
+            # Check historical capture-to-entity bindings BEFORE current source_id ownership
+            # so reparsing an old capture cannot overwrite a different entity reusing the freed source_id.
+            hist_id = stream.capture_source_entity.get(
+                (obs.replay_id, kind, obs.scope, tx_in.source_id)
+            )
+            if hist_id is not None and by_source != hist_id:
+                hist_ent = stream.payments.get((kind, hist_id))
+                if hist_ent is not None and (
+                    hist_ent.retracted
+                    or hist_ent.restored_at is not None
+                    or (hist_ent.source_id is not None and hist_ent.source_id != tx_in.source_id)
+                ):
+                    hist_ent.replay_ids.add(obs.replay_id)
+                    return
             if by_source is not None:
                 target_id = by_source
                 existing = stream.payments.get((kind, target_id))
             else:
-                # Preserve historical capture-to-entity bindings independently of current source_id ownership.
-                hist_id = stream.capture_source_entity.get(
-                    (obs.replay_id, kind, obs.scope, tx_in.source_id)
-                )
-                if hist_id is not None:
-                    hist_ent = stream.payments.get((kind, hist_id))
-                    if hist_ent is not None and (
-                        hist_ent.retracted
-                        or hist_ent.restored_at is not None
-                        or (hist_ent.source_id is not None and hist_ent.source_id != tx_in.source_id)
-                    ):
-                        hist_ent.replay_ids.add(obs.replay_id)
-                        return
                 target_id = _mint_local_id(stream, kind, extra_reserved=extra_reserved_ids)
         elif tx_in.local_id is not None:
             target_id = tx_in.local_id
@@ -2690,7 +2909,7 @@ class NormalizationEngine:
         tx_date = tx_in.date if "date" in tx_in.model_fields_set else obs.event_date
 
         if existing is None:
-            links, link_provs = self._resolve_tx_links(
+            links, link_provs, link_corrs = self._resolve_tx_links(
                 stream,
                 kind,
                 tx_in.links,
@@ -2731,6 +2950,10 @@ class NormalizationEngine:
                 links_lines_prov=link_provs.get("lines"),
                 links_delivery_groups_prov=link_provs.get("delivery_groups"),
                 links_charges_prov=link_provs.get("charges"),
+                links_orders_corrected_at=link_corrs.get("orders"),
+                links_lines_corrected_at=link_corrs.get("lines"),
+                links_delivery_groups_corrected_at=link_corrs.get("delivery_groups"),
+                links_charges_corrected_at=link_corrs.get("charges"),
                 scopes={obs.scope},
                 origin_replay_id=obs.replay_id,
                 replay_ids={obs.replay_id},
@@ -2769,6 +2992,16 @@ class NormalizationEngine:
                 return
             raise single_issue_error("entity_retracted")
 
+        # Unseen ordinary observation predating the current restoration must not alter restored state.
+        if (
+            existing.restored_at is not None
+            and not tx_in.explicit_correction
+            and utc_datetime_sort_key(obs.observed_at)
+            < utc_datetime_sort_key(existing.restored_at)
+        ):
+            existing.replay_ids.add(obs.replay_id)
+            return
+
         assert existing.last_record is not None
         prev_fingerprint = _strip_observed_at_for_fingerprint(existing.last_record)
         prev_links_canon, prev_orders, prev_charges = _extract_links_ids(existing.last_record)
@@ -2799,8 +3032,8 @@ class NormalizationEngine:
                 explicit_correction=tx_in.explicit_correction,
             ):
                 working.date = tx_in.date
-                working.date_prov = scalar_prov if tx_in.date is not None else None
-        elif obs.event_date is not None and working.date is None:
+                working.date_prov = scalar_prov
+        elif obs.event_date is not None and working.date is None and working.date_prov is None:
             working.date = obs.event_date
             working.date_prov = scalar_prov
 
@@ -2838,7 +3071,7 @@ class NormalizationEngine:
             explicit_correction=tx_in.explicit_correction,
         ):
             working.extensions = tx_in.extensions
-            working.extensions_prov = scalar_prov if tx_in.extensions is not None else None
+            working.extensions_prov = scalar_prov
 
         existing_link_provs: dict[str, _ScalarProvenance | None] = {
             "orders": working.links_orders_prov,
@@ -2846,7 +3079,13 @@ class NormalizationEngine:
             "delivery_groups": working.links_delivery_groups_prov,
             "charges": working.links_charges_prov,
         }
-        working.links, new_link_provs = self._resolve_tx_links(
+        existing_link_corrs: dict[str, str | None] = {
+            "orders": working.links_orders_corrected_at,
+            "lines": working.links_lines_corrected_at,
+            "delivery_groups": working.links_delivery_groups_corrected_at,
+            "charges": working.links_charges_corrected_at,
+        }
+        working.links, new_link_provs, new_link_corrs = self._resolve_tx_links(
             stream,
             kind,
             tx_in.links,
@@ -2854,11 +3093,16 @@ class NormalizationEngine:
             explicit_correction=tx_in.explicit_correction,
             incoming_prov=scalar_prov,
             existing_section_provs=existing_link_provs,
+            existing_corrected_at=existing_link_corrs,
         )
         working.links_orders_prov = new_link_provs.get("orders")
         working.links_lines_prov = new_link_provs.get("lines")
         working.links_delivery_groups_prov = new_link_provs.get("delivery_groups")
         working.links_charges_prov = new_link_provs.get("charges")
+        working.links_orders_corrected_at = new_link_corrs.get("orders")
+        working.links_lines_corrected_at = new_link_corrs.get("lines")
+        working.links_delivery_groups_corrected_at = new_link_corrs.get("delivery_groups")
+        working.links_charges_corrected_at = new_link_corrs.get("charges")
 
         if _should_replace_scalar(
             working.view,
@@ -2929,6 +3173,19 @@ class NormalizationEngine:
             existing.links_charges_prov = _pick_fresher_provenance(
                 existing.links_charges_prov, working.links_charges_prov
             )
+            existing.links_orders_corrected_at = _max_timestamp(
+                existing.links_orders_corrected_at, working.links_orders_corrected_at
+            )
+            existing.links_lines_corrected_at = _max_timestamp(
+                existing.links_lines_corrected_at, working.links_lines_corrected_at
+            )
+            existing.links_delivery_groups_corrected_at = _max_timestamp(
+                existing.links_delivery_groups_corrected_at,
+                working.links_delivery_groups_corrected_at,
+            )
+            existing.links_charges_corrected_at = _max_timestamp(
+                existing.links_charges_corrected_at, working.links_charges_corrected_at
+            )
             return
 
         new_links_canon, new_orders, new_charges = _extract_links_ids(candidate)
@@ -2985,6 +3242,13 @@ class NormalizationEngine:
                 return
             raise single_issue_error("entity_retracted")
 
+        # Unseen sparse summary predating the current restoration must not alter restored state.
+        if entity.restored_at is not None and utc_datetime_sort_key(
+            obs.observed_at
+        ) < utc_datetime_sort_key(entity.restored_at):
+            entity.replay_ids.add(obs.replay_id)
+            return
+
         assert entity.last_record is not None
         prev_fingerprint = _strip_observed_at_for_fingerprint(entity.last_record)
         prev_links_canon, prev_orders, prev_charges = _extract_links_ids(entity.last_record)
@@ -3018,7 +3282,7 @@ class NormalizationEngine:
             working.status_prov = scalar_prov
 
         if "date" in summary.model_fields_set and summary.date is not None:
-            if working.date is None or _should_replace_scalar(
+            if _should_replace_scalar(
                 working.date,
                 working.date_prov,
                 summary.date,
@@ -3027,7 +3291,7 @@ class NormalizationEngine:
             ):
                 working.date = summary.date
                 working.date_prov = scalar_prov
-        elif obs.event_date is not None and working.date is None:
+        elif obs.event_date is not None and working.date is None and working.date_prov is None:
             working.date = obs.event_date
             working.date_prov = scalar_prov
 
@@ -3070,7 +3334,13 @@ class NormalizationEngine:
                 "delivery_groups": working.links_delivery_groups_prov,
                 "charges": working.links_charges_prov,
             }
-            working.links, new_link_provs = self._resolve_tx_links(
+            existing_link_corrs: dict[str, str | None] = {
+                "orders": working.links_orders_corrected_at,
+                "lines": working.links_lines_corrected_at,
+                "delivery_groups": working.links_delivery_groups_corrected_at,
+                "charges": working.links_charges_corrected_at,
+            }
+            working.links, new_link_provs, _ = self._resolve_tx_links(
                 stream,
                 working.kind,
                 summary.links,
@@ -3078,6 +3348,7 @@ class NormalizationEngine:
                 explicit_correction=False,
                 incoming_prov=scalar_prov,
                 existing_section_provs=existing_link_provs,
+                existing_corrected_at=existing_link_corrs,
             )
             working.links_orders_prov = new_link_provs.get("orders")
             working.links_lines_prov = new_link_provs.get("lines")
@@ -3227,16 +3498,25 @@ class NormalizationEngine:
                 else tuple(_resolve_order_link(stream, lnk) for lnk in obs.orders)
             )
             working.links_orders_prov = scalar_prov
+            working.links_orders_corrected_at = _max_timestamp(
+                working.links_orders_corrected_at, obs.observed_at
+            )
 
         lines = working.links.lines
         if "lines" in fset and _can_apply_link_sec(working.links_lines_prov):
             lines = obs.lines
             working.links_lines_prov = scalar_prov
+            working.links_lines_corrected_at = _max_timestamp(
+                working.links_lines_corrected_at, obs.observed_at
+            )
 
         delivery_groups = working.links.delivery_groups
         if "delivery_groups" in fset and _can_apply_link_sec(working.links_delivery_groups_prov):
             delivery_groups = obs.delivery_groups
             working.links_delivery_groups_prov = scalar_prov
+            working.links_delivery_groups_corrected_at = _max_timestamp(
+                working.links_delivery_groups_corrected_at, obs.observed_at
+            )
 
         if working.kind == "charge":
             working.links = ChargeLinks(
@@ -3250,6 +3530,9 @@ class NormalizationEngine:
             if "charges" in fset and _can_apply_link_sec(working.links_charges_prov):
                 charges = obs.charges
                 working.links_charges_prov = scalar_prov
+                working.links_charges_corrected_at = _max_timestamp(
+                    working.links_charges_corrected_at, obs.observed_at
+                )
             working.links = RefundLinks(
                 orders=orders,
                 lines=lines,
@@ -3288,6 +3571,19 @@ class NormalizationEngine:
             )
             entity.links_charges_prov = _pick_fresher_provenance(
                 entity.links_charges_prov, working.links_charges_prov
+            )
+            entity.links_orders_corrected_at = _max_timestamp(
+                entity.links_orders_corrected_at, working.links_orders_corrected_at
+            )
+            entity.links_lines_corrected_at = _max_timestamp(
+                entity.links_lines_corrected_at, working.links_lines_corrected_at
+            )
+            entity.links_delivery_groups_corrected_at = _max_timestamp(
+                entity.links_delivery_groups_corrected_at,
+                working.links_delivery_groups_corrected_at,
+            )
+            entity.links_charges_corrected_at = _max_timestamp(
+                entity.links_charges_corrected_at, working.links_charges_corrected_at
             )
             v_prov = _pick_fresher_provenance(entity.view_prov, working.view_prov)
             assert v_prov is not None
@@ -3331,6 +3627,7 @@ class NormalizationEngine:
             source_id=obs.source_id,
         )
         if entity.retracted:
+            entity.retracted_at = _max_timestamp(entity.retracted_at, obs.observed_at)
             entity.replay_ids.add(obs.replay_id)
             return
         # Historical retraction from before a later restoration must not undo the restoration.
@@ -3391,6 +3688,12 @@ class NormalizationEngine:
                 entity.replay_ids.add(obs.replay_id)
                 return
         else:
+            # Older historical restoration arriving after a newer restoration is a safe no-op.
+            if entity.restored_at is not None and utc_datetime_sort_key(
+                obs.observed_at
+            ) < utc_datetime_sort_key(entity.restored_at):
+                entity.replay_ids.add(obs.replay_id)
+                return
             if not (
                 obs.replay_id in entity.replay_ids
                 and entity.last_record is not None
@@ -3521,7 +3824,7 @@ class NormalizationEngine:
             if owner is not None and owner != target_id:
                 raise single_issue_error("ambiguous_entity_identity")
         working = copy.deepcopy(entity)
-        links, link_provs = self._resolve_tx_links(
+        links, _, _ = self._resolve_tx_links(
             stream,
             working.kind,
             tx_in.links,
@@ -3549,19 +3852,19 @@ class NormalizationEngine:
         working.status_prov = scalar_prov
         working.amount_prov = scalar_prov
         working.view_prov = scalar_prov
-        working.date_prov = scalar_prov if tx_date is not None else None
-        working.tender_type_prov = scalar_prov if tx_in.tender is not None else None
-        working.tender_network_prov = (
-            scalar_prov if (tx_in.tender is not None and tx_in.tender.network is not None) else None
-        )
-        working.tender_last4_prov = (
-            scalar_prov if (tx_in.tender is not None and tx_in.tender.last4 is not None) else None
-        )
-        working.extensions_prov = scalar_prov if tx_in.extensions is not None else None
-        working.links_orders_prov = link_provs.get("orders")
-        working.links_lines_prov = link_provs.get("lines")
-        working.links_delivery_groups_prov = link_provs.get("delivery_groups")
-        working.links_charges_prov = link_provs.get("charges")
+        working.date_prov = scalar_prov
+        working.tender_type_prov = scalar_prov
+        working.tender_network_prov = scalar_prov
+        working.tender_last4_prov = scalar_prov
+        working.extensions_prov = scalar_prov
+        working.links_orders_prov = scalar_prov
+        working.links_lines_prov = scalar_prov
+        working.links_delivery_groups_prov = scalar_prov
+        working.links_charges_prov = scalar_prov
+        working.links_orders_corrected_at = obs.observed_at
+        working.links_lines_corrected_at = obs.observed_at
+        working.links_delivery_groups_corrected_at = obs.observed_at
+        working.links_charges_corrected_at = obs.observed_at
         working.scopes.add(obs.scope)
         working.replay_ids.add(obs.replay_id)
 
