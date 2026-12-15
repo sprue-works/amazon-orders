@@ -1559,3 +1559,70 @@ def test_permission_error_in_cli_does_not_leak_raw_input_path(tmp_path: Path) ->
     assert "Permission denied" in proc.stderr
     assert "morgan@example.com" not in proc.stderr
     assert "114-3941689-8772232" not in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Round 3 Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_round3_pan_with_expiry_table_labels_mixed_last4_gift_notes_and_underscore_asin(
+    tmp_path: Path,
+) -> None:
+    html = """<!DOCTYPE html>
+    <html><body>
+      <p>Card: 4111 1111 1111 1111 12-2026</p>
+      <table>
+        <tr><td>Account Number:</td><td>1234567890</td></tr>
+        <tr><td>Phone:</td><td>5558675309</td></tr>
+        <tr><td>Claim Code:</td><td>ABCD12345678</td></tr>
+      </table>
+      <p><span>Visa ending in </span>8912 and Mastercard **** 1234</p>
+      <p>Recipient: <span>Elena Rostova</span></p>
+      <div id="nav-link-accountList"><span class="customer-name">Morgan Canary</span></div>
+      <p>Package for Morgan Canary and Elena Rostova</p>
+      <table><tr><td><b>Gift Message:</b><br>Josephine, enjoy the $50, love Mari<br></td></tr></table>
+      <h3>Gift message</h3><p>Happy birthday Josephine! Here is $50 love Mari</p>
+      <div><span>Gift Message:</span><span>Josephine, here's $20 for coffee</span></div>
+      <div><b>Delivery Instructions:</b><br>Gate code 4471, leave by back door, $5 tip</div>
+      <p><b>Gift Message:</b> Enjoy the $25 credit, Morgan!</p>
+      <div id="item_B08N5WRWNW">Details</div>
+    </body></html>
+    """
+    doc = sanitize_html(html)
+    for secret in (
+        "4111",
+        "1234567890",
+        "5558675309",
+        "ABCD12345678",
+        "8912",
+        "1234",
+        "Elena Rostova",
+        "Morgan Canary",
+        "Josephine",
+        "Mari",
+        "4471",
+        "B08N5WRWNW",
+    ):
+        assert secret not in doc.html, f"Round 3 secret leaked: {secret!r}"
+
+    assert "Card: [REDACTED_CARD_NUMBER]" in doc.html
+    assert "[REDACTED_ACCOUNT_NUMBER]" in doc.html
+    assert "[REDACTED_PHONE]" in doc.html
+    assert "[REDACTED_CLAIM_CODE]" in doc.html
+    assert "4242" in doc.html
+    assert "5100" in doc.html
+    assert "<p>Recipient: <span>Sample Customer</span></p>" in doc.html
+    assert '<div id="item_B000SYN001">Details</div>' in doc.html
+    assert "[REDACTED_GIFT_MESSAGE]" in doc.html
+    assert "[REDACTED_DELIVERY_INSTRUCTIONS]" in doc.html
+
+    # Tracking number in filename (underscore-adjacent)
+    in_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    src = in_dir / "TBA123456789012_ship.html"
+    src.write_text("<p>Tracking: TBA123456789012</p>", encoding="utf-8")
+    res = sanitize_files([src], out_dir=out_dir)
+    assert res.files[0].output_path.name == "TRACKSYN0001_ship.html"
+    assert "TBA123456789012" not in res.files[0].output_path.name

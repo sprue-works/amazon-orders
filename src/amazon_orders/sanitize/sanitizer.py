@@ -196,12 +196,13 @@ _SYNTHETIC_LAST4_POOL: tuple[str, ...] = (
 )
 
 # Order IDs: standard 3-7-7 numeric (e.g. 114-3941689-8772232) or letter-prefixed (D01-..., P01-...)
-_ORDER_ID_RE = re.compile(r"\b((?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7})\b")
+# Use alphanumeric boundaries (not \b) so underscore-adjacent IDs like order_114-... also match!
+_ORDER_ID_RE = re.compile(r"(?<![A-Za-z0-9])((?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7})(?![A-Za-z0-9])")
 _SYNTHETIC_ORDER_ID_RE = re.compile(r"\A(?:111|[A-Z]01)-(\d{7})-\1\Z")
-_SYNTHETIC_ORDER_ID_INLINE_RE = re.compile(r"\b(?:111|[A-Z]01)-(\d{7})-\1\b")
+_SYNTHETIC_ORDER_ID_INLINE_RE = re.compile(r"(?<![A-Za-z0-9])(?:111|[A-Z]01)-(\d{7})-\1(?![A-Za-z0-9])")
 
-# ASINs: B0 + 8 uppercase alphanumeric chars; ISBN-10 handled when in product URLs/data-asin or labeled
-_ASIN_RE = re.compile(r"\b(B0[A-Z0-9]{8})\b")
+# ASINs: B0 + 8 uppercase alphanumeric chars (alphanumeric boundaries catch item_B08N5WRWNW too)
+_ASIN_RE = re.compile(r"(?<![A-Za-z0-9])(B0[A-Z0-9]{8})(?![A-Za-z0-9])")
 _ASIN_STRICT_RE = re.compile(r"\A(?:B0[A-Z0-9]{8}|\d{9}[\dX])\Z")
 _LABELED_ISBN_ASIN_RE = re.compile(r"(?i:\b(?:ASIN|ISBN(?:-?10)?)\s*[:#]\s*)(\d{9}[\dX])\b")
 
@@ -322,9 +323,10 @@ _LABELED_PHONE_RE = re.compile(
 # Full PAN (13-19 digits, contiguous or grouped with spaces/nbsp/ASCII or Unicode dashes)
 _PAN_SEP = r"[ \t\u00a0\u2010-\u2015\u2212-]"
 _PAN_CONTIGUOUS_RE = re.compile(r"(?<!\d)\d{13,19}(?!\d)")
-_PAN_GROUPED_RE = re.compile(
-    rf"(?<![\dA-Za-z])(?:\d{{1,8}}{_PAN_SEP}){{1,5}}\d{{1,8}}(?![\dA-Za-z])"
+_PAN_GROUPED_RUN_RE = re.compile(
+    rf"(?<![\dA-Za-z])(?:\d{{1,8}}{_PAN_SEP})+\d{{1,8}}(?![\dA-Za-z])"
 )
+_PAN_DIGIT_GROUP_RE = re.compile(r"\d{1,8}")
 # ISO dates / timestamps protected from grouped-PAN false positives
 _ISO_DATETIME_RE = re.compile(
     r"\b(?:19|20)\d{2}-\d{2}-\d{2}(?:[T \t\u00a0]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?\b"
@@ -340,9 +342,9 @@ _LABELED_ACCOUNT_NUM_RE = re.compile(
 )
 
 # Tracking numbers (only the label is case-insensitive; value must contain a digit!)
-_TRACKING_AMZL_RE = re.compile(r"\b(TBA\d{12,15})\b")
-_TRACKING_UPS_RE = re.compile(r"\b(1Z[0-9A-Z]{16})\b")
-_TRACKING_USPS_RE = re.compile(r"\b((?:94|93|92|95)\d{18,22})\b")
+_TRACKING_AMZL_RE = re.compile(r"(?<![A-Za-z0-9])(TBA\d{12,15})(?![A-Za-z0-9])")
+_TRACKING_UPS_RE = re.compile(r"(?<![A-Za-z0-9])(1Z[0-9A-Z]{16})(?![A-Za-z0-9])")
+_TRACKING_USPS_RE = re.compile(r"(?<![A-Za-z0-9])((?:94|93|92|95)\d{18,22})(?![A-Za-z0-9])")
 _LABELED_TRACKING_RE = re.compile(
     r"(?i:\b(Tracking\s+(?:ID|Number|No\.?|#)\s*:?\s*))(?=[A-Z0-9-]*\d)([A-Z0-9-]{8,30})\b"
 )
@@ -407,7 +409,7 @@ _CITY_STATE_ZIP_RE = re.compile(
 )
 _INLINE_PII_LABEL_RE = re.compile(
     r"(?i)\b(Ship(?:ped)?\s+to|Deliver\s+to|Recipient|Customer\s+Name|Account\s+Holder|"
-    r"Billed\s+to|Cardholder|Ordered\s+by)\s*:\s*([^|\r\n<]+?)"
+    r"Billed\s+to|Cardholder|Ordered\s+by)\s*:\s*([^\s|\r\n<][^|\r\n<]*?)"
     r"(?=(?:\s+(?:Card|Total|Subtotal|Order|Payment|Visa|Master\s*Card|Amex|American\s+Express|"
     r"Discover|Gift|Amount|Tax|Shipping|Status|Date|Qty|Item|Grand\s+Total)\s*:|\s*\||\s*$))"
 )
@@ -587,6 +589,26 @@ _GIFT_HEADING_RE = re.compile(
 )
 _SELLER_LABEL_ONLY_RE = re.compile(
     r"\A(?:Sold|Supplied|Fulfilled)\s+by\s*:\Z",
+    re.IGNORECASE,
+)
+_RECIPIENT_LABEL_ONLY_RE = re.compile(
+    r"\A(?:Recipient|Customer\s+Name|Account\s+Holder|Cardholder|Ordered\s+By)\s*:?\Z",
+    re.IGNORECASE,
+)
+_CELL_ACCOUNT_LABEL_RE = re.compile(
+    r"\A(?:Account|Routing|IBAN|Swift)\s*(?:Number|No\.?|#)\s*:?\Z",
+    re.IGNORECASE,
+)
+_CELL_PHONE_LABEL_RE = re.compile(
+    r"\A(?:Phone|Telephone|Tel|Mobile|Cell|Fax)\s*(?:Number|No\.?|#)?\s*:?\Z",
+    re.IGNORECASE,
+)
+_CELL_CLAIM_LABEL_RE = re.compile(
+    r"\A(?:Claim|Gift\s+Card|Redemption|Voucher|Promo)\s+Code\s*:?\Z",
+    re.IGNORECASE,
+)
+_CELL_TRACKING_LABEL_RE = re.compile(
+    r"\ATracking\s+(?:ID|Number|No\.?|#)\s*:?\Z",
     re.IGNORECASE,
 )
 _INVOICE_QTY_OF_RE = re.compile(r"\A(\s*\d+\s+of:\s*)(.*)\Z", re.IGNORECASE | re.DOTALL)
@@ -1176,13 +1198,33 @@ def _mask_protected_numeric_spans(text: str) -> str:
 
 
 def _find_grouped_pan_spans(text: str) -> list[tuple[int, int]]:
-    """Find 13-19 digit grouped PAN spans without letting adjacent dates/order IDs shield a PAN."""
+    """Find 13-19 digit grouped PAN spans without letting adjacent dates/order IDs or trailing expiry dates shield a PAN."""
     masked = _mask_protected_numeric_spans(text)
     result: list[tuple[int, int]] = []
-    for match in _PAN_GROUPED_RE.finditer(masked):
+    for match in _PAN_GROUPED_RUN_RE.finditer(masked):
+        run_start = match.start()
         val = match.group(0)
-        if 13 <= _digits_count(val) <= 19:
+        total = _digits_count(val)
+        if 13 <= total <= 19:
             result.append(match.span())
+        elif total > 19:
+            # Extract consecutive digit groups (e.g. "4111 1111 1111 1111 12-2026" -> catch "4111 1111 1111 1111")
+            groups = [(m.start(), m.end(), len(m.group(0))) for m in _PAN_DIGIT_GROUP_RE.finditer(val)]
+            i = 0
+            while i < len(groups):
+                acc = 0
+                best_j: int | None = None
+                for j in range(i, len(groups)):
+                    acc += groups[j][2]
+                    if 13 <= acc <= 19:
+                        best_j = j
+                    elif acc > 19:
+                        break
+                if best_j is not None:
+                    result.append((run_start + groups[i][0], run_start + groups[best_j][1]))
+                    i = best_j + 1
+                else:
+                    i += 1
     return result
 
 
@@ -1201,12 +1243,11 @@ def _scrub_pans(text: str) -> str:
 def _replace_last4_in_text(
     text: str,
     context: SanitizationContext,
-) -> tuple[str, bool]:
-    """Replace masked last-4 card hints; returns (updated_text, did_map_any)."""
-    mapped_any = False
+) -> tuple[str, list[tuple[int, int]]]:
+    """Replace masked last-4 card hints; returns (updated_text, mapped_digit_spans_in_updated_text)."""
+    mapped_spans: list[tuple[int, int]] = []
 
     def _repl(match: re.Match[str]) -> str:
-        nonlocal mapped_any
         prefix = match.group("prefix")
         digits = match.group("digits")
         # Avoid turning "Promotion ending in 2026" into a masked card last-4
@@ -1216,10 +1257,12 @@ def _replace_last4_in_text(
                 return match.group(0)
             if digits.startswith(("19", "20")) and not _PAYMENT_CONTEXT_HINT_RE.search(before[-80:]):
                 return match.group(0)
-        mapped_any = True
-        return f"{prefix}{context.map_last4(digits)}"
+        synth = context.map_last4(digits)
+        # Since len(synth) == len(digits) == 4, offsets in updated text match offsets in text!
+        mapped_spans.append((match.start("digits"), match.end("digits")))
+        return f"{prefix}{synth}"
 
-    return _LAST4_COMBINED_RE.sub(_repl, text), mapped_any
+    return _LAST4_COMBINED_RE.sub(_repl, text), mapped_spans
 
 
 def _compile_url_term_re(term: str) -> re.Pattern[str] | None:
@@ -1315,10 +1358,10 @@ def _sanitize_text_with_meta(
     text: str,
     context: SanitizationContext,
     options: SanitizeOptions,
-) -> tuple[str, bool]:
-    """Apply ordered pseudonymization and redaction passes; returns (sanitized, mapped_last4)."""
+) -> tuple[str, list[tuple[int, int]]]:
+    """Apply ordered pseudonymization and redaction passes; returns (sanitized, mapped_last4_spans)."""
     if not text or not text.strip():
-        return text, False
+        return text, []
 
     out = text
 
@@ -1381,9 +1424,10 @@ def _sanitize_text_with_meta(
     out = _LABELED_ACCOUNT_NUM_RE.sub(r"\1[REDACTED_ACCOUNT_NUMBER]", out)
 
     # 9. Masked last-4 hints (single combined pass; preserves card network/type labels & amounts)
-    out, mapped_last4 = _replace_last4_in_text(out, context)
+    out, mapped_last4_spans = _replace_last4_in_text(out, context)
 
     # 10. Phone numbers
+    before_post_last4 = out
     out = _LABELED_PHONE_RE.sub(r"\1[REDACTED_PHONE]", out)
     out = _PHONE_RE.sub("[REDACTED_PHONE]", out)
 
@@ -1444,7 +1488,18 @@ def _sanitize_text_with_meta(
         out,
     )
 
-    return out, mapped_last4
+    # Re-align mapped_last4_spans if post-last4 replacements shifted offsets (rare)
+    if mapped_last4_spans and out != before_post_last4:
+        # Conservative re-locate only exact matched synthetic 4-digit spans
+        relocated: list[tuple[int, int]] = []
+        for s_start, s_end in mapped_last4_spans:
+            token = before_post_last4[s_start:s_end]
+            idx = out.find(token)
+            if idx != -1:
+                relocated.append((idx, idx + len(token)))
+        mapped_last4_spans = relocated
+
+    return out, mapped_last4_spans
 
 
 def _sanitize_text(
@@ -1484,13 +1539,19 @@ def _apply_span_replacements(
     edits: list[tuple[int, int, str]],
     *,
     last4_edit_spans: set[tuple[int, int]] | None = None,
-    mapped_last4_nodes: set[int] | None = None,
+    mapped_last4_char_spans: dict[int, list[tuple[int, int]]] | None = None,
 ) -> bool:
     """Apply non-overlapping (start, end, replacement) edits across a list of NavigableStrings."""
     if not edits:
         return False
     node_texts = [str(n) for n in nodes]
-    last4_touched_indices: set[int] = set()
+    per_node_last4_spans: dict[int, list[tuple[int, int]]] = {}
+    if mapped_last4_char_spans is not None:
+        for idx, node in enumerate(nodes):
+            existing = mapped_last4_char_spans.get(id(node))
+            if existing:
+                per_node_last4_spans[idx] = list(existing)
+
     for start, end, replacement in sorted(edits, key=lambda item: item[0], reverse=True):
         is_last4 = last4_edit_spans is not None and (start, end) in last4_edit_spans
         inserted = False
@@ -1500,10 +1561,17 @@ def _apply_span_replacements(
             local_start = max(0, start - n_start)
             local_end = min(len(node_texts[idx]), end - n_start)
             rep = replacement if not inserted else ""
+            delta = len(rep) - (local_end - local_start)
             node_texts[idx] = node_texts[idx][:local_start] + rep + node_texts[idx][local_end:]
             inserted = True
-            if is_last4:
-                last4_touched_indices.add(idx)
+            # Shift any previously recorded spans in this node that lie after local_end
+            if idx in per_node_last4_spans and delta != 0:
+                per_node_last4_spans[idx] = [
+                    (a + delta, b + delta) if a >= local_end else (a, b)
+                    for a, b in per_node_last4_spans[idx]
+                ]
+            if is_last4 and rep:
+                per_node_last4_spans.setdefault(idx, []).append((local_start, local_start + len(rep)))
 
     changed = False
     for idx, (node, new_text) in enumerate(zip(nodes, node_texts, strict=True)):
@@ -1512,8 +1580,8 @@ def _apply_span_replacements(
             node.replace_with(new_node)
             nodes[idx] = new_node
             changed = True
-            if mapped_last4_nodes is not None and idx in last4_touched_indices:
-                mapped_last4_nodes.add(id(new_node))
+            if mapped_last4_char_spans is not None and idx in per_node_last4_spans:
+                mapped_last4_char_spans[id(new_node)] = per_node_last4_spans[idx]
     return changed
 
 
@@ -1525,7 +1593,7 @@ def _run_cross_node_pass_on_container(
     insert_space: bool,
     propagation_rules: Sequence[tuple[re.Pattern[str], str]] = (),
     include_primary: bool = True,
-    mapped_last4_nodes: set[int] | None = None,
+    mapped_last4_char_spans: dict[int, list[tuple[int, int]]] | None = None,
 ) -> None:
     """Run cross-node matching over a container's inline text nodes (literal or space-joined)."""
     nodes = _collect_inline_text_nodes(container)
@@ -1571,6 +1639,19 @@ def _run_cross_node_pass_on_container(
     def _spans_multiple_nodes(match_start: int, match_end: int) -> bool:
         return len(_touched_node_indices(match_start, match_end)) >= 2
 
+    def _digits_already_mapped(d_start: int, d_end: int) -> bool:
+        if mapped_last4_char_spans is None:
+            return False
+        for idx in _touched_node_indices(d_start, d_end):
+            recorded = mapped_last4_char_spans.get(id(nodes[idx]))
+            if not recorded:
+                continue
+            n_start, _ = spans[idx]
+            local_span = (max(0, d_start - n_start), max(0, d_end - n_start))
+            if _overlaps_any_span(local_span, recorded):
+                return True
+        return False
+
     def _record_edit(
         start: int,
         end: int,
@@ -1612,14 +1693,13 @@ def _run_cross_node_pass_on_container(
                     full_match_span=m.span(),
                 )
 
-        # Masked last-4 split across spans (skip if digits node was already mapped in single-node/prior pass!)
+        # Masked last-4 split across spans (skip ONLY if those exact digit offsets were already mapped!)
         for m in _LAST4_COMBINED_RE.finditer(combined):
             if not _spans_multiple_nodes(m.start(), m.end()):
                 continue
             d_start, d_end = m.start("digits"), m.end("digits")
-            if mapped_last4_nodes is not None:
-                if any(id(nodes[i]) in mapped_last4_nodes for i in _touched_node_indices(d_start, d_end)):
-                    continue
+            if _digits_already_mapped(d_start, d_end):
+                continue
             prefix = m.group("prefix")
             digits = m.group("digits")
             if prefix.lower().startswith("ending"):
@@ -1702,7 +1782,7 @@ def _run_cross_node_pass_on_container(
         spans,
         edits,
         last4_edit_spans=last4_edit_spans,
-        mapped_last4_nodes=mapped_last4_nodes,
+        mapped_last4_char_spans=mapped_last4_char_spans,
     )
 
 
@@ -1713,13 +1793,12 @@ def _scrub_cross_node_patterns(
     *,
     propagation_rules: Sequence[tuple[re.Pattern[str], str]] = (),
     include_primary: bool = True,
-    mapped_last4_nodes: set[int] | None = None,
+    mapped_last4_char_spans: dict[int, list[tuple[int, int]]] | None = None,
 ) -> None:
     """Scrub patterns split across sibling/nested inline elements inside any non-inline container."""
     containers: list[Tag] = [
         tag for tag in soup.find_all(True) if not tag.decomposed and tag.name not in _INLINE_TAGS
     ]
-    # Include the document root itself if inline tags sit directly at top level without <body>
     root_inline_nodes = _collect_inline_text_nodes(soup)
     if len(root_inline_nodes) >= 2:
         containers.append(soup)
@@ -1727,7 +1806,6 @@ def _scrub_cross_node_patterns(
     for container in containers:
         if getattr(container, "decomposed", False):
             continue
-        # 1. Literal concatenation (catches mid-word splits like <span>morgan</span>@example.com, 114-<span>3941689</span>-8772232, B08N5<b>WRWNW</b>)
         _run_cross_node_pass_on_container(
             container,
             context,
@@ -1735,9 +1813,8 @@ def _scrub_cross_node_patterns(
             insert_space=False,
             propagation_rules=propagation_rules,
             include_primary=include_primary,
-            mapped_last4_nodes=mapped_last4_nodes,
+            mapped_last4_char_spans=mapped_last4_char_spans,
         )
-        # 2. Space-joined concatenation (catches word-boundary splits like <span>Visa</span><span>****</span><span>8912</span>, <span>Phone:</span><span>5558675309</span>)
         _run_cross_node_pass_on_container(
             container,
             context,
@@ -1745,7 +1822,7 @@ def _scrub_cross_node_patterns(
             insert_space=True,
             propagation_rules=propagation_rules,
             include_primary=include_primary,
-            mapped_last4_nodes=mapped_last4_nodes,
+            mapped_last4_char_spans=mapped_last4_char_spans,
         )
 
 
@@ -1974,24 +2051,52 @@ def _scrub_following_siblings_as_address(heading: Tag, context: SanitizationCont
             line_idx += 1
 
 
+def _is_gift_sibling_section_boundary(sib: Tag) -> bool:
+    """Return True if sibling starts a new section after a gift/delivery heading (does NOT stop on $ inside note)."""
+    if sib.name in {"table", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "section", "article", "form"}:
+        return True
+    sib_tokens = _tag_marker_token_set(sib)
+    if sib_tokens & _NON_ADDRESS_CLASS_TOKENS:
+        return True
+    sib_text = sib.get_text(" ", strip=True)
+    if sib.name in {"b", "strong"} and sib_text.endswith(":"):
+        return True
+    if _contains_protected_summary(sib):
+        return True
+    if _ORDER_ID_RE.search(sib_text):
+        return True
+    # Stop if this sibling element itself begins a new labeled sub-block
+    for child in sib.find_all(["b", "strong", "h1", "h2", "h3", "h4", "h5", "h6", "span"]):
+        ctext = child.get_text(" ", strip=True)
+        if _GIFT_HEADING_RE.fullmatch(ctext) or _ADDRESS_HEADING_RE.fullmatch(ctext):
+            return True
+    return False
+
+
 def _scrub_following_siblings_as_gift_note(heading: Tag, *, is_gift: bool) -> None:
     placeholder = "[REDACTED_GIFT_MESSAGE]" if is_gift else "[REDACTED_DELIVERY_INSTRUCTIONS]"
     replaced = False
+    replaced_block = False
     for sib in list(heading.next_siblings):
         if isinstance(sib, Tag):
             if sib.name == "br":
                 continue
-            if _is_sibling_section_boundary(sib):
+            if _is_gift_sibling_section_boundary(sib):
+                break
+            is_block = sib.name in {"div", "p", "ul", "ol", "dl", "blockquote"}
+            if replaced_block and is_block:
                 break
             sib_text = sib.get_text(" ", strip=True)
             if sib_text:
                 _replace_tag_text_preserving_structure(sib, "" if replaced else placeholder)
                 replaced = True
+                if is_block:
+                    replaced_block = True
         elif isinstance(sib, NavigableString):
             stripped = sib.strip()
             if not stripped:
                 continue
-            if _MONETARY_OR_QTY_RE.search(stripped) or _SHIPMENT_STATUS_RE.search(stripped):
+            if replaced_block or _ORDER_ID_RE.search(stripped):
                 break
             sib.replace_with(NavigableString("" if replaced else placeholder))
             replaced = True
@@ -2029,6 +2134,11 @@ def _scrub_dom_sections(
                 raw_cust = tag.get_text(" ", strip=True)
                 if raw_cust:
                     context.record_scrubbed_name(raw_cust)
+            for desc in tag.find_all(True):
+                if "customer-name" in _tag_marker_token_set(desc):
+                    raw_desc = desc.get_text(" ", strip=True)
+                    if raw_desc:
+                        context.record_scrubbed_name(raw_desc)
             _replace_tag_text_preserving_structure(tag, "Sample Customer")
             if tag.has_attr("title"):
                 tag["title"] = "Sample Customer"
@@ -2122,6 +2232,49 @@ def _scrub_dom_sections(
             raw = nxt.get_text(" ", strip=True)
             if raw and raw.lower() not in _ACTION_LINK_TEXTS:
                 _replace_tag_text_preserving_structure(nxt, context.map_seller(raw))
+
+    # Handle "Recipient: <span>Elena Rostova</span>" (bare text label followed by inline value)
+    for node in list(soup.descendants):
+        if not isinstance(node, NavigableString):
+            continue
+        stripped = str(node).strip()
+        if not _RECIPIENT_LABEL_ONLY_RE.fullmatch(stripped):
+            continue
+        nxt = node.next_sibling
+        while isinstance(nxt, NavigableString) and not nxt.strip():
+            nxt = nxt.next_sibling
+        if isinstance(nxt, Tag) and nxt.name in _INLINE_TAGS and not _is_protected_metadata_element(nxt):
+            raw = nxt.get_text(" ", strip=True)
+            if raw:
+                context.record_scrubbed_name(raw)
+                _replace_tag_text_preserving_structure(nxt, "Sample Customer")
+
+    # Handle table-cell and definition-list label-value pairs (<tr><td>Account Number:</td><td>...</td></tr>)
+    for label_cell in soup.find_all(["td", "th", "dt"]):
+        if label_cell.decomposed:
+            continue
+        label_text = label_cell.get_text(" ", strip=True)
+        if not label_text:
+            continue
+        nxt = label_cell.next_sibling
+        while isinstance(nxt, NavigableString) and not nxt.strip():
+            nxt = nxt.next_sibling
+        if not isinstance(nxt, Tag) or nxt.name not in {"td", "dd"}:
+            continue
+        raw_val = nxt.get_text(" ", strip=True)
+        if not raw_val:
+            continue
+        if _CELL_ACCOUNT_LABEL_RE.fullmatch(label_text):
+            _replace_tag_text_preserving_structure(nxt, "[REDACTED_ACCOUNT_NUMBER]")
+        elif _CELL_PHONE_LABEL_RE.fullmatch(label_text):
+            _replace_tag_text_preserving_structure(nxt, "[REDACTED_PHONE]")
+        elif _CELL_CLAIM_LABEL_RE.fullmatch(label_text):
+            _replace_tag_text_preserving_structure(nxt, "[REDACTED_CLAIM_CODE]")
+        elif _CELL_TRACKING_LABEL_RE.fullmatch(label_text):
+            _replace_tag_text_preserving_structure(nxt, context.map_tracking(raw_val))
+        elif _RECIPIENT_LABEL_ONLY_RE.fullmatch(label_text):
+            context.record_scrubbed_name(raw_val)
+            _replace_tag_text_preserving_structure(nxt, "Sample Customer")
 
     # 6. Tracking number containers (exact token match!)
     for tag in soup.find_all(True):
@@ -2544,28 +2697,28 @@ def _prepare_sanitized_soup(
     _sanitize_attributes(soup, context, options)
 
     # 5. Text-level deterministic pseudonymization and redaction across remaining text nodes
-    mapped_last4_nodes: set[int] = set()
+    mapped_last4_char_spans: dict[int, list[tuple[int, int]]] = {}
     for node in list(soup.descendants):
         if isinstance(node, NavigableString) and not isinstance(
             node, (Doctype, Comment, CData, ProcessingInstruction, Declaration)
         ):
             original_str = str(node)
-            sanitized_str, did_map_last4 = _sanitize_text_with_meta(original_str, context, options)
+            sanitized_str, last4_spans = _sanitize_text_with_meta(original_str, context, options)
             if sanitized_str != original_str:
                 new_node = NavigableString(sanitized_str)
                 node.replace_with(new_node)
-                if did_map_last4:
-                    mapped_last4_nodes.add(id(new_node))
-            elif did_map_last4:
-                mapped_last4_nodes.add(id(node))
+                if last4_spans:
+                    mapped_last4_char_spans[id(new_node)] = last4_spans
+            elif last4_spans:
+                mapped_last4_char_spans[id(node)] = last4_spans
 
-    # 6. Cross-node inline span scrubbing ONLY for matches spanning >=2 nodes (tracks mapped_last4_nodes!)
+    # 6. Cross-node inline span scrubbing ONLY for matches spanning >=2 nodes (tracks exact last-4 spans!)
     _scrub_cross_node_patterns(
         soup,
         context,
         options,
         include_primary=True,
-        mapped_last4_nodes=mapped_last4_nodes,
+        mapped_last4_char_spans=mapped_last4_char_spans,
     )
 
     return soup
@@ -2913,6 +3066,8 @@ def _filename_has_sensitive_residue(
         if not (_is_synthetic_order_id(val) and val in context.synthetic_order_ids):
             return True
     if _PAN_CONTIGUOUS_RE.search(decoded) or _find_grouped_pan_spans(decoded):
+        return True
+    if _TRACKING_AMZL_RE.search(decoded) or _TRACKING_UPS_RE.search(decoded):
         return True
     for orig_oid in context.original_non_synthetic_order_ids:
         if orig_oid in decoded:
