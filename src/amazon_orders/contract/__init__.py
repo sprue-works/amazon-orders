@@ -2,6 +2,7 @@
 
 from .currencies import ISO_4217_CURRENCIES
 from .validator import (
+    MAX_INTEGER_BITS,
     MAX_JSON_DEPTH,
     MAX_JSON_NODES,
     MAX_SAFE_INTEGER,
@@ -27,6 +28,7 @@ from .validator import (
 
 __all__ = [
     "ISO_4217_CURRENCIES",
+    "MAX_INTEGER_BITS",
     "MAX_JSON_DEPTH",
     "MAX_JSON_NODES",
     "MAX_SAFE_INTEGER",

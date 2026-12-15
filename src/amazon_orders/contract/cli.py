@@ -21,8 +21,19 @@ app = cyclopts.App(
 
 
 def _format_error(err: ContractError) -> str:
-    if err.line is not None and f"Line {err.line}:" not in err.message:
-        return f"error [{err.code}] (line {err.line}): {err.message}\n"
+    if err.line is not None:
+        has_line_prefix = (
+            err.message.startswith(f"Line {err.line}:")
+            or err.message.startswith(f"stream-info: Line {err.line}:")
+        )
+        col = err.details.get("column")
+        has_line_col_suffix = (
+            isinstance(col, int)
+            and not isinstance(col, bool)
+            and err.message.endswith(f"(line {err.line}, column {col})")
+        )
+        if not has_line_prefix and not has_line_col_suffix:
+            return f"error [{err.code}] (line {err.line}): {err.message}\n"
     return f"error [{err.code}]: {err.message}\n"
 
 
