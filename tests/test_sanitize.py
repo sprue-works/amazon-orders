@@ -564,9 +564,11 @@ def test_delta_verification_11_findings_pass_by_construction(tmp_path: Path) -> 
         "<p>Visa ending in 8912</p><p>Mastercard **** 4242</p><p>Visa **** 8912</p>",
         context=ctx7,
     )
-    assert "Visa ending in 4242" in doc7b.html
-    assert "Mastercard ending in 5100" in doc7b.html
-    assert doc7b.html.count("Visa ending in 4242") == 2
+    assert "8912" not in doc7b.html
+    assert "4242" not in doc7b.html
+    assert "Visa ending in 5100" in doc7b.html
+    assert "Mastercard ending in 3782" in doc7b.html
+    assert doc7b.html.count("Visa ending in 5100") == 2
     assert ctx7.last4_mapped == 2
 
     # 8. Placeholder tracking cell never corrupts synthetic order IDs
@@ -1276,3 +1278,64 @@ def test_keep_only_round1_encodings_and_cli_redacted_arg_errors(tmp_path: Path) 
     assert [Path(p).name for p in payload["outputs"]] == ["page-001.html"]
     assert "MorganCanary" not in proc_ok.stdout
     assert "Secret Morgan" not in (out_dash / "page-001.html").read_text(encoding="utf-8")
+
+
+def test_keep_only_round2_entity_reservation_deep_nesting_doctype_and_closing_tags(
+    tmp_path: Path,
+) -> None:
+    # 1. HTML-entity-encoded and percent-encoded synthetic-shaped IDs are reserved (single-doc & batch)
+    doc_ent_asin = sanitize_html("<p>B012345678</p><p>B000SYN00&#49;.</p>")
+    assert doc_ent_asin.html == "<p>B000SYN002</p><p>[TEXT]</p>\n"
+
+    doc_ent_oid = sanitize_html("<p>111-1234567-7654321</p><p>111&#45;0000001&#45;0000001</p>")
+    assert "111-0000001-0000001" not in doc_ent_oid.html
+    assert "111-0000002-0000002" in doc_ent_oid.html
+    assert "111-0000003-0000003" in doc_ent_oid.html
+
+    doc_pct_asin = sanitize_html(
+        '<a href="/dp/B012345678">Order</a><a href="/dp/B000SYN%30%30%31">Order</a>'
+    )
+    assert "B000SYN001" not in doc_pct_asin.html
+    assert "/dp/B000SYN002" in doc_pct_asin.html
+    assert "/dp/B000SYN003" in doc_pct_asin.html
+
+    in_dir = tmp_path / "raw_r2"
+    out_dir = tmp_path / "out_r2"
+    in_dir.mkdir()
+    bf1 = in_dir / "a.html"
+    bf2 = in_dir / "b.html"
+    bf1.write_text("<p>B012345678</p>", encoding="utf-8")
+    bf2.write_text("<p>B000SYN00&#49;.</p>", encoding="utf-8")
+    bres = sanitize_files([bf1, bf2], out_dir=out_dir)
+    assert bres.files[0].output_path.read_text(encoding="utf-8") == "<p>B000SYN002</p>\n"
+    assert bres.files[1].output_path.read_text(encoding="utf-8") == "<p>[TEXT]</p>\n"
+
+    # 2. Raw card last-4 digits are reserved so no real last-4 is handed out to another card
+    doc_l4 = sanitize_html("<p>Visa ending in 1111</p><p>Mastercard ending in 4242</p>")
+    assert "1111" not in doc_l4.html
+    assert "4242" not in doc_l4.html
+    assert "Visa ending in 5100" in doc_l4.html
+    assert "Mastercard ending in 3782" in doc_l4.html
+
+    # 3. Multi-space DOCTYPE normalizes and passes both sanitizer and direct independent audit
+    doc_dt = sanitize_html("<!DOCTYPE  html ><p>Total</p>")
+    assert doc_dt.html == "<!DOCTYPE html>\n<p>Total</p>\n"
+    assert audit_sanitized_html("<!DOCTYPE  html ><p>Total</p>") == ()
+
+    # 4. Deeply nested HTML (depth 1500) succeeds iteratively without RecursionError
+    deep_html = "<div>" * 1500 + "Morgan<!-- hidden -->Canary" + "</div>" * 1500
+    doc_deep = sanitize_html(deep_html)
+    assert "Morgan" not in doc_deep.html
+    assert "Canary" not in doc_deep.html
+    assert "[TEXT][TEXT]" not in doc_deep.html
+    assert ">[TEXT]<" in doc_deep.html
+
+    # 5. Unmatched disallowed closing tags caught by independent audit; non-standard non-hyphenated tags stripped
+    endtag_findings = audit_sanitized_html("</b08n5wrwnw>")
+    assert any(f.code == "disallowed_tag" for f in endtag_findings)
+
+    doc_custom = sanitize_html(
+        "<MorganCanary>Secret</MorganCanary><amazon-next-card>Order Total</amazon-next-card>"
+    )
+    assert "morgancanary" not in doc_custom.html.lower()
+    assert "<amazon-next-card>Order Total</amazon-next-card>" in doc_custom.html

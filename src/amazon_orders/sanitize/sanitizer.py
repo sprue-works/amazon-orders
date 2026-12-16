@@ -31,6 +31,7 @@ import codecs
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 import datetime
+import html as html_module
 from html.parser import HTMLParser
 import os
 from pathlib import Path
@@ -86,6 +87,115 @@ _STRIP_TAGS: frozenset[str] = frozenset(
 )
 
 _SAFE_TAG_NAME_RE = re.compile(r"\A[a-z][a-z0-9-]{0,31}\Z", re.ASCII)
+
+# Closed allowlist of standard non-active HTML tags (custom elements must contain '-' and pass selector policy)
+_ALLOWED_STANDARD_TAGS: frozenset[str] = frozenset(
+    {
+        "html",
+        "head",
+        "title",
+        "body",
+        "header",
+        "footer",
+        "main",
+        "nav",
+        "section",
+        "article",
+        "aside",
+        "hgroup",
+        "address",
+        "search",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "div",
+        "p",
+        "hr",
+        "pre",
+        "blockquote",
+        "ol",
+        "ul",
+        "menu",
+        "li",
+        "dl",
+        "dt",
+        "dd",
+        "figure",
+        "figcaption",
+        "center",
+        "nobr",
+        "a",
+        "em",
+        "strong",
+        "small",
+        "s",
+        "cite",
+        "q",
+        "dfn",
+        "abbr",
+        "ruby",
+        "rt",
+        "rp",
+        "data",
+        "time",
+        "code",
+        "var",
+        "samp",
+        "kbd",
+        "sub",
+        "sup",
+        "i",
+        "b",
+        "u",
+        "mark",
+        "bdi",
+        "bdo",
+        "span",
+        "br",
+        "wbr",
+        "ins",
+        "del",
+        "font",
+        "big",
+        "tt",
+        "strike",
+        "img",
+        "picture",
+        "map",
+        "area",
+        "table",
+        "caption",
+        "colgroup",
+        "col",
+        "tbody",
+        "thead",
+        "tfoot",
+        "tr",
+        "td",
+        "th",
+        "form",
+        "label",
+        "input",
+        "button",
+        "select",
+        "datalist",
+        "optgroup",
+        "option",
+        "textarea",
+        "output",
+        "progress",
+        "meter",
+        "fieldset",
+        "legend",
+        "details",
+        "summary",
+        "dialog",
+        "slot",
+    }
+)
 
 # Closed allowlist of HTML attribute names permitted in sanitized output.
 # All other attributes (title, aria-label, alt, value, data-*, src, srcset,
@@ -671,6 +781,8 @@ class SanitizationContext:
 
     _last4_map: dict[str, str] = field(default_factory=dict)
     _synthetic_last4s: set[str] = field(default_factory=set)
+    _original_last4s: set[str] = field(default_factory=set)
+    _reserved_raw_last4s: set[str] = field(default_factory=set)
 
     @property
     def synthetic_order_ids(self) -> frozenset[str]:
@@ -693,6 +805,10 @@ class SanitizationContext:
         return frozenset(self._synthetic_last4s)
 
     @property
+    def original_last4s(self) -> frozenset[str]:
+        return frozenset(self._original_last4s)
+
+    @property
     def order_ids_mapped(self) -> int:
         return len(self._order_id_map)
 
@@ -705,11 +821,24 @@ class SanitizationContext:
         return len(self._last4_map)
 
     def reserve_raw_identifiers(self, html: str) -> None:
-        """Reserve raw synthetic-shaped order IDs/ASINs across a batch before allocating replacements."""
-        for m in re.finditer(r"(?<![A-Za-z0-9])(?:111|[A-Z]01)-\d{7}-\d{7}(?![A-Za-z0-9])", html):
-            self._reserved_raw_order_ids.add(m.group(0))
-        for m in re.finditer(r"(?<![A-Za-z0-9])B0(?:00SYN\d{3}|0SYN\d{4}|SYN\d{5}|S\d{7})(?![A-Za-z0-9])", html, re.IGNORECASE):
-            self._reserved_raw_asins.add(m.group(0).upper())
+        """Reserve raw synthetic-shaped order IDs, ASINs, and 4-digit codes (raw, HTML-unescaped, URL-unquoted)."""
+        unescaped = html_module.unescape(html)
+        variants = (html, unescaped, unquote(unescaped))
+        for variant in variants:
+            for m in re.finditer(
+                r"(?<![A-Za-z0-9])(?:111|[A-Z]01)-\d{7}-\d{7}(?![A-Za-z0-9])",
+                variant,
+                re.IGNORECASE | re.ASCII,
+            ):
+                self._reserved_raw_order_ids.add(m.group(0).upper())
+            for m in re.finditer(
+                r"(?<![A-Za-z0-9])B0(?:00SYN\d{3}|0SYN\d{4}|SYN\d{5}|S\d{7})(?![A-Za-z0-9])",
+                variant,
+                re.IGNORECASE | re.ASCII,
+            ):
+                self._reserved_raw_asins.add(m.group(0).upper())
+            for m in re.finditer(r"(?<!\d)(\d{4})(?!\d)", variant, re.ASCII):
+                self._reserved_raw_last4s.add(m.group(1))
 
     def map_order_id(self, raw_order_id: str) -> str:
         """Map an Amazon order ID deterministically to a valid synthetic 3-7-7 order ID."""
@@ -767,9 +896,26 @@ class SanitizationContext:
             return existing
 
         for candidate in _SYNTHETIC_LAST4_POOL:
-            if candidate != raw_last4 and candidate not in self._synthetic_last4s:
+            if (
+                candidate != raw_last4
+                and candidate not in self._synthetic_last4s
+                and candidate not in self._reserved_raw_last4s
+            ):
                 self._last4_map[raw_last4] = candidate
                 self._synthetic_last4s.add(candidate)
+                self._original_last4s.add(raw_last4)
+                return candidate
+
+        for n in range(1, 10000):
+            candidate = f"{n:04d}"
+            if (
+                candidate != raw_last4
+                and candidate not in self._synthetic_last4s
+                and candidate not in self._reserved_raw_last4s
+            ):
+                self._last4_map[raw_last4] = candidate
+                self._synthetic_last4s.add(candidate)
+                self._original_last4s.add(raw_last4)
                 return candidate
 
         for n in range(1, 10000):
@@ -777,6 +923,7 @@ class SanitizationContext:
             if candidate != raw_last4 and candidate not in self._synthetic_last4s:
                 self._last4_map[raw_last4] = candidate
                 self._synthetic_last4s.add(candidate)
+                self._original_last4s.add(raw_last4)
                 return candidate
 
         raise RuntimeError("Exhausted synthetic last4 space")  # pragma: no cover
@@ -854,10 +1001,12 @@ def is_safe_selector_token(token: str) -> bool:
 
 
 def _is_allowed_tag_name(name: str) -> bool:
-    """Return True if tag name is not stripped and satisfies safe selector constraints."""
+    """Return True iff tag is a standard non-active HTML element or safe hyphenated custom element."""
     if name in _STRIP_TAGS or not _SAFE_TAG_NAME_RE.fullmatch(name):
         return False
-    return is_safe_selector_token(name)
+    if name in _ALLOWED_STANDARD_TAGS:
+        return True
+    return "-" in name and is_safe_selector_token(name)
 
 
 def _sanitize_href(raw_url: str, context: SanitizationContext) -> str:
@@ -1165,7 +1314,9 @@ def _is_valid_sanitized_typed_value(
     card_m = _STRICT_SYNTHETIC_MASKED_CARD_RE.fullmatch(value)
     if card_m:
         digits = card_m.group("digits")
-        if context is not None and digits not in context.synthetic_last4s:
+        if context is not None and (
+            digits not in context.synthetic_last4s or digits in context.original_last4s
+        ):
             return False
         return True
 
@@ -1255,6 +1406,11 @@ class _IndependentAuditParser(HTMLParser):
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._check_tag(tag, attrs)
 
+    def handle_endtag(self, tag: str) -> None:
+        if not _is_allowed_tag_name(tag):
+            line, _ = self.getpos()
+            self._add("disallowed_tag", "Disallowed HTML closing tag detected", line_override=line)
+
     def handle_comment(self, data: str) -> None:
         line, _ = self.getpos()
         self._add("disallowed_comment", "HTML comment detected", line_override=line)
@@ -1264,7 +1420,7 @@ class _IndependentAuditParser(HTMLParser):
         self._add("disallowed_processing_instruction", "Processing instruction detected", line_override=line)
 
     def handle_decl(self, decl: str) -> None:
-        if decl.strip().lower() != "doctype html":
+        if " ".join(decl.split()).lower() != "doctype html":
             line, _ = self.getpos()
             self._add("disallowed_declaration", "Non-standard HTML declaration detected", line_override=line)
 
@@ -1449,6 +1605,41 @@ def audit_sanitized_html(
 # ---------------------------------------------------------------------------
 
 
+def _smooth_tree_iterative(root: Tag) -> None:
+    """Iteratively merge adjacent plain NavigableString siblings without recursion."""
+    stack: list[Tag] = [root]
+    while stack:
+        current = stack.pop()
+        children = list(current.contents)
+        idx = 0
+        while idx < len(children):
+            child = children[idx]
+            if isinstance(child, Tag):
+                stack.append(child)
+                idx += 1
+                continue
+            if isinstance(child, NavigableString) and not isinstance(
+                child, (Doctype, Comment, CData, ProcessingInstruction, Declaration)
+            ):
+                run_end = idx + 1
+                while run_end < len(children):
+                    nxt = children[run_end]
+                    if isinstance(nxt, NavigableString) and not isinstance(
+                        nxt, (Doctype, Comment, CData, ProcessingInstruction, Declaration)
+                    ):
+                        run_end += 1
+                    else:
+                        break
+                if run_end > idx + 1:
+                    merged = "".join(str(children[j]) for j in range(idx, run_end))
+                    child.replace_with(NavigableString(merged))
+                    for j in range(idx + 1, run_end):
+                        children[j].extract()
+                idx = run_end
+                continue
+            idx += 1
+
+
 def sanitize_html(
     html: str,
     *,
@@ -1469,7 +1660,7 @@ def sanitize_html(
         if isinstance(node, (Comment, CData, ProcessingInstruction)):
             node.extract()
         elif isinstance(node, Doctype):
-            if str(node).strip().lower() != "html":
+            if str(node) != "html":
                 node.replace_with(Doctype("html"))
         elif isinstance(node, Declaration):
             node.extract()
@@ -1487,9 +1678,9 @@ def sanitize_html(
                 tag.decompose()
                 continue
 
-    # Merge adjacent text nodes created by removing comments or stripped tags
-    # (prevents "<p>Alice<!-- note -->Smith</p>" from serializing as "<p>[TEXT][TEXT]</p>")
-    soup.smooth()
+    # Iteratively merge adjacent text nodes created by removing comments or stripped tags
+    # (avoids BS4 recursive smooth() stack overflow on deeply nested markup)
+    _smooth_tree_iterative(soup)
 
     # 3. Apply strict attribute allowlist on every surviving element
     for tag in soup.find_all(True):
