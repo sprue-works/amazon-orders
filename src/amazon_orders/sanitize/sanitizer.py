@@ -918,15 +918,7 @@ class SanitizationContext:
                 self._original_last4s.add(raw_last4)
                 return candidate
 
-        for n in range(1, 10000):
-            candidate = f"{n:04d}"
-            if candidate != raw_last4 and candidate not in self._synthetic_last4s:
-                self._last4_map[raw_last4] = candidate
-                self._synthetic_last4s.add(candidate)
-                self._original_last4s.add(raw_last4)
-                return candidate
-
-        raise RuntimeError("Exhausted synthetic last4 space")  # pragma: no cover
+        raise SanitizationError("Unable to allocate a distinct synthetic card last-4 value.")
 
 
 def _format_synthetic_asin(idx: int) -> str:
@@ -1640,17 +1632,8 @@ def _smooth_tree_iterative(root: Tag) -> None:
             idx += 1
 
 
-def sanitize_html(
-    html: str,
-    *,
-    context: SanitizationContext | None = None,
-    options: SanitizeOptions | None = None,
-    filename: str | None = None,
-) -> SanitizedDocument:
-    """Sanitize a single HTML document under strict default-deny keep-only rules."""
-    ctx = context if context is not None else SanitizationContext()
-    opts = options if options is not None else SanitizeOptions()
-
+def _parse_and_strip_html(html: str, ctx: SanitizationContext) -> BeautifulSoup:
+    """Parse HTML, strip non-allowlisted nodes/tags, smooth text, and reserve raw & merged IDs."""
     normalized_input = html.replace("\r\n", "\n").replace("\r", "\n")
     ctx.reserve_raw_identifiers(normalized_input)
     soup = BeautifulSoup(normalized_input, "html.parser")
@@ -1682,6 +1665,28 @@ def sanitize_html(
     # (avoids BS4 recursive smooth() stack overflow on deeply nested markup)
     _smooth_tree_iterative(soup)
 
+    # Reserve any identifiers reconstructed by merging adjacent text nodes (e.g. "42<!---->42", "B000SYN00<!---->1")
+    merged_texts = [
+        str(node)
+        for node in soup.descendants
+        if isinstance(node, NavigableString)
+        and not isinstance(node, (Doctype, Comment, CData, ProcessingInstruction, Declaration))
+    ]
+    if merged_texts:
+        ctx.reserve_raw_identifiers("\n".join(merged_texts))
+
+    return soup
+
+
+def _sanitize_prepared_soup(
+    soup: BeautifulSoup,
+    *,
+    ctx: SanitizationContext,
+    opts: SanitizeOptions,
+    filename: str | None = None,
+    run_audit: bool = True,
+) -> SanitizedDocument:
+    """Sanitize a stripped & smoothed BeautifulSoup tree under strict allowlist rules."""
     # 3. Apply strict attribute allowlist on every surviving element
     for tag in soup.find_all(True):
         if not tag.decomposed:
@@ -1702,6 +1707,9 @@ def sanitize_html(
         serialized += "\n"
 
     # 5. Independent fail-closed allowlist audit
+    if not run_audit:
+        return SanitizedDocument(html=serialized, findings=())
+
     findings = audit_sanitized_html(
         serialized,
         context=ctx,
@@ -1712,6 +1720,20 @@ def sanitize_html(
         raise SanitizationAuditError(findings)
 
     return SanitizedDocument(html=serialized, findings=findings)
+
+
+def sanitize_html(
+    html: str,
+    *,
+    context: SanitizationContext | None = None,
+    options: SanitizeOptions | None = None,
+    filename: str | None = None,
+) -> SanitizedDocument:
+    """Sanitize a single HTML document under strict default-deny keep-only rules."""
+    ctx = context if context is not None else SanitizationContext()
+    opts = options if options is not None else SanitizeOptions()
+    soup = _parse_and_strip_html(html, ctx)
+    return _sanitize_prepared_soup(soup, ctx=ctx, opts=opts, filename=filename)
 
 
 def is_path_inside_git_repo(path: Path) -> bool:
@@ -1858,8 +1880,8 @@ def sanitize_files(
     ctx = context if context is not None else SanitizationContext()
     opts = options if options is not None else SanitizeOptions()
 
-    # Phase 1: Decode ALL inputs and reserve raw synthetic-shaped IDs before allocating replacements
-    decoded_inputs: list[str] = []
+    # Phase 1: Decode, strip, smooth, and reserve raw & merged IDs across ALL files before mapping
+    prepared_soups: list[BeautifulSoup] = []
     for idx, (inp, _) in enumerate(file_pairs, start=1):
         try:
             raw_bytes = inp.read_bytes()
@@ -1867,14 +1889,18 @@ def sanitize_files(
             reason = exc.strerror or type(exc).__name__
             raise SanitizationError(f"Unable to read input file (input#{idx}): {reason}.") from exc
         raw_html = _decode_html_bytes(raw_bytes)
-        ctx.reserve_raw_identifiers(raw_html)
-        decoded_inputs.append(raw_html)
+        prepared_soups.append(_parse_and_strip_html(raw_html, ctx))
 
     # Phase 2: Sanitize ALL files in memory, then audit EVERY staged output against the completed context
     staged_html: list[str] = []
-    non_strict = SanitizeOptions(strict_audit=False, extra_redact_terms=opts.extra_redact_terms)
-    for idx, raw_html in enumerate(decoded_inputs, start=1):
-        doc = sanitize_html(raw_html, context=ctx, options=non_strict, filename=f"input#{idx}")
+    for idx, soup in enumerate(prepared_soups, start=1):
+        doc = _sanitize_prepared_soup(
+            soup,
+            ctx=ctx,
+            opts=opts,
+            filename=f"input#{idx}",
+            run_audit=False,
+        )
         staged_html.append(doc.html)
 
     all_findings: list[AuditFinding] = []
