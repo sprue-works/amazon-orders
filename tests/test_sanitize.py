@@ -1049,3 +1049,230 @@ def test_cli_subprocess_end_to_end_redact_term_and_redacted_errors(tmp_path: Pat
     assert proc_missing.returncode != 0
     assert "input#1" in proc_missing.stderr
     assert "secret@private.example" not in proc_missing.stderr
+
+
+def test_keep_only_round1_selector_custom_tag_smooth_and_lexical_fixes() -> None:
+    # 1. Selector token tightening: TitleCase/PascalCase, long pure hex, alternating camelCase, >20-char segment
+    for bad in (
+        "Morgan",
+        "Canary",
+        "MorganCanary",
+        "abcdefabcdefabcdefabcdefabcdefab",
+        "deadbeefcafe",
+        "hJkLmNoPq",
+        "thisunknownsegmentiswaytoolong",
+        "a-box-Morgan",
+    ):
+        assert not is_safe_selector_token(bad), f"Expected rejected selector token: {bad!r}"
+
+    html_sel = '<div id="MorganCanary" class="a-box Morgan Canary abcdefabcdefabcdefabcdefabcdefab">Order Total</div>'
+    doc_sel = sanitize_html(html_sel)
+    assert "Morgan" not in doc_sel.html
+    assert "Canary" not in doc_sel.html
+    assert "abcdefabcdef" not in doc_sel.html
+    assert 'id="san-id"' in doc_sel.html
+    assert 'class="a-box san-cls"' in doc_sel.html
+
+    # 2. Custom tag names checked against safe selector policy; <link-card>, <svg-icon>, and spaced DOCTYPE pass audit
+    html_tags = (
+        "<!DOCTYPE HTML >\n"
+        "<html><body>"
+        "<d01-1234567-7654321>Secret</d01-1234567-7654321>"
+        "<b08n5wrwnw>Secret</b08n5wrwnw>"
+        "<link-card>Order Total</link-card>"
+        "<svg-icon>Subtotal</svg-icon>"
+        "</body></html>"
+    )
+    doc_tags = sanitize_html(html_tags)
+    assert "d01-1234567-7654321" not in doc_tags.html
+    assert "b08n5wrwnw" not in doc_tags.html
+    assert "<link-card>Order Total</link-card>" in doc_tags.html
+    assert "<svg-icon>Subtotal</svg-icon>" in doc_tags.html
+    assert audit_sanitized_html(doc_tags.html) == ()
+    assert audit_sanitized_html("<!DOCTYPE HTML ><p>Total</p>") == ()
+
+    # 3. Adjacent text nodes merged via soup.smooth() after removing comments/scripts
+    doc_smooth = sanitize_html(
+        "<p>Alice<!-- hidden -->Smith</p><p>Bob<script>alert(1)</script>Jones</p>"
+    )
+    assert "<p>[TEXT]</p><p>[TEXT]</p>" in doc_smooth.html
+    assert "[TEXT][TEXT]" not in doc_smooth.html
+
+    # 4. Control whitespace characters normalized in whitespace-only text nodes
+    doc_ws = sanitize_html("<div>\x1c\u2028</div><p>Total</p>")
+    assert "\x1c" not in doc_ws.html
+    assert "\u2028" not in doc_ws.html
+
+
+def test_keep_only_round1_batch_reservation_duplicate_attrs_and_ruby_redact_term(
+    tmp_path: Path,
+) -> None:
+    # 1. Batch & single-doc raw synthetic-shaped ID reservation prevents audit collisions
+    in_dir = tmp_path / "raw"
+    out_dir = tmp_path / "clean"
+    in_dir.mkdir()
+    f1 = in_dir / "first.html"
+    f2 = in_dir / "second.html"
+    f1.write_text(
+        '<p>114-1234567-9876543</p><a href="/dp/B08N5WRWNW">Item</a>',
+        encoding="utf-8",
+    )
+    f2.write_text(
+        '<p>111-0000001-0000001</p><a href="/dp/B000SYN001">Item</a>',
+        encoding="utf-8",
+    )
+
+    ctx = SanitizationContext()
+    res = sanitize_files([f1, f2], out_dir=out_dir, context=ctx)
+    out1 = res.files[0].output_path.read_text(encoding="utf-8")
+    out2 = res.files[1].output_path.read_text(encoding="utf-8")
+    assert "111-0000001-0000001" not in out1
+    assert "111-0000001-0000001" not in out2
+    assert "B000SYN001" not in out1
+    assert "B000SYN001" not in out2
+    assert audit_sanitized_html(out1, context=ctx) == ()
+    assert audit_sanitized_html(out2, context=ctx) == ()
+
+    # Single-doc collision also resolved cleanly
+    single = sanitize_html(
+        '<p>114-1234567-9876543</p><p>111-0000001-0000001</p><a href="/dp/B08N5WRWNW">A</a><a href="/dp/B000SYN001">B</a>'
+    )
+    assert "111-0000001-0000001" not in single.html
+    assert "B000SYN001" not in single.html
+
+    # 2. Duplicate attributes caught by independent HTMLParser pass before BS4 merges dicts
+    dup_id_findings = audit_sanitized_html('<div id="CANARY_999" id="a-box">[TEXT]</div>')
+    assert any(f.code == "duplicate_attribute" for f in dup_id_findings)
+    assert all("CANARY_999" not in f.message for f in dup_id_findings)
+
+    dup_href_findings = audit_sanitized_html(
+        '<a href="/dp/B000SYN001" href="https://evil.example/leak">[TEXT]</a>'
+    )
+    assert any(f.code == "duplicate_attribute" for f in dup_href_findings)
+    assert all("evil.example" not in f.message for f in dup_href_findings)
+
+    # 3. --redact-term checks ALL decoded NavigableStrings including <ruby><rt>
+    out_ruby = tmp_path / "out_ruby"
+    f_ruby = in_dir / "ruby.html"
+    f_ruby.write_text("<ruby>Order<rt>Shipping &amp; Handling</rt></ruby>", encoding="utf-8")
+    with pytest.raises(SanitizationAuditError) as exc_info:
+        sanitize_files(
+            [f_ruby],
+            out_dir=out_ruby,
+            options=SanitizeOptions(extra_redact_terms=("Shipping & Handling",)),
+        )
+    assert any(f.code == "forbidden_term_survived" for f in exc_info.value.findings)
+    assert not out_ruby.exists()
+
+
+def test_keep_only_round1_currency_date_financial_labels_and_turkish_case() -> None:
+    html = """<!DOCTYPE html>
+    <html><body>
+      <!-- Invalid calendar dates -> [TEXT] -->
+      <p id="d1">2026-02-29</p>
+      <p id="d2">April 31, 2026</p>
+      <p id="d3">02/30/2025</p>
+      <p id="d4">Feb 30</p>
+      <!-- Valid calendar dates -> kept -->
+      <p id="d5">2024-02-29</p>
+      <p id="d6">March 3, 2026</p>
+      <p id="d7">Feb 29</p>
+      <p id="d8">15 March 2026</p>
+      <!-- Invalid currency amounts -> [TEXT] -->
+      <p id="c1">$123,456,789.00</p>
+      <p id="c2">¥12,345,678</p>
+      <p id="c3">$1,234,56</p>
+      <p id="c4">USD 999,999,999,99</p>
+      <!-- Valid currency amounts -> kept -->
+      <p id="c5">$1,234,567.89</p>
+      <p id="c6">€1.234,56</p>
+      <p id="c7">¥1,234,567</p>
+      <p id="c8">($12.50)</p>
+      <!-- Financial prefix labels -> kept; mixed prose -> [TEXT] -->
+      <p id="f1">Rewards Points: -$3.00</p>
+      <p id="f2">Gift Certificate/Card: -$5.00</p>
+      <p id="f3">Coupon: -$1.20</p>
+      <p id="f4">Coupon: -$1.20 Morgan</p>
+      <!-- Turkish dotted I casefold does not raise KeyError -->
+      <p id="t1">V\u0130SA **** 1234</p>
+    </body></html>
+    """
+    doc = sanitize_html(html)
+    soup = BeautifulSoup(doc.html, "html.parser")
+
+    for pid in ("d1", "d2", "d3", "d4", "c1", "c2", "c3", "c4", "f4", "t1"):
+        assert soup.find("p", id=pid).get_text(strip=True) == TEXT_PLACEHOLDER
+
+    assert soup.find("p", id="d5").get_text(strip=True) == "2024-02-29"
+    assert soup.find("p", id="d6").get_text(strip=True) == "March 3, 2026"
+    assert soup.find("p", id="d7").get_text(strip=True) == "Feb 29"
+    assert soup.find("p", id="d8").get_text(strip=True) == "15 March 2026"
+    assert soup.find("p", id="c5").get_text(strip=True) == "$1,234,567.89"
+    assert soup.find("p", id="c6").get_text(strip=True) == "€1.234,56"
+    assert soup.find("p", id="c7").get_text(strip=True) == "¥1,234,567"
+    assert soup.find("p", id="c8").get_text(strip=True) == "($12.50)"
+    assert soup.find("p", id="f1").get_text(strip=True) == "Rewards Points: -$3.00"
+    assert soup.find("p", id="f2").get_text(strip=True) == "Gift Certificate/Card: -$5.00"
+    assert soup.find("p", id="f3").get_text(strip=True) == "Coupon: -$1.20"
+
+
+def test_keep_only_round1_encodings_and_cli_redacted_arg_errors(tmp_path: Path) -> None:
+    in_dir = tmp_path / "raw"
+    in_dir.mkdir()
+
+    # 1. Truncated UTF-16 BOM never leaks raw bytes in exception message
+    f_trunc = in_dir / "trunc.html"
+    f_trunc.write_bytes(b"\xff\xfeZ")
+    with pytest.raises(SanitizationError) as exc_info:
+        sanitize_files([f_trunc], out_dir=tmp_path / "out_trunc")
+    assert "0x5a" not in str(exc_info.value).lower()
+    assert "'Z'" not in str(exc_info.value)
+
+    # 2. BOM-less UTF-32-LE and UTF-32-BE decode cleanly and scrub private data
+    f_u32le = in_dir / "u32le.html"
+    f_u32be = in_dir / "u32be.html"
+    f_u32le.write_bytes("<p>Order Total: $9.99</p><p>Private Morgan</p>".encode("utf-32-le"))
+    f_u32be.write_bytes("<p>Subtotal: $4.50</p><p>Private Canary</p>".encode("utf-32-be"))
+    res_u32 = sanitize_files([f_u32le, f_u32be], out_dir=tmp_path / "out_u32")
+    u32_out1 = res_u32.files[0].output_path.read_text(encoding="utf-8")
+    u32_out2 = res_u32.files[1].output_path.read_text(encoding="utf-8")
+    assert "Order Total: $9.99" in u32_out1
+    assert "Private Morgan" not in u32_out1
+    assert "Subtotal: $4.50" in u32_out2
+    assert "Private Canary" not in u32_out2
+
+    # 3. CLI rejects hyphen-leading filename without echoing filename in stderr; '--' works cleanly
+    cli_bin = Path(sys.executable).parent / "amazon-orders-sanitize"
+    cmd = (
+        [str(cli_bin)]
+        if cli_bin.exists()
+        else [sys.executable, "-m", "amazon_orders.sanitize.cli"]
+    )
+    f_hyphen = in_dir / "-MorganCanary.html"
+    f_hyphen.write_text("<p>Order Total: $12.34</p><p>Secret Morgan</p>", encoding="utf-8")
+
+    proc_bad = subprocess.run(
+        [*cmd, "--out", str(tmp_path / "out_bad_arg"), "-MorganCanary.html"],
+        cwd=in_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bad.returncode == 2
+    assert proc_bad.stdout == ""
+    assert "MorganCanary" not in proc_bad.stderr
+    assert "--" in proc_bad.stderr
+
+    out_dash = tmp_path / "out_dash"
+    proc_ok = subprocess.run(
+        [*cmd, "--out", str(out_dash), "--", "-MorganCanary.html"],
+        cwd=in_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    payload = json.loads(proc_ok.stdout)
+    assert [Path(p).name for p in payload["outputs"]] == ["page-001.html"]
+    assert "MorganCanary" not in proc_ok.stdout
+    assert "Secret Morgan" not in (out_dash / "page-001.html").read_text(encoding="utf-8")

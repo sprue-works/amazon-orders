@@ -30,6 +30,8 @@ from __future__ import annotations
 import codecs
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+import datetime
+from html.parser import HTMLParser
 import os
 from pathlib import Path
 import re
@@ -173,13 +175,14 @@ _PRODUCT_URL_PATH_RE = re.compile(
 _REF_SEGMENT_RE = re.compile(r"/ref=[^/?#]*", re.IGNORECASE)
 
 # Synthetic identifier shapes
-_RAW_ORDER_ID_RE = re.compile(r"\A((?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7})\Z")
-_SYNTHETIC_ORDER_ID_RE = re.compile(r"\A(?:111|[A-Z]01)-(\d{7})-\1\Z")
-_RAW_ASIN_RE = re.compile(r"\A(B0[A-Z0-9]{8})\Z")
-_ASIN_OR_ISBN10_RE = re.compile(r"\A(?:B0[A-Z0-9]{8}|\d{9}[\dX])\Z")
-_SYNTHETIC_ASIN_RE = re.compile(r"\AB0(?:00SYN\d{3}|0SYN\d{4}|SYN\d{5}|S\d{7})\Z")
+_RAW_ORDER_ID_RE = re.compile(r"\A((?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7})\Z", re.ASCII)
+_SYNTHETIC_ORDER_ID_RE = re.compile(r"\A(?:111|[A-Z]01)-(\d{7})-\1\Z", re.ASCII)
+_RAW_ASIN_RE = re.compile(r"\A(B0[A-Z0-9]{8})\Z", re.ASCII)
+_ASIN_OR_ISBN10_RE = re.compile(r"\A(?:B0[A-Z0-9]{8}|\d{9}[\dX])\Z", re.ASCII)
+_SYNTHETIC_ASIN_RE = re.compile(r"\AB0(?:00SYN\d{3}|0SYN\d{4}|SYN\d{5}|S\d{7})\Z", re.ASCII)
 _SYNTHETIC_HREF_PRODUCT_RE = re.compile(
-    r"\A/(?:dp|gp/product)/(B0(?:00SYN\d{3}|0SYN\d{4}|SYN\d{5}|S\d{7}))\Z"
+    r"\A/(?:dp|gp/product)/(B0(?:00SYN\d{3}|0SYN\d{4}|SYN\d{5}|S\d{7}))\Z",
+    re.ASCII,
 )
 
 _SYNTHETIC_LAST4_POOL: tuple[str, ...] = (
@@ -197,13 +200,33 @@ _SYNTHETIC_LAST4_POOL: tuple[str, ...] = (
     "9999",
 )
 
-# Conservative CSS selector token checks (rejects long digit runs, ASINs, hex/base64 blobs, emails)
-_SELECTOR_CHARS_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_-]{0,47}\Z", re.ASCII)
+# Conservative CSS selector token checks (rejects long digit runs, ASINs, hex/base64 blobs, emails, TitleCase names)
+_KNOWN_AMAZON_CAMEL_SELECTORS: frozenset[str] = frozenset(
+    {
+        "displayAddressDiv",
+        "displayAddressUL",
+        "displayAddressLI",
+        "displayAddressFullName",
+        "displayAddressAddressLine1",
+        "displayAddressAddressLine2",
+        "displayAddressCityStateOrRegionPostalCode",
+        "displayAddressCountryName",
+        "displayAddressPhoneNumber",
+        "orderDetails",
+        "accountList",
+        "shippingAddress",
+        "billingAddress",
+        "paymentMethod",
+        "orderSummary",
+    }
+)
+_SELECTOR_CHARS_RE = re.compile(r"\A[a-z][A-Za-z0-9_-]{0,39}\Z", re.ASCII)
 _SELECTOR_LONG_DIGITS_RE = re.compile(r"\d{3,}")
 _SELECTOR_FOUR_CAPS_RE = re.compile(r"[A-Z]{4,}")
 _SELECTOR_ASIN_RE = re.compile(r"b0[a-z0-9]{8}", re.IGNORECASE)
-_SELECTOR_HEX_BLOB_RE = re.compile(r"\A(?=.*[a-fA-F])(?=.*\d)[0-9a-fA-F]{6,}\Z")
-_SELECTOR_CLEAN_CAMEL_RE = re.compile(r"\A(?:[a-z]+|[A-Z][a-z]+)(?:[A-Z][a-z]+)*(?:[A-Z]{1,3})?\Z")
+_SELECTOR_HEX_WITH_DIGIT_RE = re.compile(r"\A(?=.*[a-fA-F])(?=.*\d)[0-9a-fA-F]{6,}\Z")
+_SELECTOR_PURE_HEX_LONG_RE = re.compile(r"\A[0-9a-fA-F]{10,}\Z")
+_SELECTOR_CLEAN_CAMEL_RE = re.compile(r"\A[a-z]{2,}(?:[A-Z][a-z]{2,})*(?:[A-Z]{1,2})?\Z")
 
 # Fixed vocabulary of known Amazon UI labels (canonical casing; matched case-insensitively full-node)
 _CANONICAL_UI_LABELS: tuple[str, ...] = (
@@ -387,6 +410,11 @@ _LABEL_PREFIX_CANONICAL: dict[str, str] = {
         "Subscribe & Save",
         "Gift Card",
         "Gift Card Amount",
+        "Gift Certificate/Card",
+        "Rewards Points",
+        "Reward Points",
+        "Points",
+        "Coupon",
         "Refund",
         "Refund Total",
         "Refund Issued",
@@ -414,33 +442,70 @@ _LABEL_PREFIX_CANONICAL: dict[str, str] = {
     )
 }
 
-# Strict full-node currency grammar (capped at <=7 integer digits so PANs never match!)
-_CURRENCY_SYM = r"(?:CA\$|US\$|AU\$|C\$|[$£€¥])"
-_CURRENCY_ISO = r"(?:USD|EUR|GBP|CAD|AUD|JPY)"
-_AMOUNT_NUM = r"(?:\d{1,3}(?:,\d{3}){0,2}|\d{1,7})(?:[.,]\d{2})"
-_AMOUNT_JPY = r"(?:\d{1,3}(?:,\d{3}){0,2}|\d{1,7})"
+# Strict full-node currency grammar (strictly <= 7 integer digits, consistent grouping/decimal separators!)
+_CURRENCY_SYM = r"(?:CA\$|US\$|AU\$|C\$|[$£€])"
+_CURRENCY_ISO = r"(?:USD|EUR|GBP|CAD|AUD)"
+_AMOUNT_DECIMAL = (
+    r"(?:"
+    r"\d{1,3}(?:,\d{3})+\.\d{2}|"
+    r"\d{1,3}(?:\.\d{3})+,\d{2}|"
+    r"\d{1,7}[.,]\d{2}"
+    r")"
+)
+_AMOUNT_JPY = r"(?:\d{1,3}(?:,\d{3})+|\d{1,7})"
 _STRICT_CURRENCY_RE = re.compile(
     rf"\A(?:"
-    rf"[+-]?{_CURRENCY_SYM}\s*{_AMOUNT_NUM}|"
-    rf"\({_CURRENCY_SYM}\s*{_AMOUNT_NUM}\)|"
-    rf"[+-]?¥\s*{_AMOUNT_JPY}|"
-    rf"[+-]?{_CURRENCY_ISO}\s+{_AMOUNT_NUM}|"
-    rf"[+-]?{_AMOUNT_NUM}\s+{_CURRENCY_ISO}"
-    rf")\Z"
+    rf"[+-]?{_CURRENCY_SYM}\s*(?P<num1>{_AMOUNT_DECIMAL})|"
+    rf"\({_CURRENCY_SYM}\s*(?P<num2>{_AMOUNT_DECIMAL})\)|"
+    rf"[+-]?¥\s*(?P<jpy1>{_AMOUNT_JPY})|"
+    rf"[+-]?{_CURRENCY_ISO}\s+(?P<num3>{_AMOUNT_DECIMAL})|"
+    rf"[+-]?(?P<num4>{_AMOUNT_DECIMAL})\s+{_CURRENCY_ISO}|"
+    rf"[+-]?JPY\s+(?P<jpy2>{_AMOUNT_JPY})|"
+    rf"[+-]?(?P<jpy3>{_AMOUNT_JPY})\s+JPY"
+    rf")\Z",
+    re.ASCII,
 )
 
-# Strict full-node calendar date grammar (valid months/days, years 1900-2099)
-_MONTH_NAMES = (
-    r"(?:January|February|March|April|May|June|July|August|September|October|November|December|"
-    r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
+# Strict full-node calendar date grammar (validated with datetime.date!)
+_MONTH_TO_NUM: dict[str, int] = {
+    "january": 1,
+    "jan": 1,
+    "february": 2,
+    "feb": 2,
+    "march": 3,
+    "mar": 3,
+    "april": 4,
+    "apr": 4,
+    "may": 5,
+    "june": 6,
+    "jun": 6,
+    "july": 7,
+    "jul": 7,
+    "august": 8,
+    "aug": 8,
+    "september": 9,
+    "sept": 9,
+    "sep": 9,
+    "october": 10,
+    "oct": 10,
+    "november": 11,
+    "nov": 11,
+    "december": 12,
+    "dec": 12,
+}
+_MONTH_NAMES = "|".join(sorted(_MONTH_TO_NUM.keys(), key=len, reverse=True))
+_DATE_ISO_RE = re.compile(r"\A(?P<y>(?:19|20)\d{2})-(?P<m>0[1-9]|1[0-2])-(?P<d>0[1-9]|[12]\d|3[01])\Z", re.ASCII)
+_DATE_MDY_TEXT_RE = re.compile(
+    rf"\A(?P<mon>{_MONTH_NAMES})\s+(?P<d>[1-9]|[12]\d|3[01])(?:,\s*(?P<y>(?:19|20)\d{{2}}))?\Z",
+    re.IGNORECASE | re.ASCII,
 )
-_STRICT_DATE_RE = re.compile(
-    rf"\A(?:"
-    rf"(?:19|20)\d{{2}}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])|"
-    rf"{_MONTH_NAMES}\s+(?:[1-9]|[12]\d|3[01])(?:,\s*(?:19|20)\d{{2}})?|"
-    rf"(?:0?[1-9]|[12]\d|3[01])\s+{_MONTH_NAMES}\s+(?:19|20)\d{{2}}|"
-    rf"(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])/(?:19|20)\d{{2}}"
-    rf")\Z"
+_DATE_DMY_TEXT_RE = re.compile(
+    rf"\A(?P<d>0?[1-9]|[12]\d|3[01])\s+(?P<mon>{_MONTH_NAMES})\s+(?P<y>(?:19|20)\d{{2}})\Z",
+    re.IGNORECASE | re.ASCII,
+)
+_DATE_SLASH_RE = re.compile(
+    r"\A(?P<m>0?[1-9]|1[0-2])/(?P<d>0?[1-9]|[12]\d|3[01])/(?P<y>(?:19|20)\d{2})\Z",
+    re.ASCII,
 )
 
 # Strict full-node explicit quantity grammar (1..999 only; never bare digits!)
@@ -450,7 +515,7 @@ _STRICT_QTY_RE = re.compile(
     r"[1-9]\d{0,2}\s+of:|"
     r"[x×]\s*[1-9]\d{0,2}"
     r")\Z",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 
 # Canonical card network/type labels for masked card hints
@@ -482,7 +547,7 @@ _NETWORK_ALT = "|".join(
     re.escape(k) for k in sorted(_CANONICAL_CARD_NETWORKS.keys(), key=len, reverse=True)
 )
 
-# Strict full-node input masked card hint (anything else in the node disqualifies it!)
+# Strict full-node input masked card hint (ASCII-only matching so Turkish İ never mismatches!)
 _STRICT_RAW_MASKED_CARD_RE = re.compile(
     rf"\A(?:(?P<net>{_NETWORK_ALT})\s+)?"
     r"(?:"
@@ -490,7 +555,7 @@ _STRICT_RAW_MASKED_CARD_RE = re.compile(
     r"(?:[•*]{4}[\s-]*){1,3}|"
     r"(?:\*{2,12}|•{2,12}|[xX]{2,12})[\s-]*"
     r")(?P<digits>\d{4})\Z",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 
 _CANONICAL_NETWORK_ALT = "|".join(
@@ -499,15 +564,16 @@ _CANONICAL_NETWORK_ALT = "|".join(
 
 # Strict full-node sanitized masked card hint emitted & verified by the independent audit
 _STRICT_SYNTHETIC_MASKED_CARD_RE = re.compile(
-    rf"\A(?P<net>{_CANONICAL_NETWORK_ALT}) ending in (?P<digits>\d{{4}})\Z"
+    rf"\A(?P<net>{_CANONICAL_NETWORK_ALT}) ending in (?P<digits>\d{{4}})\Z",
+    re.ASCII,
 )
 
 # Raw lexical checks for independent audit (guards against parser differentials)
 _AUDIT_RAW_COMMENT_RE = re.compile(r"<!--")
 _AUDIT_RAW_PI_RE = re.compile(r"<\?")
-_AUDIT_RAW_DECL_RE = re.compile(r"<!(?!DOCTYPE\s+html>)", re.IGNORECASE)
+_AUDIT_RAW_DECL_RE = re.compile(r"<!(?!DOCTYPE\s+html\s*>)", re.IGNORECASE)
 _AUDIT_RAW_FORBIDDEN_TAG_RE = re.compile(
-    r"<\s*/?\s*(?:" + "|".join(sorted(_STRIP_TAGS)) + r")\b",
+    r"<\s*/?\s*(?:" + "|".join(sorted(_STRIP_TAGS)) + r")(?=[\s/>]|$)",
     re.IGNORECASE,
 )
 _AUDIT_RAW_HIDDEN_INPUT_RE = re.compile(
@@ -595,11 +661,13 @@ class SanitizationContext:
     _order_id_map: dict[str, str] = field(default_factory=dict)
     _synthetic_order_ids: set[str] = field(default_factory=set)
     _original_non_synthetic_order_ids: set[str] = field(default_factory=set)
+    _reserved_raw_order_ids: set[str] = field(default_factory=set)
     _prefix_order_counters: dict[str, int] = field(default_factory=dict)
 
     _asin_map: dict[str, str] = field(default_factory=dict)
     _synthetic_asins: set[str] = field(default_factory=set)
     _original_non_synthetic_asins: set[str] = field(default_factory=set)
+    _reserved_raw_asins: set[str] = field(default_factory=set)
 
     _last4_map: dict[str, str] = field(default_factory=dict)
     _synthetic_last4s: set[str] = field(default_factory=set)
@@ -636,6 +704,13 @@ class SanitizationContext:
     def last4_mapped(self) -> int:
         return len(self._last4_map)
 
+    def reserve_raw_identifiers(self, html: str) -> None:
+        """Reserve raw synthetic-shaped order IDs/ASINs across a batch before allocating replacements."""
+        for m in re.finditer(r"(?<![A-Za-z0-9])(?:111|[A-Z]01)-\d{7}-\d{7}(?![A-Za-z0-9])", html):
+            self._reserved_raw_order_ids.add(m.group(0))
+        for m in re.finditer(r"(?<![A-Za-z0-9])B0(?:00SYN\d{3}|0SYN\d{4}|SYN\d{5}|S\d{7})(?![A-Za-z0-9])", html, re.IGNORECASE):
+            self._reserved_raw_asins.add(m.group(0).upper())
+
     def map_order_id(self, raw_order_id: str) -> str:
         """Map an Amazon order ID deterministically to a valid synthetic 3-7-7 order ID."""
         existing = self._order_id_map.get(raw_order_id)
@@ -646,8 +721,10 @@ class SanitizationContext:
         num = self._prefix_order_counters.get(prefix, 0) + 1
         synthetic = f"{prefix}-{num:07d}-{num:07d}"
         while (
-            synthetic in self._synthetic_order_ids
+            synthetic == raw_order_id
+            or synthetic in self._synthetic_order_ids
             or synthetic in self._original_non_synthetic_order_ids
+            or synthetic in self._reserved_raw_order_ids
         ):
             num += 1
             synthetic = f"{prefix}-{num:07d}-{num:07d}"
@@ -668,7 +745,12 @@ class SanitizationContext:
 
         idx = len(self._asin_map) + 1
         synthetic = _format_synthetic_asin(idx)
-        while synthetic in self._synthetic_asins or synthetic in self._original_non_synthetic_asins:
+        while (
+            synthetic == normalized
+            or synthetic in self._synthetic_asins
+            or synthetic in self._original_non_synthetic_asins
+            or synthetic in self._reserved_raw_asins
+        ):
             idx += 1
             synthetic = _format_synthetic_asin(idx)
 
@@ -718,15 +800,19 @@ def _format_synthetic_asin(idx: int) -> str:
 def is_safe_selector_token(token: str) -> bool:
     """Return True iff token matches the conservative CSS class/id allowlist pattern.
 
-    Rejects:
+    Allows explicit known Amazon camelCase selectors plus lowercase-led structural
+    tokens while rejecting:
+    - TitleCase / PascalCase names (e.g. Morgan, MorganCanary)
     - Non-ASCII or punctuation outside [A-Za-z0-9_-] (emails, URLs, etc.)
     - Digit runs of 3+ digits or 4+ total digits (order IDs, ZIPs, phones, PANs, years, last4s)
     - 4+ consecutive uppercase letters (ALL-CAPS tokens/canaries)
     - ASIN shapes (B0xxxxxxxx)
-    - Hex-blob segments (6+ hex chars mixing [a-f] and digits)
-    - Long mixed alphanumeric segments (len >= 8 mixing letters and digits)
-    - Random mixed-case base64/token blobs (non-camelCase case transitions)
+    - Hex-blob segments (6+ hex chars mixing [a-f] and digits, OR 10+ pure hex chars)
+    - Segments longer than 20 chars (outside explicit known Amazon selectors)
+    - Long mixed alphanumeric segments (len >= 8) or random alternating camelCase (e.g. hJkLmNoPq)
     """
+    if token in _KNOWN_AMAZON_CAMEL_SELECTORS:
+        return True
     if not _SELECTOR_CHARS_RE.fullmatch(token):
         return False
     if _SELECTOR_LONG_DIGITS_RE.search(token):
@@ -741,6 +827,11 @@ def is_safe_selector_token(token: str) -> bool:
     for seg in re.split(r"[-_]+", token):
         if not seg:
             continue
+        if len(seg) > 20:
+            return False
+        if _SELECTOR_PURE_HEX_LONG_RE.fullmatch(seg):
+            return False
+
         has_alpha = any(c.isalpha() for c in seg)
         has_digit = any(c.isdigit() for c in seg)
         has_upper = any(c.isupper() for c in seg)
@@ -749,15 +840,24 @@ def is_safe_selector_token(token: str) -> bool:
         if has_alpha and has_digit:
             if len(seg) >= 8:
                 return False
-            if _SELECTOR_HEX_BLOB_RE.fullmatch(seg):
+            if _SELECTOR_HEX_WITH_DIGIT_RE.fullmatch(seg):
                 return False
             if has_upper and has_lower:
                 return False
         elif has_upper and has_lower:
             if not _SELECTOR_CLEAN_CAMEL_RE.fullmatch(seg):
                 return False
+        elif has_upper and not has_lower:
+            return False
 
     return True
+
+
+def _is_allowed_tag_name(name: str) -> bool:
+    """Return True if tag name is not stripped and satisfies safe selector constraints."""
+    if name in _STRIP_TAGS or not _SAFE_TAG_NAME_RE.fullmatch(name):
+        return False
+    return is_safe_selector_token(name)
 
 
 def _sanitize_href(raw_url: str, context: SanitizationContext) -> str:
@@ -872,17 +972,68 @@ def _sanitize_tag_attributes(tag: Tag, context: SanitizationContext) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _is_valid_currency(value: str) -> bool:
+    """Validate strict currency syntax with <= 7 integer digits and consistent separators."""
+    m = _STRICT_CURRENCY_RE.fullmatch(value)
+    if not m:
+        return False
+    for group_name in ("num1", "num2", "num3", "num4"):
+        num_str = m.group(group_name)
+        if num_str is not None:
+            # Strip trailing 2-digit fractional part and grouping separators
+            int_part = re.sub(r"[.,]", "", num_str[:-3])
+            return len(int_part) <= 7
+    for group_name in ("jpy1", "jpy2", "jpy3"):
+        jpy_str = m.group(group_name)
+        if jpy_str is not None:
+            int_part = jpy_str.replace(",", "")
+            return len(int_part) <= 7
+    return False
+
+
+def _is_valid_calendar_date(value: str) -> bool:
+    """Validate real calendar dates using datetime.date (yearless Month Day uses leap year 2024)."""
+    m = _DATE_ISO_RE.fullmatch(value)
+    if m:
+        year, month, day = int(m.group("y")), int(m.group("m")), int(m.group("d"))
+    else:
+        m = _DATE_MDY_TEXT_RE.fullmatch(value)
+        if m:
+            month = _MONTH_TO_NUM.get(m.group("mon").lower(), 0)
+            day = int(m.group("d"))
+            year = int(m.group("y")) if m.group("y") else 2024
+        else:
+            m = _DATE_DMY_TEXT_RE.fullmatch(value)
+            if m:
+                month = _MONTH_TO_NUM.get(m.group("mon").lower(), 0)
+                day = int(m.group("d"))
+                year = int(m.group("y"))
+            else:
+                m = _DATE_SLASH_RE.fullmatch(value)
+                if not m:
+                    return False
+                month, day, year = int(m.group("m")), int(m.group("d")), int(m.group("y"))
+
+    if month < 1 or month > 12:
+        return False
+    try:
+        datetime.date(year, month, day)
+        return True
+    except ValueError:
+        return False
+
+
 def _match_typed_value(value: str, context: SanitizationContext) -> str | None:
     """Match a full normalized string against strict typed grammars; return emitted value or None."""
     if not value:
         return None
 
-    # 1. Currency amount (kept as-is; capped <= 7 integer digits)
-    if _STRICT_CURRENCY_RE.fullmatch(value):
+    # 1. Currency amount (kept as-is; strictly <= 7 integer digits)
+    if _is_valid_currency(value):
         return value
 
-    # 2. Calendar date (kept as-is)
-    if _STRICT_DATE_RE.fullmatch(value):
+    # 2. Calendar date (kept as-is; real calendar dates only)
+    if _is_valid_calendar_date(value):
         return value
 
     # 3. Explicit quantity (1..999)
@@ -893,9 +1044,12 @@ def _match_typed_value(value: str, context: SanitizationContext) -> str | None:
     card_m = _STRICT_RAW_MASKED_CARD_RE.fullmatch(value)
     if card_m:
         raw_net = card_m.group("net")
-        canonical_net = (
-            _CANONICAL_CARD_NETWORKS[raw_net.casefold()] if raw_net else "Card"
-        )
+        if raw_net is None:
+            canonical_net = "Card"
+        else:
+            canonical_net = _CANONICAL_CARD_NETWORKS.get(raw_net.casefold())
+            if canonical_net is None:
+                return None
         synth_last4 = context.map_last4(card_m.group("digits"))
         return f"{canonical_net} ending in {synth_last4}"
 
@@ -945,7 +1099,12 @@ def _split_label_prefix(norm: str) -> tuple[str, str, str] | None:
 
 def _sanitize_text_node(raw_text: str, context: SanitizationContext) -> str:
     """Transform a single text node under strict default-deny keep-only rules."""
-    if not raw_text or not raw_text.strip():
+    if not raw_text:
+        return raw_text
+    if not raw_text.strip():
+        # Normalize non-standard whitespace control characters (\x1c-\x1f, \x85, \u2028, etc.)
+        if any(ch not in {" ", "\t", "\n"} for ch in raw_text):
+            return "\n" if "\n" in raw_text else " "
         return raw_text
 
     leading_ws = " " if raw_text[0].isspace() else ""
@@ -996,9 +1155,9 @@ def _is_valid_sanitized_typed_value(
     context: SanitizationContext | None,
 ) -> bool:
     """Verify a value strictly matches an allowed sanitized typed grammar (no raw IDs!)."""
-    if _STRICT_CURRENCY_RE.fullmatch(value):
+    if _is_valid_currency(value):
         return True
-    if _STRICT_DATE_RE.fullmatch(value):
+    if _is_valid_calendar_date(value):
         return True
     if _STRICT_QTY_RE.fullmatch(value):
         return True
@@ -1070,6 +1229,46 @@ def _line_number_at(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
+class _IndependentAuditParser(HTMLParser):
+    """Lightweight stdlib HTMLParser pass checking raw starttags/duplicate attrs before BS4 dict merging."""
+
+    def __init__(self, add_finding: Any) -> None:
+        super().__init__(convert_charrefs=False)
+        self._add = add_finding
+
+    def _check_tag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        line, _ = self.getpos()
+        if not _is_allowed_tag_name(tag):
+            self._add("disallowed_tag", "Disallowed HTML element detected", line_override=line)
+        seen_attrs: set[str] = set()
+        for attr_name, _ in attrs:
+            lower = attr_name.lower()
+            if lower in seen_attrs:
+                self._add("duplicate_attribute", "Duplicate HTML attribute detected", line_override=line)
+            seen_attrs.add(lower)
+            if lower not in _ALLOWED_ATTRS:
+                self._add("disallowed_attribute", "Non-allowlisted HTML attribute detected", line_override=line)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._check_tag(tag, attrs)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._check_tag(tag, attrs)
+
+    def handle_comment(self, data: str) -> None:
+        line, _ = self.getpos()
+        self._add("disallowed_comment", "HTML comment detected", line_override=line)
+
+    def handle_pi(self, data: str) -> None:
+        line, _ = self.getpos()
+        self._add("disallowed_processing_instruction", "Processing instruction detected", line_override=line)
+
+    def handle_decl(self, decl: str) -> None:
+        if decl.strip().lower() != "doctype html":
+            line, _ = self.getpos()
+            self._add("disallowed_declaration", "Non-standard HTML declaration detected", line_override=line)
+
+
 def audit_sanitized_html(
     html: str,
     *,
@@ -1079,17 +1278,27 @@ def audit_sanitized_html(
 ) -> tuple[AuditFinding, ...]:
     """Independent allowlist audit pass.
 
-    Re-parses serialized HTML from scratch and asserts that EVERY element,
-    attribute name, attribute value, selector token, and text node belongs
-    strictly to the closed allowlist vocabulary, typed grammar, or placeholder
-    set. Also checks optional `--redact-term` belt-and-braces terms. Returned
-    diagnostics NEVER echo raw content.
+    Re-parses serialized HTML from scratch using BOTH stdlib `HTMLParser` (to
+    catch duplicate attributes before dict merging) and `BeautifulSoup`, and
+    asserts that EVERY element, attribute name, attribute value, selector token,
+    and text node belongs strictly to the closed allowlist vocabulary, typed
+    grammar, or placeholder set. Also checks optional `--redact-term` checks
+    across every decoded string (including `<ruby><rt>`). Returned diagnostics
+    NEVER echo raw content.
     """
     findings: list[AuditFinding] = []
     seen: set[tuple[str, int | None, str]] = set()
 
-    def _add(code: str, description: str, offset: int | None = None) -> None:
-        line = _line_number_at(html, offset) if offset is not None else None
+    def _add(
+        code: str,
+        description: str,
+        offset: int | None = None,
+        *,
+        line_override: int | None = None,
+    ) -> None:
+        line = line_override if line_override is not None else (
+            _line_number_at(html, offset) if offset is not None else None
+        )
         key = (code, line, description)
         if key in seen:
             return
@@ -1118,9 +1327,15 @@ def audit_sanitized_html(
     for m in _AUDIT_RAW_HIDDEN_INPUT_RE.finditer(html):
         _add("disallowed_tag", "Hidden/password <input> element detected", m.start())
 
-    # 2. Independent DOM re-parse asserting the allowlist invariant on EVERY node & attribute
+    # 2. Independent stdlib HTMLParser pass (catches duplicate attributes before BS4 dict merge!)
+    raw_parser = _IndependentAuditParser(_add)
+    raw_parser.feed(html)
+    raw_parser.close()
+
+    # 3. Independent DOM re-parse asserting the allowlist invariant on EVERY node & attribute
     soup = BeautifulSoup(html, "html.parser")
     all_attr_values: list[str] = []
+    all_decoded_texts: list[str] = []
 
     for node in soup.descendants:
         if isinstance(node, (Comment, CData, ProcessingInstruction)):
@@ -1135,7 +1350,7 @@ def audit_sanitized_html(
             continue
 
         if isinstance(node, Tag):
-            if node.name in _STRIP_TAGS or not _SAFE_TAG_NAME_RE.fullmatch(node.name):
+            if not _is_allowed_tag_name(node.name):
                 _add("disallowed_tag", "Disallowed HTML element detected")
                 continue
 
@@ -1185,26 +1400,29 @@ def audit_sanitized_html(
             continue
 
         if isinstance(node, NavigableString):
-            norm = re.sub(r"[\s\u00a0]+", " ", str(node)).strip()
+            decoded_str = str(node)
+            all_decoded_texts.append(decoded_str)
+            norm = re.sub(r"[\s\u00a0]+", " ", decoded_str).strip()
             if not norm:
                 continue
             if not _is_allowed_sanitized_text(norm, context=context):
                 _add("disallowed_text_node", "Non-allowlisted text node detected")
 
-    # 3. Context-backed check: no original non-synthetic order ID or ASIN may survive anywhere
+    # 4. Context-backed check (case-insensitive): no original non-synthetic order ID or ASIN may survive
     if context is not None:
+        html_lower = html.lower()
         for orig_oid in sorted(context.original_non_synthetic_order_ids):
-            idx = html.find(orig_oid)
+            idx = html_lower.find(orig_oid.lower())
             if idx != -1:
                 _add("unpseudonymized_order_id", "Original pre-sanitization order ID survived", idx)
         for orig_asin in sorted(context.original_non_synthetic_asins):
-            idx = html.upper().find(orig_asin.upper())
+            idx = html_lower.find(orig_asin.lower())
             if idx != -1:
                 _add("unpseudonymized_asin", "Original pre-sanitization ASIN survived", idx)
 
-    # 4. Belt-and-braces `--redact-term` verification (raw, visible text, and attribute values)
-    visible_spaced = re.sub(r"[\s\u00a0]+", " ", soup.get_text(" "))
-    visible_literal = soup.get_text("")
+    # 5. Belt-and-braces `--redact-term` check across raw HTML, ALL decoded NavigableStrings (incl. <rt>), and attrs
+    decoded_spaced = re.sub(r"[\s\u00a0]+", " ", " ".join(all_decoded_texts))
+    decoded_literal = "".join(all_decoded_texts)
     attr_joined = " ".join(all_attr_values)
 
     for term in extra_forbidden:
@@ -1215,7 +1433,12 @@ def audit_sanitized_html(
         if m_raw:
             _add("forbidden_term_survived", "Explicitly forbidden --redact-term survived", m_raw.start())
             continue
-        if pat.search(visible_spaced) or pat.search(visible_literal) or pat.search(attr_joined):
+        if (
+            any(pat.search(t) for t in all_decoded_texts)
+            or pat.search(decoded_spaced)
+            or pat.search(decoded_literal)
+            or pat.search(attr_joined)
+        ):
             _add("forbidden_term_survived", "Explicitly forbidden --redact-term survived")
 
     return tuple(findings)
@@ -1238,6 +1461,7 @@ def sanitize_html(
     opts = options if options is not None else SanitizeOptions()
 
     normalized_input = html.replace("\r\n", "\n").replace("\r", "\n")
+    ctx.reserve_raw_identifiers(normalized_input)
     soup = BeautifulSoup(normalized_input, "html.parser")
 
     # 1. Remove comments, CDATA, processing instructions, non-html declarations; normalize Doctype
@@ -1254,7 +1478,7 @@ def sanitize_html(
     for tag in list(soup.find_all(True)):
         if tag.decomposed:
             continue
-        if tag.name in _STRIP_TAGS or not _SAFE_TAG_NAME_RE.fullmatch(tag.name):
+        if not _is_allowed_tag_name(tag.name):
             tag.decompose()
             continue
         if tag.name == "input":
@@ -1262,6 +1486,10 @@ def sanitize_html(
             if input_type in {"hidden", "password"}:
                 tag.decompose()
                 continue
+
+    # Merge adjacent text nodes created by removing comments or stripped tags
+    # (prevents "<p>Alice<!-- note -->Smith</p>" from serializing as "<p>[TEXT][TEXT]</p>")
+    soup.smooth()
 
     # 3. Apply strict attribute allowlist on every surviving element
     for tag in soup.find_all(True):
@@ -1305,37 +1533,43 @@ def is_path_inside_git_repo(path: Path) -> bool:
 
 
 def _decode_html_bytes(raw: bytes) -> str:
-    """Decode locally saved browser HTML bytes safely (UTF-8/UTF-16/UTF-32/cp1252) with fail-closed checks."""
+    """Decode locally saved browser HTML bytes safely (UTF-8/UTF-16/UTF-32/cp1252) without leaking raw bytes."""
     text: str
-    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
-        text = raw.decode("utf-32")
-    elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        text = raw.decode("utf-16")
-    elif raw.startswith(codecs.BOM_UTF8):
-        text = raw.decode("utf-8-sig")
-    elif b"\x00" in raw[:1024]:
-        decoded_utf16: str | None = None
-        for enc in ("utf-16-le", "utf-16-be"):
-            try:
-                candidate = raw.decode(enc)
-                if "\x00" not in candidate and "<" in candidate:
-                    decoded_utf16 = candidate
-                    break
-            except UnicodeDecodeError:
-                continue
-        if decoded_utf16 is None:
-            raise SanitizationError("Unable to decode input file cleanly as text HTML (contains NUL bytes).")
-        text = decoded_utf16
-    else:
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            try:
-                text = raw.decode("cp1252")
-            except UnicodeDecodeError as exc:
+    try:
+        if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+            text = raw.decode("utf-32")
+        elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            text = raw.decode("utf-16")
+        elif raw.startswith(codecs.BOM_UTF8):
+            text = raw.decode("utf-8-sig")
+        elif b"\x00" in raw[:1024]:
+            decoded_multi: str | None = None
+            # Try BOM-less UTF-32 first (every 4-byte ASCII unit has 3 NULs), then UTF-16
+            candidates: list[str] = []
+            if len(raw) >= 4 and len(raw) % 4 == 0 and b"\x00\x00" in raw[:1024]:
+                candidates.extend(("utf-32-le", "utf-32-be"))
+            candidates.extend(("utf-16-le", "utf-16-be"))
+            for enc in candidates:
+                try:
+                    candidate = raw.decode(enc)
+                    if "\x00" not in candidate and "<" in candidate:
+                        decoded_multi = candidate
+                        break
+                except UnicodeDecodeError:
+                    continue
+            if decoded_multi is None:
                 raise SanitizationError(
-                    "Unable to decode input file cleanly as UTF-8 or Windows-1252."
-                ) from exc
+                    "Unable to decode input file cleanly as text HTML (contains NUL bytes)."
+                )
+            text = decoded_multi
+        else:
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = raw.decode("cp1252")
+    except UnicodeDecodeError:
+        # Never re-raise raw UnicodeDecodeError (its message/object carry raw input bytes!)
+        raise SanitizationError("Unable to decode input file cleanly as text HTML.") from None
 
     if "\x00" in text:
         raise SanitizationError("Decoded input HTML contains NUL bytes; refusing to sanitize.")
@@ -1433,11 +1667,8 @@ def sanitize_files(
     ctx = context if context is not None else SanitizationContext()
     opts = options if options is not None else SanitizeOptions()
 
-    # Phase 1: Sanitize and independently audit ALL files in memory before writing anything
-    staged_html: list[str] = []
-    all_findings: list[AuditFinding] = []
-    non_strict = SanitizeOptions(strict_audit=False, extra_redact_terms=opts.extra_redact_terms)
-
+    # Phase 1: Decode ALL inputs and reserve raw synthetic-shaped IDs before allocating replacements
+    decoded_inputs: list[str] = []
     for idx, (inp, _) in enumerate(file_pairs, start=1):
         try:
             raw_bytes = inp.read_bytes()
@@ -1445,10 +1676,26 @@ def sanitize_files(
             reason = exc.strerror or type(exc).__name__
             raise SanitizationError(f"Unable to read input file (input#{idx}): {reason}.") from exc
         raw_html = _decode_html_bytes(raw_bytes)
+        ctx.reserve_raw_identifiers(raw_html)
+        decoded_inputs.append(raw_html)
+
+    # Phase 2: Sanitize ALL files in memory, then audit EVERY staged output against the completed context
+    staged_html: list[str] = []
+    non_strict = SanitizeOptions(strict_audit=False, extra_redact_terms=opts.extra_redact_terms)
+    for idx, raw_html in enumerate(decoded_inputs, start=1):
         doc = sanitize_html(raw_html, context=ctx, options=non_strict, filename=f"input#{idx}")
-        if doc.findings:
-            all_findings.extend(doc.findings)
         staged_html.append(doc.html)
+
+    all_findings: list[AuditFinding] = []
+    for idx, html_out in enumerate(staged_html, start=1):
+        doc_findings = audit_sanitized_html(
+            html_out,
+            context=ctx,
+            extra_forbidden=opts.extra_redact_terms,
+            filename=f"input#{idx}",
+        )
+        if doc_findings:
+            all_findings.extend(doc_findings)
 
     if opts.strict_audit and all_findings:
         raise SanitizationAuditError(all_findings)
