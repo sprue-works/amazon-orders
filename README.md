@@ -40,22 +40,39 @@ assert result.ok
 
 ## Offline HTML Sanitization
 
-To sanitize locally saved Amazon HTML pages (order details, printable invoices, related transactions, grocery/returns) completely offline before sharing structural markup or testing HTML extraction:
+To sanitize locally saved Amazon HTML pages (order details, printable invoices, related transactions, grocery/returns) completely offline before inspecting real DOM structure for HTML extraction (`#7`):
 
 ```sh
 uv run amazon-orders-sanitize \
   --out /tmp/sanitized-amazon \
+  --redact-term "Your Name" \
   ~/Downloads/order-details.html \
   ~/Downloads/printable-invoice.html \
   ~/Downloads/related-transactions.html
 ```
 
-Key guarantees:
-- **Offline & non-in-place**: never makes network or browser calls, never modifies input files in place, refuses symlinked destinations, sanitizes output filenames so raw order IDs or emails never leak into saved paths, and refuses to write into a git repository unless `--allow-repo-output` is explicitly passed.
-- **Deterministic cross-file pseudonymization**: passing related pages together in one invocation maps Amazon order IDs (`111-0000001-0000001`, `D01-0000001-0000001`, `P01-0000001-0000001`), ASINs/ISBN-10s (`B000SYN001`), product titles (`Sample Item 1`, pass `--keep-titles` to preserve), masked card last-4 hints (`4242`), tracking numbers (`TRACKSYN0001`), and seller names (`Sample Seller 1`) consistently across all outputs (including cross-file propagation of DOM-discovered names/titles/sellers) while preserving DOM layout, card network labels, and signed/currency amount formatting.
-- **Active/session stripping & fail-closed audit**: strips `<script>`, `<style>`, `<iframe>`, `<link>`, `<noscript>`, HTML comments, `<input type="hidden">`, inline `on*` handlers, sensitive `data-*` attributes, cookies/JWT/CSRF/hex/base64 tokens, and URL query strings (preserving clean structural paths like `/dp/B000SYN001`), then runs a fail-closed audit over both raw serialized HTML and normalized visible text before writing any file — exiting nonzero with strictly redacted stderr diagnostics if any audited active tag, email, 13–19 digit PAN, un-pseudonymized order ID/ASIN, session/CSRF marker, DOM-discovered PII, or `--redact-term` value survives. Pass repeatable `--redact-term <TEXT>` flags to redact additional owner-specific terms across text, attributes, and URLs.
+### Keep-Only (Default-Deny) Design & Guarantees
 
-To reuse the sanitizer directly from Python code (independent of Cyclopts):
+`amazon-orders-sanitize` uses a **default-deny (keep-only)** allowlist rather than case-by-case PII hunting: every text node and every attribute value is dropped or replaced with a placeholder unless an explicit rule keeps it. An unrecognized Amazon layout loses text data instead of leaking it.
+
+**What the output keeps:**
+- **DOM structure & safe selectors**: HTML element tags, nesting, order, and `class` / `id` tokens matching a conservative CSS selector pattern (no 3+ digit runs, no order-ID/ASIN/email/hex/base64/ALL-CAPS token shapes; untrusted tokens become `san-cls` / `san-id`).
+- **Closed structural attributes**: `role`, `colspan`, `rowspan`, `scope`, `dir`, `lang`, and safe `type` values on `<button>`/`<input>`/`<ol>`. All other attributes (`title`, `aria-label`, `alt`, `value`, `data-*`, `src`, `srcset`, `action`, `style`, inline `on*` handlers, etc.) are removed outright.
+- **Structural `<a href>` shapes**: product links emit `/dp/<SYNTHETIC_ASIN>` or `/gp/product/<SYNTHETIC_ASIN>` (stable within one run); known Amazon view paths (e.g. `/gp/your-account/order-details`, `/gp/css/summary/print.html`, `/cpe/yourpayments/transactions`, `/spr/returns/status`) are kept with query strings/fragments stripped; all other links become `#`.
+- **Exact Amazon UI labels**: whole normalized text nodes matching a fixed vocabulary of known Amazon UI chrome (`Order Total`, `Grand Total`, `Item(s) Subtotal`, `Shipping & Handling`, `Qty`, `Refund`, `View or Print invoice`, `View return/refund status`, `Gift Card`, etc.). Nodes that merely contain a label plus extra text are replaced whole with `[TEXT]`.
+- **Strict full-node typed values**:
+  - **Currency amounts & calendar dates**: kept **as-is** (not shifted) when the entire node (or exact `<LABEL>: <VALUE>` pair) matches the strict full-node currency or date grammar, so `#7` can verify exact totals, signed charges/refunds, and timelines.
+  - **Explicit quantities**: `Qty: N`, `Quantity: N`, `N of:`, `xN` (`1..999`).
+  - **Masked card hints**: reduced to `<Network> ending in <SYNTHETIC_LAST4>` (e.g. `Visa ending in 4242`), pseudonymized consistently across files in one run.
+  - **Synthetic order IDs & ASINs**: valid-format placeholders (`111-0000001-0000001`, `D01-0000001-0000001`, `P01-0000001-0000001`, `B000SYN001`) consistent across all files in one run.
+- **Everything else**: replaced with `[TEXT]`. Active/non-content elements (`<script>`, `<style>`, `<iframe>`, `<link>`, `<noscript>`, `<meta>`, `<template>`, `<svg>`, `<math>`, HTML comments, `<input type="hidden">`) are removed outright.
+- **Neutral filenames & fail-closed independent audit**: outputs are written to `page-001.html`, `page-002.html`, ... (carrying nothing from input filenames), never mutating inputs and refusing paths inside a git repository unless `--allow-repo-output` is passed. Before any file is written, an independent audit re-parses the output and fails nonzero (with strictly redacted stderr and no stdout success JSON) if any node or attribute violates the allowlist invariant or matches a repeatable `--redact-term` check.
+
+**What it does NOT guarantee:**
+- **Real amounts and dates remain visible**: exact currency amounts and calendar dates are kept as-is (so sanitized pages must still stay local and never be committed to git; repository fixtures remain hand-written synthetic data).
+- **Conservative CSS selector tokens**: short plain lowercase CSS `class`/`id` tokens (e.g. `x-new-layout`) are kept for selector discovery on unseen layouts; if a page hypothetically placed a short plain lowercase word (such as a first name) inside a `class` or `id` token, it is not distinguishable from a layout class unless caught by `--redact-term`.
+
+To reuse the keep-only sanitizer directly from Python code (independent of Cyclopts):
 
 ```python
 from pathlib import Path
@@ -64,7 +81,7 @@ from amazon_orders.sanitize import SanitizeOptions, sanitize_files
 result = sanitize_files(
     [Path("/path/to/order-details.html"), Path("/path/to/printable-invoice.html")],
     out_dir=Path("/tmp/sanitized-amazon"),
-    options=SanitizeOptions(extra_redact_terms=("Owner Name",)),
+    options=SanitizeOptions(extra_redact_terms=("Your Name",)),
 )
 ```
 

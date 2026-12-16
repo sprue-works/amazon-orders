@@ -1,6 +1,9 @@
-"""Reusable offline HTML sanitization library for owner-provided Amazon pages."""
+"""Default-deny (keep-only) offline HTML sanitization library for owner-provided Amazon pages."""
 
 from .sanitizer import (
+    CLASS_PLACEHOLDER,
+    ID_PLACEHOLDER,
+    TEXT_PLACEHOLDER,
     AuditFinding,
     BatchSanitizationResult,
     SanitizationAuditError,
@@ -12,11 +15,15 @@ from .sanitizer import (
     UnsafeOutputPathError,
     audit_sanitized_html,
     is_path_inside_git_repo,
+    is_safe_selector_token,
     sanitize_files,
     sanitize_html,
 )
 
 __all__ = [
+    "CLASS_PLACEHOLDER",
+    "ID_PLACEHOLDER",
+    "TEXT_PLACEHOLDER",
     "AuditFinding",
     "BatchSanitizationResult",
     "SanitizationAuditError",
@@ -28,6 +35,7 @@ __all__ = [
     "UnsafeOutputPathError",
     "audit_sanitized_html",
     "is_path_inside_git_repo",
+    "is_safe_selector_token",
     "sanitize_files",
     "sanitize_html",
 ]
