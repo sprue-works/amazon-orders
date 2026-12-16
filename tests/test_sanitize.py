@@ -1339,3 +1339,37 @@ def test_keep_only_round2_entity_reservation_deep_nesting_doctype_and_closing_ta
     )
     assert "morgancanary" not in doc_custom.html.lower()
     assert "<amazon-next-card>Order Total</amazon-next-card>" in doc_custom.html
+
+
+def test_keep_only_round3_merged_text_reservation_and_last4_exhaustion(tmp_path: Path) -> None:
+    # 1. Identifiers reconstructed after comment removal & text merging are reserved before allocation
+    doc_card = sanitize_html("<p>**1111</p><p>**42<!---->42</p>")
+    assert "1111" not in doc_card.html
+    assert "4242" not in doc_card.html
+    assert "Card ending in 5100" in doc_card.html
+    assert "Card ending in 3782" in doc_card.html
+
+    doc_asin = sanitize_html("<p>B012345678</p><p>B000SYN00<!---->1</p>")
+    assert "B000SYN001" not in doc_asin.html
+    assert "B000SYN002" in doc_asin.html
+    assert "B000SYN003" in doc_asin.html
+
+    # Batch cross-file comment-split reservation works too
+    in_dir = tmp_path / "raw_r3"
+    out_dir = tmp_path / "out_r3"
+    in_dir.mkdir()
+    f1 = in_dir / "one.html"
+    f2 = in_dir / "two.html"
+    f1.write_text("<p>Mastercard ending in 1111</p><p>B012345678</p>", encoding="utf-8")
+    f2.write_text("<p>Visa ending in 4<!---->242</p><p>B000SYN00<!---->1</p>", encoding="utf-8")
+    res = sanitize_files([f1, f2], out_dir=out_dir)
+    o1 = res.files[0].output_path.read_text(encoding="utf-8")
+    o2 = res.files[1].output_path.read_text(encoding="utf-8")
+    assert "4242" not in o1 and "4242" not in o2
+    assert "B000SYN001" not in o1 and "B000SYN001" not in o2
+
+    # 2. Exhausted synthetic last-4 space fails closed instead of reusing a reserved code
+    ctx = SanitizationContext()
+    ctx.reserve_raw_identifiers(" ".join(f"{n:04d}" for n in range(1, 10000)))
+    with pytest.raises(SanitizationError, match="distinct synthetic card last-4"):
+        ctx.map_last4("1111")
