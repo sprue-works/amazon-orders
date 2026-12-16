@@ -23,8 +23,11 @@ app = cyclopts.App(
         "Sanitize locally saved Amazon HTML pages offline using a default-deny "
         "(keep-only) allowlist into neutral page-NNN.html files in a separate "
         "output directory, with deterministic synthetic IDs and an independent "
-        "fail-closed allowlist audit."
+        "fail-closed allowlist audit. Pass '--' before input filenames starting "
+        "with a hyphen."
     ),
+    print_error=False,
+    exit_on_error=False,
 )
 
 
@@ -94,8 +97,11 @@ def sanitize_command(
         for finding in exc.findings:
             sys.stderr.write(_format_audit_finding(finding))
         raise SystemExit(1) from exc
-    except (SanitizationError, ValueError) as exc:
+    except SanitizationError as exc:
         sys.stderr.write(f"error: {exc}\n")
+        raise SystemExit(1) from exc
+    except ValueError as exc:
+        sys.stderr.write("error: invalid sanitization input or argument.\n")
         raise SystemExit(1) from exc
     except OSError as exc:
         detail = exc.strerror or type(exc).__name__
@@ -120,7 +126,15 @@ def sanitize_command(
 
 
 def main() -> None:
-    app()
+    try:
+        app()
+    except cyclopts.CycloptsError as exc:
+        # Avoid echoing raw CLI tokens (e.g. hyphen-leading filenames containing PII)
+        sys.stderr.write(
+            "error: invalid CLI arguments (pass '--' before filenames starting with '-'; "
+            "run with --help for usage).\n"
+        )
+        raise SystemExit(2) from exc
 
 
 if __name__ == "__main__":
