@@ -1,4 +1,16 @@
-"""Pydantic typed primitives, exact decimal money models, and public v1 domain records."""
+"""Pydantic typed primitives, exact decimal money models, and public v1 domain records.
+
+Privacy boundary design:
+- The primary privacy guarantee is the strict `extra="forbid"` field allowlist on all input and
+  domain models combined with redacted diagnostics that never echo rejected input values or
+  unknown keys. Disallowed fields (addresses, cookies, headers, raw HTML, full card numbers) are
+  excluded structurally before persistence or logging.
+- The four regex checks below (`_HTML_TAG_RE`, `_COOKIE_HEADER_RE`, `_PAN_UNBROKEN_RE` /
+  `_PAN_GROUPED_RE`, and `_STREET_ADDRESS_RE`) are a short fixed input-boundary **safety net
+  only** — they catch accidental placement of obvious raw markup, HTTP session/cookie headers,
+  full payment card numbers, or full US street addresses into allowlisted string fields, rather
+  than acting as the privacy guarantee.
+"""
 
 from __future__ import annotations
 
@@ -48,21 +60,26 @@ _UTC_DATETIME_PARSE_RE = re.compile(
     r"\A(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z\Z",
     re.ASCII,
 )
+# Short fixed input-boundary safety-net patterns (supplementary to the field allowlist guarantee).
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?/?>")
 _COOKIE_HEADER_RE = re.compile(
-    r"(?:^|[;\s])(?:cookie\s*:|set-cookie\s*:|authorization\s*:|session[-_]?token\s*=|session[-_]?id\s*=|ubid[-_]main\s*=|at[-_]main\s*=|x[-_]main\s*=|sid\s*=)|\b[A-Z0-9]+(?:_[A-Z0-9]+)*_(?:SESS|SESSION|COOKIE|AUTH|TOKEN)_[A-Z0-9]{4,}\b",
+    r"(?:^|[;\s])(?:cookie|set-cookie|authorization)\s*:|(?:^|[;\s])(?:session[-_]?token|session[-_]?id|ubid[-_]main|at[-_]main|x[-_]main|sid)\s*=",
     re.IGNORECASE,
 )
 _PAN_UNBROKEN_RE = re.compile(
+    r"(?<!\d)(?:3[47]\d{13}|4\d{12}(?:\d{3})?(?:\d{3})?|5[1-5]\d{14}|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720)\d{12}|6(?:011|5\d{2})\d{12})(?!\d)"
+)
+_PAN_UNBROKEN_NO_13_RE = re.compile(
     r"(?<!\d)(?:3[47]\d{13}|4\d{15}(?:\d{3})?|5[1-5]\d{14}|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720)\d{12}|6(?:011|5\d{2})\d{12})(?!\d)"
 )
 _PAN_GROUPED_RE = re.compile(
     r"(?<!\d)(?:\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5})(?!\d)"
 )
 _STREET_ADDRESS_RE = re.compile(
-    r"\b\d{1,6}\s+[A-Za-z0-9.\s]{2,40}\b(?:Ave|Avenue|St|Street|Rd|Road|Blvd|Boulevard|Ln|Lane|Dr|Drive|Ct|Court|Way|Pl|Place|Pkwy|Parkway)\b[^,\n]*,\s*[A-Za-z\s]{2,30},\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?\b",
+    r"\b\d{1,6}\s+[A-Za-z0-9.\s]{2,40}\b(?:Ave|Avenue|St|Street|Rd|Road|Blvd|Boulevard|Ln|Lane|Dr|Drive|Ct|Court|Way|Pl|Place|Pkwy|Parkway)\b[^,\n]*,\s*[A-Za-z\s]{2,30},?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?\b",
     re.IGNORECASE,
 )
+_BARCODE_NAMESPACES = frozenset({"gtin", "ean", "ean13", "jan", "upc", "isbn"})
 _MAX_DECIMAL_DIGITS = 4000
 _MAX_DECIMAL_ABS_EXP = 1000
 
@@ -71,8 +88,9 @@ def _contains_surrogate(value: str) -> bool:
     return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
 
 
-def _contains_card_pan(text: str) -> bool:
-    if _PAN_UNBROKEN_RE.search(text) is not None:
+def _contains_card_pan(text: str, *, allow_13_digit_barcode: bool = False) -> bool:
+    pan_re = _PAN_UNBROKEN_NO_13_RE if allow_13_digit_barcode else _PAN_UNBROKEN_RE
+    if pan_re.search(text) is not None:
         return True
     for match in _PAN_GROUPED_RE.finditer(text):
         digits = "".join(ch for ch in match.group(0) if ch.isdigit())
@@ -81,20 +99,29 @@ def _contains_card_pan(text: str) -> bool:
     return False
 
 
-def _validate_nonempty_str(value: Any) -> str:
-    if not isinstance(value, str) or not value or _contains_surrogate(value):
-        raise PydanticCustomError("invalid_string", "Invalid string")
+def _check_privacy_safety_net(value: str, *, allow_13_digit_barcode: bool = False) -> None:
     if (
         _HTML_TAG_RE.search(value)
         or _COOKIE_HEADER_RE.search(value)
-        or _contains_card_pan(value)
+        or _contains_card_pan(value, allow_13_digit_barcode=allow_13_digit_barcode)
         or _STREET_ADDRESS_RE.search(value)
     ):
         raise PydanticCustomError(
             "disallowed_sensitive_content",
             "Value contains prohibited sensitive or raw markup content",
         )
+
+
+def _validate_raw_nonempty_str(value: Any) -> str:
+    if not isinstance(value, str) or not value or _contains_surrogate(value):
+        raise PydanticCustomError("invalid_string", "Invalid string")
     return value
+
+
+def _validate_nonempty_str(value: Any) -> str:
+    text = _validate_raw_nonempty_str(value)
+    _check_privacy_safety_net(text)
+    return text
 
 
 def _validate_safe_descriptive_str(value: Any) -> str:
@@ -360,7 +387,15 @@ class ProductId(_StrictModel):
     """Namespaced product identifier preserving leading zeros."""
 
     namespace: SourceNamespace
-    value: NonEmptyStr
+    value: Annotated[str, BeforeValidator(_validate_raw_nonempty_str)]
+
+    @model_validator(mode="after")
+    def _validate_product_id_safety(self) -> ProductId:
+        _check_privacy_safety_net(
+            self.value,
+            allow_13_digit_barcode=(self.namespace in _BARCODE_NAMESPACES),
+        )
+        return self
 
     def to_public_dict(self) -> dict[str, Any]:
         return {"namespace": self.namespace, "value": self.value}

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 import json
+import random
 from typing import Any
 
 import pytest
@@ -545,6 +546,7 @@ def _build_observation_from_case_json(
         return SparseSummaryObservation(
             **_env(obs),
             order=ObservedOrderInput(
+                local_id=obs["scope"],
                 source_id=p["order_ref"],
                 status=p["status"],
                 currency="USD",
@@ -978,13 +980,19 @@ def _build_observation_from_case_json(
             for ln in prior_captures["obs-06-lines"]
         )
         return OrderSnapshotObservation(
-            **_env(obs),
+            **_env(obs, event_date="2026-02-10"),
             orders=(
                 ObservedOrderInput(
+                    local_id=obs["scope"],
                     source_id=p["order_ref"],
+                    placed="2026-02-10",
                     status="partially_cancelled",
                     currency="USD",
+                    merchant=Merchant(name="Example Marketplace"),
                     lines=lines,
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
                     totals=(
                         OrderTotal(
                             label="Grand Total",
@@ -1027,6 +1035,12 @@ def _build_observation_from_case_json(
     if oid == "obs-07-o1-placed":
         l1 = ObservedOrderLineInput(id="l1", title="Paper Clips Box", quantity=2, unit_price=_m("12.00"))
         prior_captures["obs-07-o1-lines"] = (l1,)
+        prior_captures["obs-07-o1-meta"] = {
+            "placed": p["placed"],
+            "currency": p["currency"],
+            "grand_total": p["grand_total"],
+            "total_basis": p["total_basis"],
+        }
         return OrderSnapshotObservation(
             **_env(obs, event_date=p["placed"]),
             orders=(
@@ -1112,13 +1126,29 @@ def _build_observation_from_case_json(
         )
 
     if oid == "obs-07-o1-delivered":
+        m = prior_captures["obs-07-o1-meta"]
         return OrderSnapshotObservation(
-            **_env(obs),
+            **_env(obs, event_date=m["placed"]),
             orders=(
                 ObservedOrderInput(
+                    local_id=obs["scope"],
                     source_id=p["order_ref"],
+                    placed=m["placed"],
                     status=p["status"],
+                    currency=m["currency"],
+                    merchant=Merchant(name="Example Marketplace"),
                     lines=prior_captures["obs-07-o1-lines"],
+                    delivery_groups=None,
+                    adjustments=(),
+                    planned_tenders=None,
+                    totals=(
+                        OrderTotal(
+                            label="Grand Total",
+                            value=_m(m["grand_total"], m["currency"]),
+                            scope="order",
+                            basis=m["total_basis"],
+                        ),
+                    ),
                     lines_coverage="complete",
                 ),
             ),
@@ -2231,3 +2261,61 @@ def test_fixture_lifecycle_without_hardcoded_local_ids() -> None:
         expect_store_id=store_id,
     )
     assert val.ok, val.errors
+
+
+def _canonical_derived_map(engine: NormalizationEngine, source: str, store_id: str) -> dict[str, str]:
+    derived = engine.derive_snapshots(source, store_id)
+    return {
+        f"{kind}:{eid}": canonical_json(rec.with_seq(1).to_public_dict())
+        for (kind, eid), rec in sorted(derived.items())
+    }
+
+
+@pytest.mark.parametrize("case", SUITE.cases, ids=[c.id for c in SUITE.cases])
+def test_fixture_case_permutations_produce_byte_identical_snapshots(case: FixtureCase) -> None:
+    """Ingesting any seeded permutation of a fixture case yields byte-identical derived snapshots."""
+    stream_specs = {spec["name"]: spec for spec in case.definition["streams"]}
+    obs_sequence = [
+        (obs_def, obs_input)
+        for obs_def, obs_input in _build_observations_for_case(case)
+        if obs_def["expected_effect"] != "reject"
+    ]
+
+    # Reference run in chronological fixture order.
+    ref_engine = NormalizationEngine(validate_emitted=True)
+    for _, obs_input in obs_sequence:
+        ref_engine.ingest(obs_input)
+    ref_derived = {
+        sname: _canonical_derived_map(ref_engine, spec["source"], spec["store_id"])
+        for sname, spec in stream_specs.items()
+    }
+
+    validator = create_contract_validator()
+    for seed in (7, 19, 42, 101, 2026):
+        shuffled = list(obs_sequence)
+        random.Random(seed).shuffle(shuffled)
+
+        perm_engine = NormalizationEngine(validate_emitted=True)
+        sequencer = StreamSequencer()
+        for spec in stream_specs.values():
+            sequencer.register_store(spec["source"], spec["store_id"])
+
+        for obs_def, obs_input in shuffled:
+            spec = stream_specs[obs_def["stream"]]
+            outcome = perm_engine.ingest(obs_input)
+            sequencer.sequence(spec["source"], spec["store_id"], outcome.changes)
+
+        for sname, spec in stream_specs.items():
+            perm_derived = _canonical_derived_map(perm_engine, spec["source"], spec["store_id"])
+            assert perm_derived == ref_derived[sname], (
+                f"{case.id}/{sname} seed={seed}: derived snapshots differ under permutation:\n"
+                f"  perm: {perm_derived}\n"
+                f"  ref : {ref_derived[sname]}"
+            )
+            val = validator.validate_stream(
+                sequencer.full_stream_jsonl(spec["source"], spec["store_id"]),
+                stream_info=sequencer.stream_info(spec["source"], spec["store_id"]).to_json_bytes(),
+                expect_source=spec["source"],
+                expect_store_id=spec["store_id"],
+            )
+            assert val.ok, f"{case.id}/{sname} seed={seed} failed ContractValidator: {val.errors}"

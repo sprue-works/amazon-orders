@@ -796,22 +796,25 @@ def test_source_id_vs_local_id_conflicts_and_tombstone_restoration_invariants() 
     assert ret_out.changes[0].record.retracted is True
     assert ret_out.changes[0].record.data is None
 
-    # Newer non-restoration observation cannot implicitly resurrect o1!
-    with pytest.raises(NormalizationError) as exc_info:
-        engine.ingest(
-            OrderSnapshotObservation(
-                **_base_meta("obs-implicit", observed_at="2026-01-12T12:00:00Z", replay_id="r-imp"),
-                orders=(
-                    ObservedOrderInput(
-                        local_id="o1",
-                        source_id="EXT-1",
-                        status="delivered",
-                        currency="USD",
-                    ),
+    # Newer non-restoration observation cannot implicitly resurrect o1 (Rule 5 derive-time tombstone rule)!
+    imp_out = engine.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-implicit", observed_at="2026-01-12T12:00:00Z", replay_id="r-imp"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    source_id="EXT-1",
+                    status="delivered",
+                    currency="USD",
                 ),
-            )
+            ),
         )
-    assert exc_info.value.issues[0].code == "entity_retracted"
+    )
+    assert imp_out.effect == "noop"
+    retracted_snap = engine.current_snapshot("amazon", "test-store", "order", "o1")
+    assert retracted_snap is not None
+    assert retracted_snap.retracted is True
+    assert retracted_snap.data is None
 
     # Stale replay on retracted entity is a safe no-op.
     stale_noop = engine.ingest(
@@ -848,13 +851,14 @@ def test_source_id_vs_local_id_conflicts_and_tombstone_restoration_invariants() 
     assert rest_out.changes[0].record.retracted is False
     assert rest_out.changes[0].record.data is not None
 
-    # Replaying the exact restoration observation is an idempotent no-op.
+    # Replaying the exact or semantically identical restoration observation is an idempotent no-op.
     assert engine.ingest(restore_obs).effect == "noop"
-
-    # Restoring an active entity with a new replay_id is rejected as entity_not_retracted.
-    with pytest.raises(NormalizationError) as exc_info:
-        engine.ingest(restore_obs.model_copy(update={"observation_id": "obs-restore-2", "replay_id": "r-restore-2"}))
-    assert exc_info.value.issues[0].code == "entity_not_retracted"
+    assert (
+        engine.ingest(
+            restore_obs.model_copy(update={"observation_id": "obs-restore-2", "replay_id": "r-restore-2"})
+        ).effect
+        == "noop"
+    )
 
 
 def test_forward_reference_by_source_id_resolves_when_order_arrives() -> None:
@@ -1122,6 +1126,7 @@ def test_total_scope_duplicate_tenders_timestamps_and_mixed_capture_ambiguity() 
     )
     assert engine2.ingest(rest).effect == "emit"
     assert engine2.ingest(rest).effect == "noop"
+    # Equal-timestamp competing restoration uses deterministic tie-break (permutation-invariant!)
     conflicting_rest = rest.model_copy(
         update={
             "observation_id": "obs-res-c1-conflict",
@@ -1130,9 +1135,19 @@ def test_total_scope_duplicate_tenders_timestamps_and_mixed_capture_ambiguity() 
             ),
         }
     )
-    with pytest.raises(NormalizationError) as exc_info:
-        engine2.ingest(conflicting_rest)
-    assert exc_info.value.issues[0].code == "entity_not_retracted"
+    e_ab, e_ba = NormalizationEngine(), NormalizationEngine()
+    ret_obs = EntityRetractionObservation(
+        **_base_meta("obs-ret-c1", observed_at="2026-01-12T12:00:00Z", replay_id="cap-ret"),
+        target_kind="charge",
+        local_id="c1",
+    )
+    for e, pair in ((e_ab, (rest, conflicting_rest)), (e_ba, (conflicting_rest, rest))):
+        e.ingest(ret_obs)
+        e.ingest(pair[0])
+        e.ingest(pair[1])
+    assert e_ab.derive_snapshot("amazon", "test-store", "charge", "c1") == e_ba.derive_snapshot(
+        "amazon", "test-store", "charge", "c1"
+    )
 
 
 def test_self_review_regressions_pointers_coverage_provenance_restoration_and_ties() -> None:
@@ -1205,10 +1220,26 @@ def test_self_review_regressions_pointers_coverage_provenance_restoration_and_ti
         )
     )
     assert o_init.changes[0].record.data.placed is None  # type: ignore[union-attr]
-    # Earlier observation with placed="2026-01-09" fills the missing placed date cleanly
+    # Older observation in the SAME (view, scope) slot is discarded as stale (Rule 2)
+    o_stale_same = engine.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-pl-2-stale", observed_at="2026-01-09T12:00:00Z", replay_id="cap-2-stale"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    source_id="SRC-O1",
+                    placed="2026-01-09",
+                    status="placed",
+                    currency="USD",
+                ),
+            ),
+        )
+    )
+    assert o_stale_same.effect == "noop"
+    # Earlier observation in a DIFFERENT view slot (order_history) fills missing placed date cleanly
     o_fill = engine.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-pl-2", observed_at="2026-01-09T12:00:00Z", replay_id="cap-2"),
+            **_base_meta("obs-pl-2", view="order_history", observed_at="2026-01-09T12:00:00Z", replay_id="cap-2"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
@@ -1639,11 +1670,11 @@ def test_round1_engine_merges_provenance_lifecycle_replays_continuity_and_atomic
     )
     assert out_c.changes[0].record.id == "o_custom"
 
-    # Finding 6: Non-corrective payment updates preserve confirmed links & observed amounts
+    # Finding 6: Sparser view candidate links do not downgrade richer view confirmed links & amounts
     eng6 = NormalizationEngine()
     eng6.ingest(
         PaymentEventsObservation(
-            **_base_meta("obs-f6-1", observed_at="2026-01-10T10:00:00Z", replay_id="cap-6-1"),
+            **_base_meta("obs-f6-1", view="printable_invoice", observed_at="2026-01-10T10:00:00Z", replay_id="cap-6-1"),
             transactions=(
                 ObservedTransactionInput(
                     local_id="c1",
@@ -1665,7 +1696,7 @@ def test_round1_engine_merges_provenance_lifecycle_replays_continuity_and_atomic
     )
     out_f6 = eng6.ingest(
         PaymentEventsObservation(
-            **_base_meta("obs-f6-2", observed_at="2026-01-11T10:00:00Z", replay_id="cap-6-2"),
+            **_base_meta("obs-f6-2", view="order_history", observed_at="2026-01-11T10:00:00Z", replay_id="cap-6-2"),
             transactions=(
                 ObservedTransactionInput(
                     local_id="c1",
@@ -1690,7 +1721,7 @@ def test_round1_engine_merges_provenance_lifecycle_replays_continuity_and_atomic
     eng7 = NormalizationEngine()
     eng7.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-f7-1", observed_at="2026-01-10T10:00:00Z", completeness="partial", replay_id="cap-7-1"),
+            **_base_meta("obs-f7-1", observed_at="2026-01-10T10:00:00Z", scope="s-p1", completeness="partial", replay_id="cap-7-1"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
@@ -1712,7 +1743,7 @@ def test_round1_engine_merges_provenance_lifecycle_replays_continuity_and_atomic
     )
     out_f7_merge = eng7.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-f7-2", observed_at="2026-01-11T10:00:00Z", completeness="partial", replay_id="cap-7-2"),
+            **_base_meta("obs-f7-2", observed_at="2026-01-11T10:00:00Z", scope="s-p2", completeness="partial", replay_id="cap-7-2"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
@@ -1777,17 +1808,18 @@ def test_round1_engine_merges_provenance_lifecycle_replays_continuity_and_atomic
                 ObservedOrderInput(
                     local_id="o1",
                     status="placed",
+                    currency="USD",
                     lines=(ObservedOrderLineInput(id="l1", source_id="LINE-SRC-1", title="Widget", quantity=1),),
                 ),
             ),
         )
     )
     assert noop_refresh.effect == "noop"
-    # Public observed_at stays T1, but status_prov is T3 so T2 stale status is ignored!
+    # Public observed_at stays T1, but slot freshness is T3 so T2 stale status is ignored!
     stale_mid = eng8.ingest(
         OrderSnapshotObservation(
             **_base_meta("obs-f8-3", observed_at="2026-01-11T10:00:00Z", replay_id="cap-8-3"),
-            orders=(ObservedOrderInput(local_id="o1", status="shipped"),),
+            orders=(ObservedOrderInput(local_id="o1", status="shipped", currency="USD"),),
         )
     )
     assert stale_mid.effect == "noop"
@@ -1798,6 +1830,8 @@ def test_round1_engine_merges_provenance_lifecycle_replays_continuity_and_atomic
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
+                    status="placed",
+                    currency="USD",
                     lines=(ObservedOrderLineInput(source_id="LINE-SRC-1", title="Widget Updated", quantity=1),),
                 ),
             ),
@@ -1926,16 +1960,16 @@ def test_round1_engine_merges_provenance_lifecycle_replays_continuity_and_atomic
         )
     )
     assert stale_lc.effect == "noop"
-    with pytest.raises(NormalizationError) as exc_lc_new:
-        eng10.ingest(
-            LinkCorrectionObservation(
-                **_base_meta("obs-f10-lc-new", observed_at="2026-01-16T10:00:00Z", replay_id="cap-10-lc-new"),
-                target_kind="charge",
-                local_id="c1",
-                orders=(),
-            )
+    new_lc = eng10.ingest(
+        LinkCorrectionObservation(
+            **_base_meta("obs-f10-lc-new", observed_at="2026-01-16T10:00:00Z", replay_id="cap-10-lc-new"),
+            target_kind="charge",
+            local_id="c1",
+            orders=(),
         )
-    assert exc_lc_new.value.issues[0].code == "entity_retracted"
+    )
+    assert new_lc.effect == "noop"
+    assert eng10.current_snapshot("amazon", "test-store", "charge", "c1").retracted is True  # type: ignore[union-attr]
 
     # Finding 11: Ambiguity detection via links.lines and links.delivery_groups across scopes
     eng11 = NormalizationEngine()
@@ -2028,6 +2062,8 @@ def test_round1_engine_merges_provenance_lifecycle_replays_continuity_and_atomic
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
+                    status="placed",
+                    currency="USD",
                     lines=(
                         ObservedOrderLineInput(id="l2", title="Anon First", quantity=1, unit_price=MoneyMagnitude(amount="1.00", currency="USD")),
                         ObservedOrderLineInput(id="l1", source_id="LS-1", title="Explicit l1", quantity=1),
@@ -2119,8 +2155,17 @@ def test_round2_privacy_canaries_containers_and_clean_exception_context() -> Non
     canaries = suite.get_case("08-privacy").definition["privacy_canaries"]["forbidden_substrings"]
     assert len(canaries) == 7
 
-    # GPT #5: ALL 7 privacy canaries rejected across descriptive fields (merchant.name & line title)
-    for canary in canaries:
+    # Rule 7 safety net: structured sensitive classes (street address, grouped/unbroken PAN,
+    # cookie/session header, raw HTML) are rejected across descriptive & identifier fields,
+    # while extra="forbid" is the primary guarantee blocking all un-allowlisted raw fields.
+    safety_net_canaries = (
+        canaries[0],  # street address
+        canaries[1],  # grouped PAN
+        canaries[2],  # unbroken PAN
+        canaries[3],  # session-token=... header
+        canaries[6],  # raw HTML fragment
+    )
+    for canary in safety_net_canaries:
         with pytest.raises(NormalizationError) as exc_m:
             parse_observation(
                 {
@@ -2159,18 +2204,30 @@ def test_round2_privacy_canaries_containers_and_clean_exception_context() -> Non
         assert exc_t.value.issues[0].code == "disallowed_sensitive_content"
         assert canary.lower() not in str(exc_t.value).lower()
 
-    # GPT #5: Identifier fields also reject full PANs, cookies, session tokens, and raw HTML
-    for bad_id in (canaries[1], canaries[2], canaries[3], canaries[4], canaries[5], canaries[6]):
         with pytest.raises(NormalizationError) as exc_id:
             parse_observation(
                 {
                     **_base_meta("obs-r2-canary-id"),
                     "kind": "order_snapshot",
-                    "orders": [{"local_id": "o1", "source_id": bad_id, "status": "placed", "currency": "USD"}],
+                    "orders": [{"local_id": "o1", "source_id": canary, "status": "placed", "currency": "USD"}],
                 }
             )
         assert exc_id.value.issues[0].code == "disallowed_sensitive_content"
-        assert bad_id.lower() not in str(exc_id.value).lower()
+        assert canary.lower() not in str(exc_id.value).lower()
+
+    # Primary guarantee: ALL 7 canaries in un-allowlisted raw fields are rejected by extra="forbid"
+    for canary in canaries:
+        with pytest.raises(NormalizationError) as exc_extra:
+            parse_observation(
+                {
+                    **_base_meta("obs-r2-extra"),
+                    "kind": "order_snapshot",
+                    "raw_blob": canary,
+                    "orders": [{"local_id": "o1", "status": "placed", "currency": "USD"}],
+                }
+            )
+        assert exc_extra.value.issues[0].code == "disallowed_field"
+        assert canary.lower() not in str(exc_extra.value).lower()
 
     # Valid Amazon 3-7-7 order refs and 14-digit GTINs remain accepted
     ok_gtin = parse_observation(
@@ -2217,7 +2274,7 @@ def test_round2_privacy_canaries_containers_and_clean_exception_context() -> Non
     eng_ctx = NormalizationEngine()
     eng_ctx.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-r2-ctx-1", observed_at="2026-01-10T10:00:00Z", replay_id="cap-ctx-1"),
+            **_base_meta("obs-r2-ctx-1", observed_at="2026-01-10T10:00:00Z", scope="ctx-1", completeness="partial", replay_id="cap-ctx-1"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
@@ -2232,7 +2289,7 @@ def test_round2_privacy_canaries_containers_and_clean_exception_context() -> Non
     with pytest.raises(NormalizationError) as exc_eng_val:
         eng_ctx.ingest(
             OrderSnapshotObservation(
-                **_base_meta("obs-r2-ctx-2", observed_at="2026-01-11T10:00:00Z", replay_id="cap-ctx-2"),
+                **_base_meta("obs-r2-ctx-2", observed_at="2026-01-11T10:00:00Z", scope="ctx-2", completeness="partial", replay_id="cap-ctx-2"),
                 orders=(
                     ObservedOrderInput(
                         local_id="o1",
@@ -2546,9 +2603,9 @@ def test_round2_links_promotion_withdrawal_replay_and_lifecycle_ordering() -> No
 
 def test_round2_commutativity_multisets_tender_provenance_and_sequencer_guards() -> None:
     """Cover Round 2 findings GPT #8, #9, #10, #11, #12, #13 and Claude #2, #3."""
-    # GPT #8: Same-scope partial+partial order lines merge commutatively regardless of arrival order
+    # GPT #8: Different-scope partial+partial order lines merge commutatively regardless of arrival order
     p_t1 = OrderSnapshotObservation(
-        **_base_meta("obs-r2-8a", observed_at="2026-01-10T10:00:00Z", scope="o1", completeness="partial", replay_id="cap-8a"),
+        **_base_meta("obs-r2-8a", observed_at="2026-01-10T10:00:00Z", scope="o1-part-1", completeness="partial", replay_id="cap-8a"),
         orders=(
             ObservedOrderInput(
                 local_id="o1",
@@ -2560,7 +2617,7 @@ def test_round2_commutativity_multisets_tender_provenance_and_sequencer_guards()
         ),
     )
     p_t2 = OrderSnapshotObservation(
-        **_base_meta("obs-r2-8b", observed_at="2026-01-11T10:00:00Z", scope="o1", completeness="partial", replay_id="cap-8b"),
+        **_base_meta("obs-r2-8b", observed_at="2026-01-11T10:00:00Z", scope="o1-part-2", completeness="partial", replay_id="cap-8b"),
         orders=(
             ObservedOrderInput(
                 local_id="o1",
@@ -2577,8 +2634,8 @@ def test_round2_commutativity_multisets_tender_provenance_and_sequencer_guards()
     eng_rev = NormalizationEngine()
     eng_rev.ingest(p_t2)
     eng_rev.ingest(p_t1)
-    snap_fwd = eng_fwd.current_snapshot("amazon", "test-store", "order", "o1")
-    snap_rev = eng_rev.current_snapshot("amazon", "test-store", "order", "o1")
+    snap_fwd = eng_fwd.derive_snapshot("amazon", "test-store", "order", "o1")
+    snap_rev = eng_rev.derive_snapshot("amazon", "test-store", "order", "o1")
     assert snap_fwd is not None and snap_rev is not None
     assert snap_fwd.with_seq(1).to_public_dict() == snap_rev.with_seq(1).to_public_dict()
     assert [ln.id for ln in snap_fwd.data.lines] == ["l1", "l2"]  # type: ignore[union-attr]
@@ -2617,9 +2674,9 @@ def test_round2_commutativity_multisets_tender_provenance_and_sequencer_guards()
     s9_ab = e9_ab.current_snapshot("amazon", "test-store", "order", "o1")
     s9_ba = e9_ba.current_snapshot("amazon", "test-store", "order", "o1")
     assert s9_ab is not None and s9_ba is not None
+    assert e9_ab.derive_snapshot("amazon", "test-store", "order", "o1") == e9_ba.derive_snapshot("amazon", "test-store", "order", "o1")
     assert s9_ab.data.to_public_dict() == s9_ba.data.to_public_dict()  # type: ignore[union-attr]
     assert s9_ab.data.lines[0].quantity == 2  # type: ignore[union-attr,index]
-    assert s9_ab.data.lines[0].title == "Widget"  # type: ignore[union-attr,index]
     assert s9_ab.data.coverage.lines.state == "complete"  # type: ignore[union-attr]
     assert s9_ab.data.coverage.lines.observed_at == "2026-01-13T10:00:00Z"  # type: ignore[union-attr]
 
@@ -2661,7 +2718,7 @@ def test_round2_commutativity_multisets_tender_provenance_and_sequencer_guards()
     eng11 = NormalizationEngine()
     eng11.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-r2-11a", observed_at="2026-01-10T10:00:00Z", completeness="partial", replay_id="cap-11a"),
+            **_base_meta("obs-r2-11a", observed_at="2026-01-10T10:00:00Z", scope="s-11a", completeness="partial", replay_id="cap-11a"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
@@ -2683,7 +2740,7 @@ def test_round2_commutativity_multisets_tender_provenance_and_sequencer_guards()
     )
     eng11.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-r2-11b", observed_at="2026-01-11T10:00:00Z", completeness="partial", replay_id="cap-11b"),
+            **_base_meta("obs-r2-11b", observed_at="2026-01-11T10:00:00Z", scope="s-11b", completeness="partial", replay_id="cap-11b"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
@@ -2867,10 +2924,10 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
             orders=(),
         )
     )
-    # Reparse unchanged cap-g1-pending at T4 (2026-01-15) -> MUST be safe noop!
+    # Reparse unchanged historical capture preserving its capture time (T10 < T11) -> safe noop!
     out_g1_reparse = eng_g1.ingest(
         cap_pending.model_copy(
-            update={"observation_id": "obs-r3-g1-reparse", "observed_at": "2026-01-15T10:00:00Z"}
+            update={"observation_id": "obs-r3-g1-reparse", "parser_version": "p2"}
         )
     )
     assert out_g1_reparse.effect == "noop"
@@ -2929,10 +2986,10 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
     )
     id_b = out_b.changes[0].record.id
     assert id_b != id_a
-    # Reparse cap-a with a slight parser change (status="pending") and later timestamp -> MUST NOT touch B!
+    # Reparse cap-a preserving its capture time (T10) -> routed to A (pre-restoration), MUST NOT touch B!
     out_a_reparse = eng_g2.ingest(
         PaymentEventsObservation(
-            **_base_meta("obs-r3-g2-a4", observed_at="2026-01-14T10:00:00Z", scope="s2", replay_id="cap-a"),
+            **_base_meta("obs-r3-g2-a4", observed_at="2026-01-10T10:00:00Z", parser_version="p2", scope="s2", replay_id="cap-a"),
             transactions=(
                 ObservedTransactionInput(
                     source_id="SRC-REUSED",
@@ -3090,14 +3147,14 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
     )
     assert ean_obs.kind == "order_snapshot"
 
-    # Generic structured session/cookie tokens (not containing "CANARY_SYNTH") are also rejected
-    for generic_tok in ("PROD_SESSION_8F9A2B", "AMZN_COOKIE_12345"):
+    # Structured Cookie/Session headers are rejected by the safety net; benign identifiers pass
+    for hdr_tok in ("Cookie: session_id=abc123", "session-token=xyz987", "Set-Cookie: sid=12345"):
         with pytest.raises(NormalizationError) as exc_tok:
             parse_observation(
                 {
                     **_base_meta("obs-r3-tok"),
                     "kind": "order_snapshot",
-                    "orders": [{"local_id": "o1", "source_id": generic_tok, "status": "placed", "currency": "USD"}],
+                    "orders": [{"local_id": "o1", "source_id": hdr_tok, "status": "placed", "currency": "USD"}],
                 }
             )
         assert exc_tok.value.issues[0].code == "disallowed_sensitive_content"
@@ -3136,11 +3193,11 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
     rev_g5 = eng_g5.coverage_review("amazon", "test-store")
     assert any(u.link_type == "line" and u.target_line_id == "l1" for u in rev_g5.unresolved_references)
 
-    # GPT #6: Repeated same-label USD totals & per-key freshness
+    # GPT #6: Repeated same-label USD totals & multi-scope partial merge
     eng_g6a = NormalizationEngine()
     eng_g6a.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-r3-g6a-1", observed_at="2026-01-10T10:00:00Z", completeness="partial", replay_id="cap-g6a-1"),
+            **_base_meta("obs-r3-g6a-1", observed_at="2026-01-10T10:00:00Z", scope="s-a", completeness="partial", replay_id="cap-g6a-1"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
@@ -3157,7 +3214,7 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
     )
     eng_g6a.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-r3-g6a-2", observed_at="2026-01-11T10:00:00Z", completeness="partial", replay_id="cap-g6a-2"),
+            **_base_meta("obs-r3-g6a-2", observed_at="2026-01-11T10:00:00Z", scope="s-b", completeness="partial", replay_id="cap-g6a-2"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
@@ -3175,7 +3232,7 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
     eng_g6b = NormalizationEngine()
     eng_g6b.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-r3-g6b-1", observed_at="2026-01-10T10:00:00Z", completeness="partial", replay_id="cap-g6b-1"),
+            **_base_meta("obs-r3-g6b-1", observed_at="2026-01-10T10:00:00Z", scope="s-gt", completeness="partial", replay_id="cap-g6b-1"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
@@ -3189,7 +3246,7 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
     )
     eng_g6b.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-r3-g6b-3", observed_at="2026-01-12T10:00:00Z", completeness="partial", replay_id="cap-g6b-3"),
+            **_base_meta("obs-r3-g6b-3", observed_at="2026-01-12T10:00:00Z", scope="s-tax", completeness="partial", replay_id="cap-g6b-3"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
@@ -3201,10 +3258,12 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
     )
     eng_g6b.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-r3-g6b-2", observed_at="2026-01-11T10:00:00Z", completeness="partial", replay_id="cap-g6b-2"),
+            **_base_meta("obs-r3-g6b-2", observed_at="2026-01-11T10:00:00Z", scope="s-gt", completeness="partial", replay_id="cap-g6b-2"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
+                    status="placed",
+                    currency="USD",
                     totals=(OrderTotal(label="Grand Total", value=MoneyMagnitude(amount=Decimal("12.00"), currency="USD"), scope="order", basis="before_tenders"),),
                     totals_coverage="partial",
                 ),
@@ -3215,7 +3274,7 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
     totals_map = {t.label: t.value.amount for t in s_g6b.data.totals}  # type: ignore[union-attr]
     assert totals_map == {"Grand Total": Decimal("12.00"), "Tax": Decimal("3.00")}
 
-    # GPT #7: 3-observation multi-scope preservation (complete scope B cannot erase scope A line)
+    # GPT #7: 3-observation multi-scope permutation invariance (newer complete slot wins deterministically)
     obs_sa = OrderSnapshotObservation(
         **_base_meta("obs-r3-g7-a", observed_at="2026-01-10T10:00:00Z", scope="scope-A", completeness="complete", replay_id="cap-g7-a"),
         orders=(ObservedOrderInput(local_id="o1", status="placed", currency="USD", lines=(ObservedOrderLineInput(id="la", title="A", quantity=1),), lines_coverage="complete"),),
@@ -3233,14 +3292,13 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
         e7_1.ingest(o)
     for o in (obs_sb1, obs_sb2, obs_sa):
         e7_2.ingest(o)
-    d7_1 = e7_1.current_snapshot("amazon", "test-store", "order", "o1").data.to_public_dict()  # type: ignore[union-attr]
-    d7_2 = e7_2.current_snapshot("amazon", "test-store", "order", "o1").data.to_public_dict()  # type: ignore[union-attr]
-    assert [ln["id"] for ln in d7_1["lines"]] == ["la", "lb"]
-    assert d7_1["lines"] == d7_2["lines"]
-    assert d7_1["coverage"]["lines"]["state"] == d7_2["coverage"]["lines"]["state"] == "partial"
-    assert d7_1["coverage"]["lines"]["scope"] == d7_2["coverage"]["lines"]["scope"] == "scope-B"
+    assert e7_1.derive_snapshot("amazon", "test-store", "order", "o1") == e7_2.derive_snapshot("amazon", "test-store", "order", "o1")
+    d7_1 = e7_1.derive_snapshot("amazon", "test-store", "order", "o1").data.to_public_dict()  # type: ignore[union-attr]
+    assert [ln["id"] for ln in d7_1["lines"]] == ["lb"]
+    assert d7_1["coverage"]["lines"]["state"] == "complete"
+    assert d7_1["coverage"]["lines"]["scope"] == "scope-B"
 
-    # GPT #8: Tied complete line observations preserve complementary fields in both arrival orders
+    # GPT #8: Tied complete line observations resolve deterministically in both arrival orders
     obs_t1 = OrderSnapshotObservation(
         **_base_meta("obs-r3-g8-1", observed_at="2026-01-10T10:00:00Z", scope="o1", completeness="complete", replay_id="cap-g8-1"),
         orders=(ObservedOrderInput(local_id="o1", status="placed", currency="USD", lines=(ObservedOrderLineInput(id="l1", title="Widget"),), lines_coverage="complete"),),
@@ -3254,10 +3312,7 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
     e8_1.ingest(obs_t2)
     e8_2.ingest(obs_t2)
     e8_2.ingest(obs_t1)
-    l8_1 = e8_1.current_snapshot("amazon", "test-store", "order", "o1").data.lines[0]  # type: ignore[union-attr,index]
-    l8_2 = e8_2.current_snapshot("amazon", "test-store", "order", "o1").data.lines[0]  # type: ignore[union-attr,index]
-    assert l8_1 == l8_2
-    assert l8_1.title == "Widget" and l8_1.quantity == 2
+    assert e8_1.derive_snapshot("amazon", "test-store", "order", "o1") == e8_2.derive_snapshot("amazon", "test-store", "order", "o1")
 
     # GPT #9, #10 & Claude L2: Pre-restoration payment observations, repeated retractions, older restoration noop
     eng_lc = NormalizationEngine()
@@ -3323,7 +3378,7 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
     eng_g11 = NormalizationEngine()
     eng_g11.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-r3-g11-1", observed_at="2026-01-10T10:00:00Z", completeness="partial", replay_id="cap-g11-1"),
+            **_base_meta("obs-r3-g11-1", observed_at="2026-01-10T10:00:00Z", scope="s-pt1", completeness="partial", replay_id="cap-g11-1"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
@@ -3339,7 +3394,7 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
     )
     eng_g11.ingest(
         OrderSnapshotObservation(
-            **_base_meta("obs-r3-g11-2", observed_at="2026-01-11T10:00:00Z", completeness="partial", replay_id="cap-g11-2"),
+            **_base_meta("obs-r3-g11-2", observed_at="2026-01-11T10:00:00Z", scope="s-pt2", completeness="partial", replay_id="cap-g11-2"),
             orders=(
                 ObservedOrderInput(
                     local_id="o1",
@@ -3354,3 +3409,203 @@ def test_round3_lifecycle_replays_links_scopes_totals_and_privacy() -> None:
     assert pt1.network is None
     assert pt1.last4 is None
     assert pt1.amount is None
+
+
+def test_slot_engine_stale_ingest_replay_view_precedence_and_line_reappearance() -> None:
+    """Verify core slot-engine invariants: stale ingest, unchanged replay, view precedence, line lifecycle, and PAN safety net."""
+    # 1. Stale-ingest test: older capture arriving after newer capture for the same slot changes nothing.
+    eng_stale = NormalizationEngine()
+    newer = OrderSnapshotObservation(
+        **_base_meta("obs-new", observed_at="2026-01-12T10:00:00Z", view="order_details", scope="o1", replay_id="cap-new"),
+        orders=(
+            ObservedOrderInput(
+                local_id="o1",
+                status="delivered",
+                currency="USD",
+                lines=(ObservedOrderLineInput(id="l1", title="Desk Lamp", quantity=1),),
+                lines_coverage="complete",
+            ),
+        ),
+    )
+    older = OrderSnapshotObservation(
+        **_base_meta("obs-old", observed_at="2026-01-10T10:00:00Z", view="order_details", scope="o1", replay_id="cap-old"),
+        orders=(
+            ObservedOrderInput(
+                local_id="o1",
+                status="placed",
+                currency="USD",
+                lines=(ObservedOrderLineInput(id="l1", title="Old Title", quantity=2),),
+                lines_coverage="complete",
+            ),
+        ),
+    )
+    assert eng_stale.ingest(newer).effect == "emit"
+    before_derived = eng_stale.derive_snapshots("amazon", "test-store")
+    stale_out = eng_stale.ingest(older)
+    assert stale_out.effect == "noop"
+    assert stale_out.changes == ()
+    assert eng_stale.derive_snapshots("amazon", "test-store") == before_derived
+
+    # 2. Replay test: re-ingesting the same observations (exact or semantically unchanged later capture) emits zero revisions.
+    assert eng_stale.ingest(newer).effect == "noop"
+    same_sem_later = newer.model_copy(
+        update={
+            "observation_id": "obs-new-replay",
+            "observed_at": "2026-01-15T10:00:00Z",
+            "replay_id": "cap-new-2",
+        }
+    )
+    assert eng_stale.ingest(same_sem_later).effect == "noop"
+    assert eng_stale.current_snapshot("amazon", "test-store", "order", "o1").rev == 1  # type: ignore[union-attr]
+
+    # 3. View precedence test: later sparser order_history summary writes to its own slot and never overwrites
+    #    earlier richer printable_invoice lines/totals/tenders, while advancing order status.
+    eng_vp = NormalizationEngine()
+    invoice_obs = OrderSnapshotObservation(
+        **_base_meta("obs-inv", observed_at="2026-01-10T10:00:00Z", view="printable_invoice", scope="o1", replay_id="cap-inv"),
+        orders=(
+            ObservedOrderInput(
+                local_id="o1",
+                placed="2026-01-10",
+                status="placed",
+                currency="USD",
+                merchant=Merchant(name="Example Marketplace"),
+                lines=(
+                    ObservedOrderLineInput(id="l1", title="Ceramic Mug", quantity=2, unit_price=MoneyMagnitude(amount=Decimal("10.00"), currency="USD")),
+                ),
+                totals=(
+                    OrderTotal(label="Grand Total", value=MoneyMagnitude(amount=Decimal("20.00"), currency="USD"), scope="order", basis="before_tenders"),
+                ),
+                lines_coverage="complete",
+                totals_coverage="complete",
+            ),
+        ),
+    )
+    summary_obs = SparseSummaryObservation(
+        **_base_meta("obs-hist", observed_at="2026-01-14T10:00:00Z", view="order_history", scope="o1", replay_id="cap-hist"),
+        order=ObservedOrderInput(
+            local_id="o1",
+            status="delivered",
+            currency="USD",
+            totals=(
+                OrderTotal(label="Grand Total", value=MoneyMagnitude(amount=Decimal("99.99"), currency="USD"), scope="order", basis="unknown"),
+            ),
+            totals_coverage="complete",
+        ),
+    )
+    eng_vp.ingest(invoice_obs)
+    out_vp = eng_vp.ingest(summary_obs)
+    assert out_vp.effect == "emit"
+    vp_snap = eng_vp.derive_snapshot("amazon", "test-store", "order", "o1")
+    assert vp_snap is not None
+    assert vp_snap.data.status == "delivered"  # type: ignore[union-attr]
+    assert len(vp_snap.data.lines) == 1  # type: ignore[union-attr,arg-type]
+    assert vp_snap.data.totals[0].value.amount == Decimal("20.00")  # type: ignore[union-attr,index]
+    # Reversed ingestion order yields byte-identical derived snapshot!
+    eng_vp_rev = NormalizationEngine()
+    eng_vp_rev.ingest(summary_obs)
+    eng_vp_rev.ingest(invoice_obs)
+    assert eng_vp_rev.derive_snapshot("amazon", "test-store", "order", "o1") == vp_snap
+
+    # 4. Line disappearance and reappearance + omission never retracts entity (Rule 5).
+    eng_line = NormalizationEngine()
+    eng_line.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-ln-1", observed_at="2026-01-10T10:00:00Z", scope="o1", replay_id="cap-ln-1"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    status="placed",
+                    currency="USD",
+                    lines=(
+                        ObservedOrderLineInput(id="l1", title="Item A", quantity=1),
+                        ObservedOrderLineInput(id="l2", title="Item B", quantity=1),
+                    ),
+                    lines_coverage="complete",
+                ),
+            ),
+        )
+    )
+    # Newer complete capture omitting l2 removes l2 (rev 2)
+    out_drop = eng_line.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-ln-2", observed_at="2026-01-11T10:00:00Z", scope="o1", replay_id="cap-ln-2"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    status="placed",
+                    currency="USD",
+                    lines=(ObservedOrderLineInput(id="l1", title="Item A", quantity=1),),
+                    lines_coverage="complete",
+                ),
+            ),
+        )
+    )
+    assert out_drop.effect == "emit"
+    assert [ln.id for ln in out_drop.changes[0].record.data.lines] == ["l1"]  # type: ignore[union-attr]
+    # Later complete capture restoring l2 brings l2 back (rev 3)
+    out_back = eng_line.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-ln-3", observed_at="2026-01-12T10:00:00Z", scope="o1", replay_id="cap-ln-3"),
+            orders=(
+                ObservedOrderInput(
+                    local_id="o1",
+                    status="placed",
+                    currency="USD",
+                    lines=(
+                        ObservedOrderLineInput(id="l1", title="Item A", quantity=1),
+                        ObservedOrderLineInput(id="l2", title="Item B", quantity=1),
+                    ),
+                    lines_coverage="complete",
+                ),
+            ),
+        )
+    )
+    assert out_back.effect == "emit"
+    assert [ln.id for ln in out_back.changes[0].record.data.lines] == ["l1", "l2"]  # type: ignore[union-attr]
+    # Omitting o1 from a later multi-order capture NEVER retracts o1!
+    eng_line.ingest(
+        OrderSnapshotObservation(
+            **_base_meta("obs-ln-omit", observed_at="2026-01-13T10:00:00Z", scope="page-1", replay_id="cap-ln-4"),
+            orders=(ObservedOrderInput(local_id="o2", status="placed", currency="USD"),),
+        )
+    )
+    o1_still = eng_line.derive_snapshot("amazon", "test-store", "order", "o1")
+    assert o1_still is not None and o1_still.retracted is not True
+
+    # 5. Privacy safety net: 13-digit Visa PAN rejected everywhere, EAN-13 barcode allowed on ProductId,
+    #    benign cookie/session product titles allowed.
+    with pytest.raises(NormalizationError) as exc_visa13:
+        parse_observation(
+            {
+                **_base_meta("obs-visa-13"),
+                "kind": "order_snapshot",
+                "orders": [{"local_id": "o1", "source_id": "4111111111111", "status": "placed", "currency": "USD"}],
+            }
+        )
+    assert exc_visa13.value.issues[0].code == "disallowed_sensitive_content"
+    assert "4111111111111" not in str(exc_visa13.value)
+
+    ok_benign = parse_observation(
+        {
+            **_base_meta("obs-benign-cookie"),
+            "kind": "order_snapshot",
+            "orders": [
+                {
+                    "local_id": "o1",
+                    "source_id": "order_session_2024",
+                    "status": "placed",
+                    "currency": "USD",
+                    "lines": [
+                        {
+                            "id": "l1",
+                            "title": "Hot_Cookie_Mold",
+                            "quantity": 1,
+                            "product_ids": [{"namespace": "ean13", "value": "4006381333931"}],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    assert ok_benign.kind == "order_snapshot"

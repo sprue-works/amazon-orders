@@ -4,6 +4,8 @@ Callable directly from Python without importing Cyclopts or opening a database.
 """
 
 from .engine import (
+    ORDER_SECTION_VIEW_PRECEDENCE,
+    PAYMENT_SECTION_VIEW_PRECEDENCE,
     BatchNormalizationOutcome,
     CandidateLinkReview,
     NormalizationEngine,
@@ -131,6 +133,8 @@ __all__ = [
     "NormalizationOutcome",
     "NormalizedChange",
     "ObservationBase",
+    "ORDER_SECTION_VIEW_PRECEDENCE",
+    "PAYMENT_SECTION_VIEW_PRECEDENCE",
     "ObservedOrderInput",
     "ObservedOrderLineInput",
     "ObservedPaymentSummaryInput",
