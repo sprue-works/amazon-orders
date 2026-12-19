@@ -139,7 +139,172 @@
           }
         },
         "expected_error_code": "schema_validation_failed",
-        "expected_instance_path": "/extensions/amazon"
+        "expected_instance_path": "/extensions/<extension>"
+      },
+      {
+        "id": "redact-malformed-extension-key",
+        "description": "Malformed extension namespace key carrying a canary fails without echoing the key.",
+        "record": {
+          "v": 1,
+          "source": "amazon",
+          "kind": "order",
+          "id": "o1",
+          "source_id": "111-0000008-0000008",
+          "observed_at": "2026-03-03T10:00:00Z",
+          "data": {
+            "placed": "2026-03-03",
+            "status": "shipped",
+            "currency": "USD",
+            "lines": [
+              {
+                "id": "l1",
+                "title": "Archival Folder Pack",
+                "quantity": 1,
+                "unit_price": {
+                  "amount": "16.50",
+                  "currency": "USD"
+                }
+              }
+            ],
+            "delivery_groups": null,
+            "adjustments": [],
+            "planned_tenders": null,
+            "totals": [
+              {
+                "label": "Grand Total",
+                "value": {
+                  "amount": "16.50",
+                  "currency": "USD"
+                },
+                "scope": "order",
+                "basis": "before_tenders"
+              }
+            ],
+            "coverage": {
+              "lines": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-03-03T10:00:00Z"
+              },
+              "planned_tenders": {
+                "state": "unknown"
+              },
+              "payments": {
+                "state": "unknown"
+              }
+            }
+          },
+          "extensions": {
+            "4111-1111-1111-4242": "not-an-object"
+          }
+        },
+        "expected_error_code": "schema_validation_failed",
+        "expected_instance_path": "/extensions/<extension>"
+      },
+      {
+        "id": "redact-duplicate-line-id",
+        "description": "Duplicate order line id carrying a canary fails without echoing the line id.",
+        "record": {
+          "v": 1,
+          "source": "amazon",
+          "kind": "order",
+          "id": "o1",
+          "source_id": "111-0000008-0000008",
+          "observed_at": "2026-03-03T10:00:00Z",
+          "data": {
+            "placed": "2026-03-03",
+            "status": "shipped",
+            "currency": "USD",
+            "lines": [
+              {
+                "id": "4111111111114242",
+                "title": "Archival Folder Pack",
+                "quantity": 1
+              },
+              {
+                "id": "4111111111114242",
+                "title": "Archival Folder Pack",
+                "quantity": 1
+              }
+            ],
+            "delivery_groups": null,
+            "adjustments": [],
+            "planned_tenders": null,
+            "totals": [],
+            "coverage": {
+              "lines": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-03-03T10:00:00Z"
+              },
+              "planned_tenders": {
+                "state": "unknown"
+              },
+              "payments": {
+                "state": "unknown"
+              }
+            }
+          }
+        },
+        "expected_error_code": "duplicate_line_id",
+        "expected_instance_path": "/data/lines/1/id"
+      },
+      {
+        "id": "redact-dangling-line-ref",
+        "description": "Dangling line_id carrying a canary fails without echoing the line_id.",
+        "record": {
+          "v": 1,
+          "source": "amazon",
+          "kind": "order",
+          "id": "o1",
+          "source_id": "111-0000008-0000008",
+          "observed_at": "2026-03-03T10:00:00Z",
+          "data": {
+            "placed": "2026-03-03",
+            "status": "shipped",
+            "currency": "USD",
+            "lines": [
+              {
+                "id": "l1",
+                "title": "Archival Folder Pack",
+                "quantity": 1
+              }
+            ],
+            "delivery_groups": [
+              {
+                "id": "dg1",
+                "status": "delivered",
+                "lines": [
+                  {
+                    "line_id": "CANARY_SYNTH_SESS_99887766",
+                    "quantity": 1
+                  }
+                ]
+              }
+            ],
+            "adjustments": [],
+            "planned_tenders": null,
+            "totals": [],
+            "coverage": {
+              "lines": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-03-03T10:00:00Z"
+              },
+              "planned_tenders": {
+                "state": "unknown"
+              },
+              "payments": {
+                "state": "unknown"
+              }
+            }
+          }
+        },
+        "expected_error_code": "unknown_line_ref",
+        "expected_instance_path": "/data/delivery_groups/0/lines/0/line_id"
       },
       {
         "id": "redact-malformed-amount",

@@ -20,7 +20,7 @@ from amazon_orders.contract import (
 )
 
 EXPECTED_CASE_COUNT = 10
-EXPECTED_NEGATIVE_COUNT = 11
+EXPECTED_NEGATIVE_COUNT = 13
 
 _MISSING = object()
 
@@ -432,7 +432,10 @@ def validate_fixture_case(
                 errors.append(
                     f"{case.id}/{cid}: expected error code {check['expected_error_code']!r}, got {codes!r}"
                 )
-            paths = {e.details.get("instance_path") for e in res.errors}
+            paths = {
+                e.details.get("instance_path") or e.details.get("path")
+                for e in res.errors
+            }
             if check["expected_instance_path"] not in paths:
                 errors.append(
                     f"{case.id}/{cid}: expected instance_path {check['expected_instance_path']!r}, got {paths!r}"

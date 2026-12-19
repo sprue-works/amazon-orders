@@ -150,6 +150,18 @@
       "description": "Reject JSON Lines snapshot stream missing trailing LF.",
       "file": "negative/partial-final-record.jsonl",
       "expected_error_code": "partial_final_record"
+    },
+    {
+      "id": "legacy-stateful-envelope",
+      "description": "Reject legacy stateful envelope properties (store_id, seq, rev, retracted).",
+      "file": "negative/legacy-stateful-envelope.jsonl",
+      "expected_error_code": "schema_validation_failed"
+    },
+    {
+      "id": "duplicate-key",
+      "description": "Reject duplicate JSON object member names on the JSON Lines wire channel.",
+      "file": "negative/duplicate-key.jsonl",
+      "expected_error_code": "duplicate_key"
     }
   ]
 }

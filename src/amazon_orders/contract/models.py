@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping
 import datetime as _dt
 from decimal import Decimal, InvalidOperation
 import re
+from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import (
@@ -14,20 +15,23 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
-    StrictBool,
+    PlainValidator,
     StrictInt,
     StrictStr,
+    ValidationInfo,
     field_serializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
 from .currencies import ISO_4217_CURRENCIES
 from .validator import (
+    MAX_JSON_DEPTH,
+    MAX_JSON_NODES,
     MAX_SAFE_INTEGER,
     SUPPORTED_VERSION,
     _check_value_safety,
-    _clone_json_value,
     _dump_json_compact,
     _is_valid_rfc3339_date,
     _is_valid_rfc3339_utc_datetime,
@@ -38,8 +42,7 @@ _LAST4_RE = re.compile(r"\A[0-9]{4}\Z", re.ASCII)
 _CURRENCY_RE = re.compile(r"\A[A-Z]{3}\Z", re.ASCII)
 _DECIMAL_STRING_RE = re.compile(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z", re.ASCII)
 _NEG_ZERO_RE = re.compile(r"\A-0(?:\.0+)?\Z", re.ASCII)
-_MAX_DECIMAL_DIGITS = 1_000
-_MAX_DECIMAL_EXPONENT = 1_000
+MAX_DECIMAL_DIGITS = 1_000
 
 
 def _ensure_valid_utf8_str(value: str) -> str:
@@ -50,28 +53,32 @@ def _ensure_valid_utf8_str(value: str) -> str:
     return value
 
 
+def _reject_explicit_none(value: Any) -> Any:
+    if value is None:
+        raise ValueError("Optional non-nullable field must be omitted rather than null")
+    return value
+
+
 def _validate_namespace(value: str) -> str:
     _ensure_valid_utf8_str(value)
     if not _NAMESPACE_RE.match(value):
-        raise ValueError(
-            f"Namespace {value!r} must match ^[a-z][a-z0-9_-]*(?:\\.[a-z0-9_-]+)*$"
-        )
+        raise ValueError("Namespace does not match required identifier pattern")
     return value
 
 
 def _validate_last4(value: str) -> str:
     _ensure_valid_utf8_str(value)
     if not _LAST4_RE.match(value):
-        raise ValueError(f"last4 {value!r} must be exactly 4 ASCII digits")
+        raise ValueError("last4 must be exactly 4 ASCII digits")
     return value
 
 
 def _validate_currency(value: str) -> str:
     _ensure_valid_utf8_str(value)
     if not _CURRENCY_RE.match(value):
-        raise ValueError(f"Currency {value!r} must be 3 uppercase ASCII letters")
+        raise ValueError("Currency must be 3 uppercase ASCII letters")
     if value not in ISO_4217_CURRENCIES:
-        raise ValueError(f"Unrecognized ISO 4217 currency {value!r}")
+        raise ValueError("Unrecognized ISO 4217 currency code")
     return value
 
 
@@ -93,7 +100,7 @@ def _parse_rfc3339_date(value: Any) -> _dt.date | None:
     if isinstance(value, str):
         _ensure_valid_utf8_str(value)
         if not _is_valid_rfc3339_date(value):
-            raise ValueError(f"Invalid RFC 3339 calendar date {value!r}")
+            raise ValueError("Invalid RFC 3339 calendar date")
         return _dt.date.fromisoformat(value)
     raise ValueError(f"Expected an RFC 3339 date string or datetime.date, got {type(value).__name__}")
 
@@ -108,7 +115,7 @@ def _parse_rfc3339_utc_timestamp(value: Any) -> str:
         _ensure_valid_utf8_str(value)
         if not _is_valid_rfc3339_utc_datetime(value):
             raise ValueError(
-                f"observed_at {value!r} must be a valid RFC 3339 UTC timestamp with uppercase T and Z"
+                "observed_at must be a valid RFC 3339 UTC timestamp with uppercase T and Z"
             )
         return value
     raise ValueError(f"Expected an RFC 3339 UTC string or aware datetime, got {type(value).__name__}")
@@ -122,11 +129,11 @@ def _parse_decimal_exact(value: Any) -> Decimal:
     if isinstance(value, str):
         _ensure_valid_utf8_str(value)
         if not _DECIMAL_STRING_RE.match(value) or _NEG_ZERO_RE.match(value):
-            raise ValueError(f"Invalid canonical decimal amount string {value!r}")
+            raise ValueError("Invalid canonical decimal amount string")
         try:
             dec = Decimal(value)
         except InvalidOperation as exc:
-            raise ValueError(f"Invalid decimal amount {value!r}") from exc
+            raise ValueError("Invalid decimal amount") from exc
     elif isinstance(value, Decimal):
         dec = value
     else:
@@ -142,8 +149,13 @@ def _parse_decimal_exact(value: Any) -> Decimal:
     _, digits, exp = dec.as_tuple()
     if not isinstance(exp, int):
         raise ValueError("Money amount must be finite")
-    if len(digits) > _MAX_DECIMAL_DIGITS or abs(exp) > _MAX_DECIMAL_EXPONENT:
-        raise ValueError("Money amount precision/exponent exceeds supported bounds")
+    # Bound the exact rendered fixed-point digit count so model -> dict -> model always round-trips.
+    if len(digits) > MAX_DECIMAL_DIGITS or abs(exp) > MAX_DECIMAL_DIGITS:
+        raise ValueError(f"Money amount exceeds maximum supported fixed-point precision ({MAX_DECIMAL_DIGITS} digits)")
+    int_digits = max(len(digits) + exp, 1)
+    frac_digits = max(-exp, 0)
+    if int_digits + frac_digits > MAX_DECIMAL_DIGITS:
+        raise ValueError(f"Money amount exceeds maximum supported fixed-point precision ({MAX_DECIMAL_DIGITS} digits)")
     return dec
 
 
@@ -155,16 +167,91 @@ def _format_decimal_exact(value: Decimal) -> str:
     return rendered
 
 
-def _reject_floats_recursively(value: Any) -> None:
-    stack: list[Any] = [value]
+def _freeze_json_value(value: Any) -> Any:
+    """Iteratively freeze validated JSON containers into MappingProxyType and tuple."""
+    if isinstance(value, Mapping):
+        root_dict: dict[str, Any] = {}
+        # Build mutable copies iteratively, then wrap in MappingProxyType bottom-up.
+        order: list[tuple[Any, Any]] = []
+        stack: list[tuple[Any, Any]] = [(value, root_dict)]
+        while stack:
+            src, dst = stack.pop()
+            if isinstance(src, Mapping):
+                order.append((src, dst))
+                for k, v in src.items():
+                    if isinstance(v, Mapping):
+                        child_d: dict[str, Any] = {}
+                        dst[k] = child_d
+                        stack.append((v, child_d))
+                    elif isinstance(v, (list, tuple)):
+                        child_l: list[Any] = []
+                        dst[k] = child_l
+                        stack.append((v, child_l))
+                    else:
+                        dst[k] = v
+            else:
+                order.append((src, dst))
+                for item in src:
+                    if isinstance(item, Mapping):
+                        child_d = {}
+                        dst.append(child_d)
+                        stack.append((item, child_d))
+                    elif isinstance(item, (list, tuple)):
+                        child_l = []
+                        dst.append(child_l)
+                        stack.append((item, child_l))
+                    else:
+                        dst.append(item)
+
+        frozen_map: dict[int, Any] = {}
+        for _src, container in reversed(order):
+            if isinstance(container, dict):
+                rebuilt = {k: frozen_map.get(id(v), v) for k, v in container.items()}
+                frozen_map[id(container)] = MappingProxyType(rebuilt)
+            else:
+                frozen_map[id(container)] = tuple(frozen_map.get(id(v), v) for v in container)
+        return frozen_map[id(root_dict)]
+    return value
+
+
+def _unfreeze_json_value(value: Any) -> Any:
+    """Iteratively convert frozen or plain JSON containers into detached plain dict/list copies."""
+    if isinstance(value, Mapping):
+        root: Any = {}
+        stack: list[tuple[Any, Any]] = [(value, root)]
+    elif isinstance(value, (list, tuple)):
+        root = []
+        stack = [(value, root)]
+    else:
+        return value
+
     while stack:
-        node = stack.pop()
-        if isinstance(node, float):
-            raise ValueError("Binary float values are not permitted in SnapshotRecord extensions")
-        elif isinstance(node, Mapping):
-            stack.extend(node.values())
-        elif isinstance(node, (list, tuple)):
-            stack.extend(node)
+        src, dst = stack.pop()
+        if isinstance(src, Mapping):
+            for k, v in src.items():
+                if isinstance(v, Mapping):
+                    child: Any = {}
+                    dst[k] = child
+                    stack.append((v, child))
+                elif isinstance(v, (list, tuple)):
+                    child = []
+                    dst[k] = child
+                    stack.append((v, child))
+                else:
+                    dst[k] = v
+        else:
+            for item in src:
+                if isinstance(item, Mapping):
+                    child = {}
+                    dst.append(child)
+                    stack.append((item, child))
+                elif isinstance(item, (list, tuple)):
+                    child = []
+                    dst.append(child)
+                    stack.append((item, child))
+                else:
+                    dst.append(item)
+    return root
 
 
 NonEmptyStr = Annotated[StrictStr, Field(min_length=1), AfterValidator(_ensure_valid_utf8_str)]
@@ -173,10 +260,13 @@ Last4Str = Annotated[StrictStr, AfterValidator(_validate_last4)]
 CurrencyStr = Annotated[StrictStr, AfterValidator(_validate_currency)]
 SafePositiveInt = Annotated[StrictInt, Field(ge=1, le=MAX_SAFE_INTEGER)]
 SafeNonNegativeInt = Annotated[StrictInt, Field(ge=0, le=MAX_SAFE_INTEGER)]
-StrictDate = Annotated[_dt.date, BeforeValidator(_parse_rfc3339_date)]
 OptionalStrictDate = Annotated[_dt.date | None, BeforeValidator(_parse_rfc3339_date)]
 UtcTimestampStr = Annotated[StrictStr, BeforeValidator(_parse_rfc3339_utc_timestamp)]
 ExactDecimal = Annotated[Decimal, BeforeValidator(_parse_decimal_exact)]
+
+OmitIfNoneStr = Annotated[NonEmptyStr | None, BeforeValidator(_reject_explicit_none)]
+OmitIfNoneLast4 = Annotated[Last4Str | None, BeforeValidator(_reject_explicit_none)]
+OmitIfNoneUtcTimestamp = Annotated[UtcTimestampStr | None, BeforeValidator(_reject_explicit_none)]
 
 CoverageState = Literal["unknown", "partial", "complete"]
 TotalScope = Literal["order", "delivery_group"]
@@ -185,10 +275,13 @@ TransactionStatus = Literal["pending", "completed", "failed", "cancelled", "unkn
 LinkState = Literal["confirmed", "candidate"]
 RecordKind = Literal["order", "charge", "refund"]
 
+# Module-private allowlist mapping each official contract model class to its public v1 fields.
+_CONTRACT_PUBLIC_FIELDS: dict[type[_ContractModel], tuple[str, ...]] = {}
+
 
 def _to_public_value(value: Any) -> Any:
     if isinstance(value, _ContractModel):
-        return value.to_public_dict()
+        return _ContractModel.to_public_dict(value)
     if isinstance(value, tuple):
         return [_to_public_value(item) for item in value]
     if isinstance(value, Decimal):
@@ -196,22 +289,35 @@ def _to_public_value(value: Any) -> Any:
     if isinstance(value, _dt.date):
         return value.isoformat()
     if isinstance(value, Mapping):
-        return _clone_json_value(value)
+        return _unfreeze_json_value(value)
     return value
 
 
 class _ContractModel(BaseModel):
     """Base frozen strict model for v1 contract structures."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     _REQUIRED_FIELDS: ClassVar[frozenset[str]] = frozenset()
     _OMIT_IF_NONE_FIELDS: ClassVar[frozenset[str]] = frozenset()
 
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+        super().__pydantic_init_subclass__(**kwargs)
+        if cls.__module__ == __name__ and not cls.__name__.startswith("_"):
+            _CONTRACT_PUBLIC_FIELDS[cls] = tuple(cls.model_fields)
+
+    def _public_field_names(self) -> tuple[str, ...]:
+        for base in type(self).__mro__:
+            fields = _CONTRACT_PUBLIC_FIELDS.get(base)
+            if fields is not None:
+                return fields
+        raise TypeError(f"Unregistered contract model {type(self).__name__}")
+
     def to_public_dict(self) -> dict[str, Any]:
-        """Serialize to a plain JSON-ready dict conforming to `orders-v1.schema.json`."""
+        """Serialize strictly declared v1 public fields to a plain JSON-ready dict."""
         result: dict[str, Any] = {}
-        for field_name in type(self).model_fields:
+        for field_name in self._public_field_names():
             value = getattr(self, field_name)
             if field_name in self._OMIT_IF_NONE_FIELDS and value is None:
                 continue
@@ -223,6 +329,10 @@ class _ContractModel(BaseModel):
                 continue
             result[field_name] = _to_public_value(value)
         return result
+
+    @model_serializer(mode="plain")
+    def _serialize_public(self) -> dict[str, Any]:
+        return self.to_public_dict()
 
 
 class _MoneyBase(_ContractModel):
@@ -297,9 +407,9 @@ class CoverageEntry(_ContractModel):
     _OMIT_IF_NONE_FIELDS: ClassVar[frozenset[str]] = frozenset({"scope", "view", "observed_at"})
 
     state: CoverageState
-    scope: NonEmptyStr | None = None
-    view: NonEmptyStr | None = None
-    observed_at: UtcTimestampStr | None = None
+    scope: OmitIfNoneStr = None
+    view: OmitIfNoneStr = None
+    observed_at: OmitIfNoneUtcTimestamp = None
 
     @model_validator(mode="after")
     def _check_state_provenance(self) -> CoverageEntry:
@@ -316,6 +426,10 @@ class CoverageEntry(_ContractModel):
         return self
 
 
+OmitIfNoneCoverage = Annotated[CoverageEntry | None, BeforeValidator(_reject_explicit_none)]
+OmitIfNoneMerchant = Annotated[Merchant | None, BeforeValidator(_reject_explicit_none)]
+
+
 class OrderCoverage(_ContractModel):
     """Section-level coverage declarations for an order snapshot."""
 
@@ -327,9 +441,9 @@ class OrderCoverage(_ContractModel):
     lines: CoverageEntry
     payments: CoverageEntry
     planned_tenders: CoverageEntry
-    delivery_groups: CoverageEntry | None = None
-    adjustments: CoverageEntry | None = None
-    totals: CoverageEntry | None = None
+    delivery_groups: OmitIfNoneCoverage = None
+    adjustments: OmitIfNoneCoverage = None
+    totals: OmitIfNoneCoverage = None
 
 
 class OrderLine(_ContractModel):
@@ -352,9 +466,7 @@ class OrderLine(_ContractModel):
             and self.cancelled_quantity is not None
             and self.cancelled_quantity > self.quantity
         ):
-            raise ValueError(
-                f"cancelled_quantity ({self.cancelled_quantity}) exceeds ordered quantity ({self.quantity})"
-            )
+            raise ValueError("cancelled_quantity exceeds ordered quantity")
         return self
 
 
@@ -385,8 +497,8 @@ class OrderAdjustment(_ContractModel):
 
     type: NonEmptyStr
     amount: MoneyAdjustment
-    line_id: NonEmptyStr | None = None
-    delivery_group_id: NonEmptyStr | None = None
+    line_id: OmitIfNoneStr = None
+    delivery_group_id: OmitIfNoneStr = None
 
 
 class PlannedTender(_ContractModel):
@@ -398,8 +510,8 @@ class PlannedTender(_ContractModel):
     id: NonEmptyStr
     type: NonEmptyStr
     amount: MoneyMagnitude | None
-    network: NonEmptyStr | None = None
-    last4: Last4Str | None = None
+    network: OmitIfNoneStr = None
+    last4: OmitIfNoneLast4 = None
 
 
 class OrderTotal(_ContractModel):
@@ -412,7 +524,7 @@ class OrderTotal(_ContractModel):
     value: MoneyMagnitude
     scope: TotalScope
     basis: TotalBasis
-    delivery_group_id: NonEmptyStr | None = None
+    delivery_group_id: OmitIfNoneStr = None
     applied_tender_ids: Annotated[
         tuple[NonEmptyStr, ...] | None,
         BeforeValidator(_validate_sequence_input),
@@ -460,7 +572,7 @@ class OrderData(_ContractModel):
     ]
     totals: Annotated[tuple[OrderTotal, ...] | None, BeforeValidator(_validate_sequence_input)]
     coverage: OrderCoverage
-    merchant: Merchant | None = None
+    merchant: OmitIfNoneMerchant = None
 
     @model_validator(mode="after")
     def _check_order_semantics(self) -> OrderData:
@@ -484,21 +596,21 @@ class OrderData(_ContractModel):
         if self.lines is not None:
             for line in self.lines:
                 if line.id in line_ids:
-                    raise ValueError(f"Duplicate line id {line.id!r}")
+                    raise ValueError("Duplicate order line id")
                 line_ids.add(line.id)
 
         group_ids: set[str] = set()
         if self.delivery_groups is not None:
             for group in self.delivery_groups:
                 if group.id in group_ids:
-                    raise ValueError(f"Duplicate delivery_group id {group.id!r}")
+                    raise ValueError("Duplicate delivery_group id")
                 group_ids.add(group.id)
 
         tender_ids: set[str] = set()
         if self.planned_tenders is not None:
             for tender in self.planned_tenders:
                 if tender.id in tender_ids:
-                    raise ValueError(f"Duplicate planned_tender id {tender.id!r}")
+                    raise ValueError("Duplicate planned_tender id")
                 tender_ids.add(tender.id)
 
         # Same-snapshot references.
@@ -507,31 +619,23 @@ class OrderData(_ContractModel):
                 if group.lines is not None:
                     for gl in group.lines:
                         if gl.line_id not in line_ids:
-                            raise ValueError(
-                                f"delivery_group {group.id!r} references unknown line_id {gl.line_id!r}"
-                            )
+                            raise ValueError("delivery_group references unknown line_id")
 
         if self.adjustments is not None:
             for adj in self.adjustments:
                 if adj.line_id is not None and adj.line_id not in line_ids:
-                    raise ValueError(f"adjustment references unknown line_id {adj.line_id!r}")
+                    raise ValueError("adjustment references unknown line_id")
                 if adj.delivery_group_id is not None and adj.delivery_group_id not in group_ids:
-                    raise ValueError(
-                        f"adjustment references unknown delivery_group_id {adj.delivery_group_id!r}"
-                    )
+                    raise ValueError("adjustment references unknown delivery_group_id")
 
         if self.totals is not None:
             for tot in self.totals:
                 if tot.scope == "delivery_group" and tot.delivery_group_id not in group_ids:
-                    raise ValueError(
-                        f"total references unknown delivery_group_id {tot.delivery_group_id!r}"
-                    )
+                    raise ValueError("total references unknown delivery_group_id")
                 if tot.applied_tender_ids is not None:
                     for tid in tot.applied_tender_ids:
                         if tid not in tender_ids:
-                            raise ValueError(
-                                f"total references unknown planned_tender id {tid!r}"
-                            )
+                            raise ValueError("total references unknown planned_tender id")
 
         return self
 
@@ -543,8 +647,8 @@ class TenderHint(_ContractModel):
     _OMIT_IF_NONE_FIELDS: ClassVar[frozenset[str]] = frozenset({"network", "last4"})
 
     type: NonEmptyStr
-    network: NonEmptyStr | None = None
-    last4: Last4Str | None = None
+    network: OmitIfNoneStr = None
+    last4: OmitIfNoneLast4 = None
 
 
 class OrderLink(_ContractModel):
@@ -660,73 +764,79 @@ _KIND_TO_DATA_MODEL: dict[str, type[OrderData | ChargeData | RefundData]] = {
 }
 
 
+def _validate_and_freeze_extensions(value: Any) -> Mapping[str, Mapping[str, Any]]:
+    if value is None:
+        raise ValueError("Optional non-nullable field must be omitted rather than null")
+    if not isinstance(value, Mapping):
+        raise ValueError(f"extensions must be a JSON object, got {type(value).__name__}")
+    # Run bounded safety + float checks BEFORE freezing to prevent cycles or oversized graphs.
+    safety_err = _check_value_safety(
+        value,
+        max_depth=MAX_JSON_DEPTH - 1,
+        max_nodes=MAX_JSON_NODES,
+        reject_floats=True,
+        allow_tuples=True,
+    )
+    if safety_err is not None:
+        raise ValueError(safety_err.message)
+    for ns, payload in value.items():
+        if not isinstance(ns, str):
+            raise ValueError(f"Extension key must be a string, got {type(ns).__name__}")
+        _validate_namespace(ns)
+        if not isinstance(payload, Mapping):
+            raise ValueError(
+                f"Extension value must be a JSON object, got {type(payload).__name__}"
+            )
+    return _freeze_json_value(value)
+
+
 class SnapshotRecord(_ContractModel):
-    """Stateless v1 JSON Lines snapshot record envelope."""
+    """Stateless v1 JSON Lines snapshot record envelope (closed-world strict producer model)."""
 
     _REQUIRED_FIELDS: ClassVar[frozenset[str]] = frozenset(
         {"v", "source", "kind", "id", "source_id", "observed_at", "data"}
     )
     _OMIT_IF_NONE_FIELDS: ClassVar[frozenset[str]] = frozenset({"extensions"})
 
-    v: Annotated[StrictInt, Field(ge=SUPPORTED_VERSION, le=SUPPORTED_VERSION)] = SUPPORTED_VERSION
+    v: Annotated[StrictInt, Field(ge=SUPPORTED_VERSION, le=SUPPORTED_VERSION)]
     source: NamespaceStr
     kind: RecordKind
     id: NonEmptyStr
-    source_id: NonEmptyStr | None = None
+    source_id: NonEmptyStr | None
     observed_at: UtcTimestampStr
     data: OrderData | ChargeData | RefundData
-    extensions: dict[str, dict[str, Any]] | None = None
+    extensions: Annotated[
+        Mapping[str, Mapping[str, Any]] | None,
+        PlainValidator(_validate_and_freeze_extensions),
+    ] = None
 
-    @model_validator(mode="before")
+    @field_validator("data", mode="before")
     @classmethod
-    def _dispatch_data_by_kind(cls, raw: Any) -> Any:
-        if not isinstance(raw, Mapping):
-            return raw
-        kind = raw.get("kind")
-        data = raw.get("data")
+    def _validate_data_for_kind(cls, value: Any, info: ValidationInfo) -> Any:
+        kind = info.data.get("kind")
         target_cls = _KIND_TO_DATA_MODEL.get(kind) if isinstance(kind, str) else None
-        if target_cls is not None and isinstance(data, Mapping):
-            updated = dict(raw)
-            updated["data"] = target_cls.model_validate(data)
-            return updated
-        return raw
-
-    @field_validator("extensions", mode="before")
-    @classmethod
-    def _validate_extensions(cls, value: Any) -> dict[str, dict[str, Any]] | None:
-        if value is None:
-            return None
-        if not isinstance(value, Mapping):
-            raise ValueError(f"extensions must be a JSON object, got {type(value).__name__}")
-        validated: dict[str, dict[str, Any]] = {}
-        for ns, payload in value.items():
-            if not isinstance(ns, str):
-                raise ValueError(f"Extension key must be a string, got {type(ns).__name__}")
-            _validate_namespace(ns)
-            if not isinstance(payload, Mapping):
-                raise ValueError(
-                    f"Extension value for {ns!r} must be a JSON object, got {type(payload).__name__}"
-                )
-            _reject_floats_recursively(payload)
-            safety_err = _check_value_safety(payload)
-            if safety_err is not None:
-                raise ValueError(safety_err.message)
-            validated[ns] = _clone_json_value(payload)
-        return validated
+        if target_cls is not None and isinstance(value, Mapping):
+            return target_cls.model_validate(value)
+        return value
 
     @model_validator(mode="after")
-    def _check_kind_matches_data(self) -> SnapshotRecord:
+    def _check_record_invariants(self) -> SnapshotRecord:
         expected_cls = _KIND_TO_DATA_MODEL[self.kind]
         if not isinstance(self.data, expected_cls):
             raise ValueError(
                 f'Record kind "{self.kind}" requires data of type {expected_cls.__name__}, '
                 f"got {type(self.data).__name__}"
             )
+        # Enforce aggregate resource limits (depth, node count, integer bits, zero floats) across the full record.
+        public_doc = self.to_public_dict()
+        safety_err = _check_value_safety(public_doc, reject_floats=True)
+        if safety_err is not None:
+            raise ValueError(safety_err.message)
         return self
 
     def to_jsonl_line(self) -> str:
         """Serialize this snapshot record to a single compact UTF-8 JSON line (without trailing LF)."""
-        return _dump_json_compact(self.to_public_dict())
+        return _dump_json_compact(self.to_public_dict(), reject_floats=True)
 
 
 def serialize_jsonl(records: Iterable[SnapshotRecord]) -> str:
@@ -738,6 +848,7 @@ def serialize_jsonl(records: Iterable[SnapshotRecord]) -> str:
 
 
 __all__ = [
+    "MAX_DECIMAL_DIGITS",
     "ChargeData",
     "ChargeLink",
     "ChargeLinks",
@@ -765,7 +876,6 @@ __all__ = [
     "RefundData",
     "RefundLinks",
     "SnapshotRecord",
-    "StrictBool",
     "TenderHint",
     "TotalBasis",
     "TotalScope",

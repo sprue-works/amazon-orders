@@ -48,7 +48,7 @@ Every JSON Lines record carries a lean stateless snapshot envelope:
   - **`null`:** explicitly unknown (not observed or unavailable).
   - **`[]`:** affirmatively observed empty collection within the declared coverage scope (e.g., `delivery_groups: []` on a digital order).
 - **Section coverage (`order.coverage`).** Required keys are `lines`, `payments`, and `planned_tenders`; optional keys are `delivery_groups`, `adjustments`, and `totals`.
-  - `state: "unknown"` requires no provenance fields.
+  - `state: "unknown"` forbids `scope`, `view`, and `observed_at` (while permitting unrelated additive optional properties).
   - `state: "partial"` or `state: "complete"` requires nonempty `scope`, nonempty `view`, and UTC `observed_at`.
   - When `lines` is `null`, `coverage.lines.state` must be `"unknown"`; when `lines` is an array (including `[]`), `coverage.lines.state` must be `"partial"` or `"complete"`. The same coupling applies to `planned_tenders` (enforced by JSON Schema) and to optional `delivery_groups`, `adjustments`, and `totals` coverage entries when present (enforced semantically).
 
@@ -82,7 +82,7 @@ Every JSON Lines record carries a lean stateless snapshot envelope:
 
 ## 6. Additive Compatibility and Fail-Closed Versioning
 
-- **Compatible within v1:** adding new optional properties or new namespaced entries under `extensions` while preserving the meaning of every existing field. Consumers must ignore unknown optional properties and unknown extensions; producers must never place required semantics in them.
+- **Compatible within v1:** adding new optional properties or new namespaced entries under `extensions` while preserving the meaning of every existing field. Consumers must ignore unknown optional properties and unknown extensions; producers must never place required semantics in them. The removed legacy stateful envelope properties (`store_id`, `seq`, `rev`, `retracted`) are explicitly forbidden at the record root so stale stateful emissions fail closed.
 - **Requires a new major version (`v >= 2`):** any new required behavior, new entity `kind`, incompatible type/unit/sign change, new value in a closed enum (`status`, link `state`, total `basis`, coverage `state`), or changed identity semantics.
 - **Fail-closed version handling:** consumers and validators reject any record where `v !== 1` (or missing/non-integer `v`).
 
@@ -101,4 +101,8 @@ Conformant validators and consumers enforce these checks in addition to Draft 20
 
 ## 8. Shared Pydantic v2 Domain Models
 
-[`src/amazon_orders/contract/models.py`](../src/amazon_orders/contract/models.py) provides frozen, strict (`extra="forbid"`, zero floats, exact `Decimal` serialization preserving scale) Pydantic v2 models (`SnapshotRecord`, `OrderData`, `ChargeData`, `RefundData`, money types, coverage, links, etc.). Every model exposes `to_public_dict()`, and `SnapshotRecord` exposes `to_jsonl_line()` (plus `serialize_jsonl()` for LF-terminated streams) guaranteed to conform to `schemas/orders-v1.schema.json`.
+[`src/amazon_orders/contract/models.py`](../src/amazon_orders/contract/models.py) provides **closed-world strict producer models** (`frozen=True`, `extra="forbid"`, `hide_input_in_errors=True`, zero binary floats, deep-frozen `extensions`, and exact fixed-point `Decimal` serialization preserving scale up to `MAX_DECIMAL_DIGITS = 1,000` rendered digits).
+
+- **Producer construction vs. consumer wire parsing:** `SnapshotRecord` enforces closed-world strictness (`extra="forbid"`, required `v: 1` and `source_id`, rejecting explicit `null` for optional non-nullable properties and non-integer literals like `1.0`). Consumers reading external wire streams must validate with `ContractValidator` (which enforces Draft 2020-12 open additive compatibility for unknown optional properties per §6) rather than parsing unverified wire streams directly through closed-world producer models.
+- **Public serialization allowlist:** Every model exposes `to_public_dict()` (and delegates `model_dump()` / `model_dump_json()` to it), projecting strictly through the declared v1 field allowlist so subclass-added or excluded fields can never leak into public output. `SnapshotRecord.to_jsonl_line()` and `serialize_jsonl()` emit compact UTF-8 JSON Lines guaranteed to conform to `schemas/orders-v1.schema.json`.
+- **Validation note:** Standard Pydantic `model_copy(update=...)` bypasses validation; producers must construct or validate new instances rather than mutating via unchecked copies.
