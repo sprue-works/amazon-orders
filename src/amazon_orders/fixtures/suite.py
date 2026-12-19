@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError as PydanticValidationError
+
 from amazon_orders.contract import (
     ContractValidator,
     SnapshotRecord,
@@ -15,6 +17,7 @@ from amazon_orders.contract import (
     compile_draft_2020_12_schema,
     create_contract_validator,
     decode_utf8_strict,
+    format_model_validation_error,
     parse_json_lines_strict,
     parse_json_strict,
 )
@@ -332,9 +335,15 @@ def validate_fixture_case(
                     errors.append(
                         f"{case.id}/{snap_name} line {item.line}: Pydantic round-trip differed"
                     )
+            except PydanticValidationError as exc:
+                errors.append(
+                    f"{case.id}/{snap_name} line {item.line}: "
+                    f"Pydantic model validation failed: {format_model_validation_error(exc)}"
+                )
             except Exception as exc:
                 errors.append(
-                    f"{case.id}/{snap_name} line {item.line}: Pydantic model validation failed: {exc}"
+                    f"{case.id}/{snap_name} line {item.line}: "
+                    f"Pydantic model validation failed ({type(exc).__name__})"
                 )
 
         if counts != spec["expected_counts_by_kind"]:

@@ -7,12 +7,13 @@ import datetime as dt
 from decimal import Decimal
 import json
 from pathlib import Path
+import pickle
 import subprocess
 import sys
 import tomllib
 from typing import Any
 
-from pydantic import Field, ValidationError as PydanticValidationError
+from pydantic import ValidationError as PydanticValidationError
 import pytest
 
 from amazon_orders.contract import (
@@ -48,6 +49,7 @@ from amazon_orders.contract import (
     canonical_json,
     create_contract_validator,
     decode_utf8_strict,
+    format_model_validation_error,
     parse_json_lines_strict,
     parse_json_strict,
     serialize_jsonl,
@@ -220,7 +222,7 @@ def test_draft_2020_12_schema_compiles_with_format_assertions() -> None:
         "data",
     }
     for removed in ("store_id", "seq", "rev", "retracted"):
-        assert compiled.orders_schema["properties"][removed] is False
+        assert compiled.orders_schema["properties"][removed] == {"not": {}}
         assert removed not in compiled.orders_schema["required"]
 
     # Format assertions actively reject impossible dates and bad timestamps.
@@ -404,7 +406,9 @@ def test_null_data_or_legacy_stateful_fields_rejected_in_stateless_v1() -> None:
         ("retracted", False),
         ("retracted", True),
     ):
-        assert VALIDATOR.validate_record(make_order({legacy_key: legacy_val})).ok is False
+        legacy_res = VALIDATOR.validate_record(make_order({legacy_key: legacy_val}))
+        assert legacy_res.ok is False
+        assert legacy_res.errors[0].details["instance_path"] == f"/{legacy_key}"
 
     # Unknown coverage entry must forbid provenance fields on the wire as well as in models.
     bad_unknown_cov = make_order()
@@ -413,7 +417,11 @@ def test_null_data_or_legacy_stateful_fields_rejected_in_stateless_v1() -> None:
         "observed_at": "not a date",
         "scope": 6,
     }
-    assert VALIDATOR.validate_record(bad_unknown_cov).ok is False
+    cov_res = VALIDATOR.validate_record(bad_unknown_cov)
+    assert cov_res.ok is False
+    cov_paths = {e.details["instance_path"] for e in cov_res.errors}
+    assert "/data/coverage/payments/scope" in cov_paths
+    assert "/data/coverage/payments/observed_at" in cov_paths
     with pytest.raises(PydanticValidationError):
         SnapshotRecord.model_validate(bad_unknown_cov)
 
@@ -779,43 +787,91 @@ def test_pydantic_models_enforce_strictness_and_semantic_invariants() -> None:
         SnapshotRecord.model_validate(bad_ext)
 
 
-def test_round1_regressions_subclass_allowlist_extensions_bounds_and_privacy() -> None:
+def test_round1_and_round2_regressions_sealed_models_privacy_bounds_and_serialization() -> None:
     # N1: StrictBool is not exported from models.
     assert "StrictBool" not in models_mod.__all__
 
-    # H1: Subclass fields (even exclude=True) never leak into public dict, model_dump, or JSONL.
-    class InternalTender(TenderHint):
-        address: str = Field(default="742 Secret St", exclude=True)
-        extra_note: str = "internal-only"
+    # Round 1 H1 + Round 2 H1: Contract models are sealed against external subclassing.
+    with pytest.raises(TypeError, match="cannot subclass sealed contract model"):
+        class InternalTender(TenderHint):  # pragma: no cover - must fail at class creation
+            last4: str = "4111111111114242"
 
-    charge_rec = SnapshotRecord(
-        v=1,
-        source="amazon",
-        kind="charge",
-        id="c1",
-        source_id=None,
-        observed_at="2026-01-03T12:00:00Z",
-        data=ChargeData(
-            status="completed",
-            date=dt.date(2026, 1, 2),
-            amount=MoneyDebit(amount="-12.00", currency="USD"),
-            tender=InternalTender(type="card", network="Visa", last4="1234"),
-            view="related_transactions",
-            links=ChargeLinks(orders=None, lines=None, delivery_groups=None),
-        ),
-    )
-    for serialized in (
-        json.dumps(charge_rec.to_public_dict()),
-        json.dumps(charge_rec.model_dump()),
-        charge_rec.model_dump_json(),
-        charge_rec.to_jsonl_line(),
+    # Round 2 L3: Unvalidated nested instances (model_construct) are rejected via revalidate_instances.
+    smuggled_line = OrderLine.model_construct(id="", title="Bad", quantity=-5)
+    with pytest.raises(PydanticValidationError):
+        OrderData(
+            placed=dt.date(2026, 1, 1),
+            status="placed",
+            currency="USD",
+            lines=[smuggled_line],
+            delivery_groups=None,
+            adjustments=[],
+            planned_tenders=None,
+            totals=[],
+            coverage=OrderCoverage(
+                lines=CoverageEntry(
+                    state="complete",
+                    scope="o1",
+                    view="details",
+                    observed_at="2026-01-01T12:00:00Z",
+                ),
+                payments=CoverageEntry(state="unknown"),
+                planned_tenders=CoverageEntry(state="unknown"),
+            ),
+        )
+
+    # Round 2 M1: Unexpected key canaries never leak in str(exc), exc.json(), or format_model_validation_error.
+    key_canary = "CANARY_SYNTH_SESS_99887766"
+    for bad_payload in (
+        {**make_order(), key_canary: "secret"},
+        make_order(data_overrides={key_canary: "secret"}),
     ):
-        assert "742 Secret St" not in serialized
-        assert "address" not in serialized
-        assert "internal-only" not in serialized
-        assert "extra_note" not in serialized
+        with pytest.raises(PydanticValidationError) as key_exc:
+            SnapshotRecord.model_validate(bad_payload)
+        assert key_canary not in str(key_exc.value)
+        assert key_canary not in key_exc.value.json(include_input=False)
+        formatted = format_model_validation_error(key_exc.value)
+        assert key_canary not in formatted
+        assert "secret" not in formatted
 
-    # M1: Cyclic and huge shared-reference extensions fail fast without hanging.
+    # Round 2 M2: model_dump and model_dump_json honor caller include/exclude filters.
+    ref_order = SnapshotRecord.model_validate(
+        make_order({"extensions": {"amazon": {"subscribe_and_save": False}}})
+    )
+    dumped_no_ext = ref_order.model_dump(exclude={"extensions"})
+    assert "extensions" not in dumped_no_ext
+    assert "extensions" not in json.loads(ref_order.model_dump_json(exclude={"extensions"}))
+    dumped_no_merchant = ref_order.model_dump(exclude={"data": {"merchant"}})
+    assert "merchant" not in dumped_no_merchant["data"]
+    assert ref_order.model_dump(include={"v", "id"}) == {"v": 1, "id": "o1"}
+
+    # Round 2 L1 (Claude): Records with extensions are immutable, picklable, deep-copyable, and hashable.
+    rec_with_ext = SnapshotRecord.model_validate(
+        make_order({"extensions": {"amazon": {"flag": True, "tags": ["a"]}}})
+    )
+    assert rec_with_ext.extensions is not None
+    with pytest.raises(TypeError):
+        rec_with_ext.extensions["Bad Key"] = {"score": 1}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        rec_with_ext.extensions["amazon"]["score"] = 1  # type: ignore[index]
+    assert isinstance(rec_with_ext.extensions["amazon"]["tags"], tuple)
+    assert copy.deepcopy(rec_with_ext) == rec_with_ext
+    assert pickle.loads(pickle.dumps(rec_with_ext)) == rec_with_ext
+    assert rec_with_ext.model_copy(deep=True) == rec_with_ext
+    assert isinstance(hash(rec_with_ext), int)
+    # Reusing already-frozen extensions on a new SnapshotRecord works cleanly.
+    reused = SnapshotRecord.model_validate({**make_order(), "extensions": rec_with_ext.extensions})
+    assert VALIDATOR.validate_record(reused.to_public_dict()).ok is True
+    # model_validate_json round-trips cleanly from to_jsonl_line().
+    assert SnapshotRecord.model_validate_json(rec_with_ext.to_jsonl_line()) == rec_with_ext
+
+    # Round 2 L1 (GPT) / L2 (Claude): Raw Decimal in extensions is rejected for cross-API type consistency.
+    with pytest.raises(PydanticValidationError):
+        SnapshotRecord.model_validate(
+            make_order({"extensions": {"amazon": {"ratio": Decimal("0.125")}}})
+        )
+
+    # Round 1 M1: Cyclic and huge shared-reference extensions fail fast without hanging.
     cyclic: dict[str, Any] = {}
     cyclic["self"] = cyclic
     with pytest.raises(PydanticValidationError):
@@ -827,21 +883,55 @@ def test_round1_regressions_subclass_allowlist_extensions_bounds_and_privacy() -
     with pytest.raises(PydanticValidationError):
         SnapshotRecord.model_validate(make_order({"extensions": {"amazon": {"dag": shared}}}))
 
-    # M2 / L2: Frozen snapshot extensions cannot be mutated in place.
-    rec_with_ext = SnapshotRecord.model_validate(
-        make_order({"extensions": {"amazon": {"flag": True, "tags": ["a"]}}})
-    )
-    assert rec_with_ext.extensions is not None
-    with pytest.raises(TypeError):
-        rec_with_ext.extensions["Bad Key"] = {"score": 0.5}  # type: ignore[index]
-    with pytest.raises(TypeError):
-        rec_with_ext.extensions["amazon"]["score"] = 0.5  # type: ignore[index]
-    assert isinstance(rec_with_ext.extensions["amazon"]["tags"], tuple)
-    # Reusing already-frozen extensions on a new SnapshotRecord works cleanly.
-    reused = SnapshotRecord.model_validate({**make_order(), "extensions": rec_with_ext.extensions})
-    assert VALIDATOR.validate_record(reused.to_public_dict()).ok is True
+    # Round 2 M3: Shared ProductId references exceeding MAX_JSON_NODES fail without materializing dicts.
+    shared_pid = ProductId(namespace="amazon.asin", value="B000DEMO01")
+    shared_lines = [
+        OrderLine(id=f"l{i}", title="Item", quantity=1, product_ids=[shared_pid] * 300)
+        for i in range(150)
+    ]
+    with pytest.raises(PydanticValidationError, match="node count exceeds"):
+        SnapshotRecord(
+            v=1,
+            source="amazon",
+            kind="order",
+            id="o_big",
+            source_id=None,
+            observed_at="2026-01-01T12:00:00Z",
+            data=OrderData(
+                placed=dt.date(2026, 1, 1),
+                status="placed",
+                currency="USD",
+                lines=shared_lines,
+                delivery_groups=None,
+                adjustments=[],
+                planned_tenders=None,
+                totals=[],
+                coverage=OrderCoverage(
+                    lines=CoverageEntry(
+                        state="complete",
+                        scope="o_big",
+                        view="details",
+                        observed_at="2026-01-01T12:00:00Z",
+                    ),
+                    payments=CoverageEntry(state="unknown"),
+                    planned_tenders=CoverageEntry(state="unknown"),
+                ),
+            ),
+        )
 
-    # M4: Aggregate record depth and multi-namespace node limits fail at construction time.
+    # Round 2 L4 (GPT) / N6 (Claude): Extreme aware datetime UTC overflow raises ValidationError.
+    extreme_min = dt.datetime.min.replace(tzinfo=dt.timezone(dt.timedelta(hours=2)))
+    extreme_max = dt.datetime.max.replace(tzinfo=dt.timezone(dt.timedelta(hours=-2)))
+    for extreme_dt in (extreme_min, extreme_max):
+        with pytest.raises(PydanticValidationError):
+            CoverageEntry(
+                state="complete",
+                scope="o1",
+                view="details",
+                observed_at=extreme_dt,  # type: ignore[arg-type]
+            )
+
+    # Round 1 M4: Aggregate record depth and multi-namespace node limits fail at construction time.
     nested_127: dict[str, Any] = {}
     cur = nested_127
     for _ in range(MAX_JSON_DEPTH - 2):
@@ -895,6 +985,7 @@ def test_round1_regressions_subclass_allowlist_extensions_bounds_and_privacy() -
     with pytest.raises(PydanticValidationError) as exc_info:
         SnapshotRecord.model_validate(bad_order)
     assert canary not in str(exc_info.value)
+    assert canary not in format_model_validation_error(exc_info.value)
     assert any(err["loc"][:2] == ("data", "placed") for err in exc_info.value.errors())
 
     # GPT L1: Rendered fixed-point Decimal bound (1,000 digits) round-trips cleanly.

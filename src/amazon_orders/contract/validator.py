@@ -266,27 +266,6 @@ def _as_exact_integral_comparable(value: Any) -> int | Decimal | None:
     return None
 
 
-def _safe_error_value(value: Any) -> Any:
-    """Return a bounded, JSON-safe, non-recursive diagnostic representation of an arbitrary value."""
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        if value.bit_length() > 256:
-            return f"<int:{value.bit_length()}b>"
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else repr(value)
-    if isinstance(value, Decimal):
-        if value.is_finite() and len(value.as_tuple().digits) <= 100:
-            return str(value)
-        return "<Decimal>"
-    if isinstance(value, str):
-        if len(value) <= 128:
-            return value
-        return value[:125] + "..."
-    return f"<{type(value).__name__}>"
-
-
 @dataclass(frozen=True)
 class ContractError:
     """Machine-readable validation error."""
@@ -385,6 +364,7 @@ def _check_value_safety(
     max_depth: int = MAX_JSON_DEPTH,
     max_nodes: int = MAX_JSON_NODES,
     reject_floats: bool = False,
+    reject_decimals: bool = False,
     allow_tuples: bool = False,
 ) -> ContractError | None:
     """Iteratively reject excessive depth, huge shared-ref graphs, non-JSON types/keys, surrogates, and non-finite numbers."""
@@ -423,6 +403,11 @@ def _check_value_safety(
                     message="Non-finite numeric value is not permitted in JSON",
                 )
         elif isinstance(node, Decimal):
+            if reject_decimals:
+                return ContractError(
+                    code="invalid_json_value",
+                    message="Raw Decimal values are not permitted here; use exact strings",
+                )
             if not node.is_finite():
                 return ContractError(
                     code="malformed_json",
@@ -542,7 +527,7 @@ def decode_utf8_strict(data: str | bytes | bytearray | memoryview) -> tuple[bool
                 None,
                 ContractError(
                     code="invalid_utf8",
-                    message=f"Line {line_number}: invalid UTF-8 string (unpaired surrogate): {exc}",
+                    message=f"Line {line_number}: invalid UTF-8 string (unpaired surrogate)",
                     details={"line": line_number},
                 ),
             )
@@ -577,7 +562,7 @@ def decode_utf8_strict(data: str | bytes | bytearray | memoryview) -> tuple[bool
                 None,
                 ContractError(
                     code="invalid_utf8",
-                    message=f"Line {line_number}: invalid UTF-8 byte sequence: {exc}",
+                    message=f"Line {line_number}: invalid UTF-8 byte sequence",
                     details={"line": line_number},
                 ),
             )
@@ -612,12 +597,12 @@ def parse_json_strict(text: str, *, include_line: bool = True) -> JsonParseResul
         )
     try:
         text.encode("utf-8", errors="strict")
-    except UnicodeEncodeError as exc:
+    except UnicodeEncodeError:
         return JsonParseResult(
             ok=False,
             error=ContractError(
                 code="invalid_utf8",
-                message=f"Invalid UTF-8 string (unpaired surrogate): {exc}",
+                message="Invalid UTF-8 string (unpaired surrogate)",
             ),
         )
     try:
@@ -753,14 +738,14 @@ def parse_json_lines_strict(data: str | bytes | bytearray | memoryview) -> JsonL
         if is_bytes:
             try:
                 raw_line = chunk.decode("utf-8", errors="strict")
-            except UnicodeDecodeError as exc:
+            except UnicodeDecodeError:
                 return JsonLinesParseResult(
                     ok=False,
                     records=tuple(records),
                     errors=(
                         ContractError(
                             code="invalid_utf8",
-                            message=f"Line {line_number}: invalid UTF-8 byte sequence: {exc}",
+                            message=f"Line {line_number}: invalid UTF-8 byte sequence",
                             details={"line": line_number},
                         ),
                     ),
@@ -769,14 +754,14 @@ def parse_json_lines_strict(data: str | bytes | bytearray | memoryview) -> JsonL
             raw_line = chunk
             try:
                 raw_line.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as exc:
+            except UnicodeEncodeError:
                 return JsonLinesParseResult(
                     ok=False,
                     records=tuple(records),
                     errors=(
                         ContractError(
                             code="invalid_utf8",
-                            message=f"Line {line_number}: invalid UTF-8 string (unpaired surrogate): {exc}",
+                            message=f"Line {line_number}: invalid UTF-8 string (unpaired surrogate)",
                             details={"line": line_number},
                         ),
                     ),
@@ -840,14 +825,14 @@ def parse_json_lines_strict(data: str | bytes | bytearray | memoryview) -> JsonL
             if is_bytes:
                 try:
                     trailing_chunk.decode("utf-8", errors="strict")
-                except UnicodeDecodeError as exc:
+                except UnicodeDecodeError:
                     return JsonLinesParseResult(
                         ok=False,
                         records=tuple(records),
                         errors=(
                             ContractError(
                                 code="invalid_utf8",
-                                message=f"Line {final_line}: invalid UTF-8 byte sequence: {exc}",
+                                message=f"Line {final_line}: invalid UTF-8 byte sequence",
                                 details={"line": final_line},
                             ),
                         ),
@@ -855,14 +840,14 @@ def parse_json_lines_strict(data: str | bytes | bytearray | memoryview) -> JsonL
             else:
                 try:
                     trailing_chunk.encode("utf-8", errors="strict")
-                except UnicodeEncodeError as exc:
+                except UnicodeEncodeError:
                     return JsonLinesParseResult(
                         ok=False,
                         records=tuple(records),
                         errors=(
                             ContractError(
                                 code="invalid_utf8",
-                                message=f"Line {final_line}: invalid UTF-8 string (unpaired surrogate): {exc}",
+                                message=f"Line {final_line}: invalid UTF-8 string (unpaired surrogate)",
                                 details={"line": final_line},
                             ),
                         ),
@@ -1489,7 +1474,7 @@ class ContractValidator:
 
     @staticmethod
     def _sanitize_pointer_for_message(pointer: str) -> str:
-        """Keep machine pointers exact in details while making human-facing diagnostic paths single-line and private-safe."""
+        """Normalize diagnostic JSON pointers to single-line ASCII and redact extension keys."""
         if not pointer:
             return ""
         if pointer.startswith("/extensions/"):
@@ -1685,7 +1670,7 @@ class ContractValidator:
         elif validator_name == "additionalProperties":
             detail = "unexpected additional property"
         elif validator_name == "not":
-            detail = "value matched disallowed schema"
+            detail = "property is not allowed" if val == {} else "value matched disallowed schema"
         elif validator_name == "oneOf":
             detail = "value did not match exactly one allowed schema branch"
         elif validator_name == "anyOf":
@@ -1712,13 +1697,13 @@ class ContractValidator:
                     ),
                 ),
             )
-        except ValueError as exc:
+        except ValueError:
             return ValidationResult(
                 ok=False,
                 errors=(
                     ContractError(
                         code="malformed_json",
-                        message=f"Schema validation value error: {exc}",
+                        message="Schema validation value error",
                     ),
                 ),
             )

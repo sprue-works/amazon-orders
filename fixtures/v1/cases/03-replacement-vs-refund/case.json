@@ -67,6 +67,17 @@
       "check": "is_null"
     },
     {
+      "id": "refund-delivery-groups-null",
+      "description": "Delivery-group links stay null so refund cannot associate with replacement shipments.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "refund",
+        "id": "r_refund"
+      },
+      "path": "/data/links/delivery_groups",
+      "check": "is_null"
+    },
+    {
       "id": "refund-total-basis",
       "description": "Refund total uses explicit refund_total basis.",
       "snapshot": "primary",

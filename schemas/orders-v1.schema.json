@@ -30,10 +30,10 @@
       "pattern": "Z$"
     },
     "data": {},
-    "store_id": false,
-    "seq": false,
-    "rev": false,
-    "retracted": false,
+    "store_id": { "not": {} },
+    "seq": { "not": {} },
+    "rev": { "not": {} },
+    "retracted": { "not": {} },
     "extensions": {
       "type": "object",
       "propertyNames": {
@@ -147,9 +147,9 @@
           "type": "object",
           "properties": {
             "state": { "const": "unknown" },
-            "scope": false,
-            "view": false,
-            "observed_at": false
+            "scope": { "not": {} },
+            "view": { "not": {} },
+            "observed_at": { "not": {} }
           },
           "required": ["state"]
         },
@@ -278,7 +278,7 @@
           "type": "object",
           "properties": {
             "scope": { "const": "order" },
-            "delivery_group_id": false
+            "delivery_group_id": { "not": {} }
           },
           "required": ["scope"]
         },
@@ -585,7 +585,7 @@
                 { "type": "null" }
               ]
             },
-            "charges": false
+            "charges": { "not": {} }
           },
           "required": ["orders", "lines", "delivery_groups"]
         }
