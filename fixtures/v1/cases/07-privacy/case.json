@@ -1,0 +1,224 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 7,
+  "id": "07-privacy",
+  "title": "Privacy canaries and diagnostic redaction",
+  "evidence_status": "contract_invariant",
+  "phase0_observed": false,
+  "synthetic_only": true,
+  "description": "Verifies synthetic privacy canaries never appear in sanitized snapshots, validator error messages/details, or CLI output.",
+  "hypothesis_notes": null,
+  "snapshots": [
+    {
+      "name": "primary",
+      "source": "amazon",
+      "file": "snapshots.jsonl",
+      "expected_record_count": 2,
+      "expected_counts_by_kind": {
+        "order": 1,
+        "charge": 1,
+        "refund": 0
+      },
+      "expected_unresolved_references": [],
+      "byte_identical_to": null
+    }
+  ],
+  "assertions": [
+    {
+      "id": "planned-card-amount-null",
+      "description": "Masked card keeps only network and last4.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "o1"
+      },
+      "path": "/data/planned_tenders/0/amount",
+      "check": "is_null"
+    },
+    {
+      "id": "masked-last4",
+      "description": "Only masked last4 4242 appears.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "charge",
+        "id": "c1"
+      },
+      "path": "/data/tender/last4",
+      "check": "equals",
+      "expected": "4242"
+    }
+  ],
+  "privacy_canaries": {
+    "forbidden_substrings": [
+      "742 Synthetic Maple Ave, Testville, ZZ 00000",
+      "4111-1111-1111-4242",
+      "4111111111114242",
+      "session-token=CANARY_SYNTH_SESS_99887766",
+      "CANARY_SYNTH_SESS_99887766",
+      "CANARY_SYNTH_COOKIE_445566",
+      "<div class=\"a-box-inner\">CANARY_RAW_HTML_FRAGMENT</div>"
+    ],
+    "diagnostic_redaction_records": [
+      {
+        "id": "redact-malformed-extension",
+        "description": "Malformed extension with canary strings fails without echoing any canary.",
+        "record": {
+          "v": 1,
+          "source": "amazon",
+          "kind": "order",
+          "id": "o1",
+          "source_id": "111-0000008-0000008",
+          "observed_at": "2026-03-03T10:00:00Z",
+          "data": {
+            "placed": "2026-03-03",
+            "status": "shipped",
+            "currency": "USD",
+            "lines": [
+              {
+                "id": "l1",
+                "title": "Archival Folder Pack",
+                "quantity": 1,
+                "unit_price": {
+                  "amount": "16.50",
+                  "currency": "USD"
+                },
+                "product_ids": [
+                  {
+                    "namespace": "amazon.asin",
+                    "value": "B000FIX08A"
+                  }
+                ]
+              }
+            ],
+            "delivery_groups": null,
+            "adjustments": [],
+            "planned_tenders": [
+              {
+                "id": "pt1",
+                "type": "card",
+                "network": "Visa",
+                "last4": "4242",
+                "amount": null
+              }
+            ],
+            "totals": [
+              {
+                "label": "Grand Total",
+                "value": {
+                  "amount": "16.50",
+                  "currency": "USD"
+                },
+                "scope": "order",
+                "basis": "before_tenders"
+              }
+            ],
+            "coverage": {
+              "lines": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-03-03T10:00:00Z"
+              },
+              "planned_tenders": {
+                "state": "partial",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-03-03T10:00:00Z"
+              },
+              "payments": {
+                "state": "unknown"
+              }
+            },
+            "merchant": {
+              "name": "Example Marketplace"
+            }
+          },
+          "extensions": {
+            "amazon": "742 Synthetic Maple Ave, Testville, ZZ 00000 | 4111-1111-1111-4242 | session-token=CANARY_SYNTH_SESS_99887766 | <div class=\"a-box-inner\">CANARY_RAW_HTML_FRAGMENT</div>"
+          }
+        },
+        "expected_error_code": "schema_validation_failed",
+        "expected_instance_path": "/extensions/amazon"
+      },
+      {
+        "id": "redact-malformed-amount",
+        "description": "Malformed amount with canary strings fails without echoing any canary.",
+        "record": {
+          "v": 1,
+          "source": "amazon",
+          "kind": "order",
+          "id": "o1",
+          "source_id": "111-0000008-0000008",
+          "observed_at": "2026-03-03T10:00:00Z",
+          "data": {
+            "placed": "2026-03-03",
+            "status": "shipped",
+            "currency": "USD",
+            "lines": [
+              {
+                "id": "l1",
+                "title": "Archival Folder Pack",
+                "quantity": 1,
+                "unit_price": {
+                  "amount": "16.50",
+                  "currency": "USD"
+                },
+                "product_ids": [
+                  {
+                    "namespace": "amazon.asin",
+                    "value": "B000FIX08A"
+                  }
+                ]
+              }
+            ],
+            "delivery_groups": null,
+            "adjustments": [],
+            "planned_tenders": [
+              {
+                "id": "pt1",
+                "type": "card",
+                "network": "Visa",
+                "last4": "4242",
+                "amount": null
+              }
+            ],
+            "totals": [
+              {
+                "label": "Grand Total",
+                "value": {
+                  "amount": "4111111111114242 CANARY_SYNTH_COOKIE_445566",
+                  "currency": "USD"
+                },
+                "scope": "order",
+                "basis": "before_tenders"
+              }
+            ],
+            "coverage": {
+              "lines": {
+                "state": "complete",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-03-03T10:00:00Z"
+              },
+              "planned_tenders": {
+                "state": "partial",
+                "scope": "o1",
+                "view": "order_details",
+                "observed_at": "2026-03-03T10:00:00Z"
+              },
+              "payments": {
+                "state": "unknown"
+              }
+            },
+            "merchant": {
+              "name": "Example Marketplace"
+            }
+          }
+        },
+        "expected_error_code": "schema_validation_failed",
+        "expected_instance_path": "/data/totals/0/value/amount"
+      }
+    ]
+  }
+}

@@ -7,181 +7,67 @@
   "evidence_status": "observed_pattern",
   "phase0_observed": true,
   "synthetic_only": true,
-  "table_group": "observed_pattern",
-  "description": "Three lines delivered in three separate delivery groups with one visible completed debit. Preserves all three delivery groups and the single charge without inventing per-shipment or per-line allocations.",
+  "description": "Order with 3 lines in 3 delivery groups settled by 1 combined completed card charge; per-group and per-line shares stay unknown.",
   "hypothesis_notes": null,
-  "observations": [
-    {
-      "observation_id": "obs-01-details",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-01",
-      "view": "order_details",
-      "observed_at": "2026-01-10T14:00:00Z",
-      "scope": "o1",
-      "completeness": "complete",
-      "kind": "order_snapshot",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        1
-      ],
-      "notes": "Order details capture showing three items delivered in three distinct delivery groups and one masked card hint.",
-      "payload": {
-        "order_ref": "111-0000001-0000001",
-        "placed": "2026-01-10",
-        "status": "delivered",
-        "lines": [
-          {
-            "id": "l1",
-            "title": "Ceramic Mug",
-            "quantity": 1,
-            "unit_price": "12.00"
-          },
-          {
-            "id": "l2",
-            "title": "Cotton Dish Towel Set",
-            "quantity": 1,
-            "unit_price": "15.00"
-          },
-          {
-            "id": "l3",
-            "title": "Silicone Spatula",
-            "quantity": 1,
-            "unit_price": "13.00"
-          }
-        ],
-        "delivery_groups": [
-          "dg1",
-          "dg2",
-          "dg3"
-        ],
-        "tax": "3.20",
-        "line_count": 3,
-        "delivery_group_count": 3,
-        "grand_total": "43.20",
-        "total_basis": "before_tenders",
-        "currency": "USD",
-        "masked_tender": {
-          "type": "card",
-          "network": "Visa",
-          "last4": "1111"
-        }
-      }
-    },
-    {
-      "observation_id": "obs-01-tx",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-01",
-      "view": "related_transactions",
-      "observed_at": "2026-01-12T09:30:00Z",
-      "scope": "o1",
-      "completeness": "complete",
-      "kind": "payment_events",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        2
-      ],
-      "notes": "Related transactions capture showing one completed debit linked to the order only (no shipment breakdown).",
-      "payload": {
-        "transactions": [
-          {
-            "order_ref": "111-0000001-0000001",
-            "status": "completed",
-            "date": "2026-01-11",
-            "amount": "-43.20",
-            "currency": "USD",
-            "tender": {
-              "type": "card",
-              "network": "Visa",
-              "last4": "1111"
-            }
-          }
-        ]
-      }
-    }
-  ],
-  "streams": [
+  "snapshots": [
     {
       "name": "primary",
       "source": "amazon",
-      "store_id": "fix-01",
-      "stream_file": "expected-stream.jsonl",
-      "stream_info_file": "expected-stream-info.json",
-      "expected_applied": 2,
-      "expected_noops": 0,
-      "expected_unresolved_references": []
+      "file": "snapshots.jsonl",
+      "expected_record_count": 2,
+      "expected_counts_by_kind": {
+        "order": 1,
+        "charge": 1,
+        "refund": 0
+      },
+      "expected_unresolved_references": [],
+      "byte_identical_to": null
     }
   ],
-  "expected_snapshots_file": "expected-snapshots.json",
-  "assertions": {
-    "must_stay_unknown": [
-      {
-        "id": "single-charge-not-three",
-        "description": "Preserve exactly one charge for three delivery groups; never infer one charge per shipment.",
-        "stream": "primary",
-        "check": "entity_count",
+  "assertions": [
+    {
+      "id": "charge-delivery-groups-null",
+      "description": "Charge does not invent delivery-group allocations.",
+      "snapshot": "primary",
+      "target": {
         "kind": "charge",
-        "expected_active": 1,
-        "expected_retracted": 0
+        "id": "c1"
       },
-      {
-        "id": "charge-delivery-groups-null",
-        "description": "Charge-to-delivery-group allocation must stay unknown (null).",
-        "stream": "primary",
-        "check": "field_is_null",
-        "target": {
-          "kind": "charge",
-          "id": "c1"
-        },
-        "path": "/data/links/delivery_groups"
+      "path": "/data/links/delivery_groups",
+      "check": "is_null"
+    },
+    {
+      "id": "charge-lines-null",
+      "description": "Charge does not invent line allocations.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "charge",
+        "id": "c1"
       },
-      {
-        "id": "charge-lines-null",
-        "description": "Charge-to-line allocation must stay unknown (null).",
-        "stream": "primary",
-        "check": "field_is_null",
-        "target": {
-          "kind": "charge",
-          "id": "c1"
-        },
-        "path": "/data/links/lines"
+      "path": "/data/links/lines",
+      "check": "is_null"
+    },
+    {
+      "id": "charge-order-share-null",
+      "description": "Order link amount stays null when not explicitly itemized.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "charge",
+        "id": "c1"
       },
-      {
-        "id": "charge-order-share-null",
-        "description": "Observed share amount on the order link stays null when not separately stated.",
-        "stream": "primary",
-        "check": "field_is_null",
-        "target": {
-          "kind": "charge",
-          "id": "c1"
-        },
-        "path": "/data/links/orders/0/amount"
+      "path": "/data/links/orders/0/amount",
+      "check": "is_null"
+    },
+    {
+      "id": "planned-card-amount-null",
+      "description": "Planned card tender amount stays null when not explicitly shown.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "o1"
       },
-      {
-        "id": "planned-card-amount-null",
-        "description": "Planned card tender amount stays null when only a masked card method is shown.",
-        "stream": "primary",
-        "check": "field_is_null",
-        "target": {
-          "kind": "order",
-          "id": "o1"
-        },
-        "path": "/data/planned_tenders/0/amount"
-      }
-    ],
-    "sequence_and_replay_checks": [
-      {
-        "id": "replay-order-and-charge",
-        "description": "Replaying existing sequences with permuted keys is a no-op.",
-        "stream": "primary",
-        "check": "exact_replay_noop",
-        "seqs": [
-          1,
-          2
-        ],
-        "permute_keys": true
-      }
-    ]
-  }
+      "path": "/data/planned_tenders/0/amount",
+      "check": "is_null"
+    }
+  ]
 }

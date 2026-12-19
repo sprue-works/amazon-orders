@@ -1,0 +1,109 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 9,
+  "id": "09-sparse-receipt",
+  "title": "Sparse receipt",
+  "evidence_status": "contract_invariant",
+  "phase0_observed": false,
+  "synthetic_only": true,
+  "description": "Minimal sparse receipt with merchant, date, and total only alongside a separate card_alerts source with matching merchant/date/total.",
+  "hypothesis_notes": null,
+  "snapshots": [
+    {
+      "name": "primary",
+      "source": "receipts",
+      "file": "snapshots-receipts.jsonl",
+      "expected_record_count": 1,
+      "expected_counts_by_kind": {
+        "order": 1,
+        "charge": 0,
+        "refund": 0
+      },
+      "expected_unresolved_references": [],
+      "byte_identical_to": null
+    },
+    {
+      "name": "other_source",
+      "source": "card_alerts",
+      "file": "snapshots-card-alerts.jsonl",
+      "expected_record_count": 1,
+      "expected_counts_by_kind": {
+        "order": 1,
+        "charge": 0,
+        "refund": 0
+      },
+      "expected_unresolved_references": [],
+      "byte_identical_to": null
+    }
+  ],
+  "assertions": [
+    {
+      "id": "source-id-null",
+      "description": "Sparse receipt source_id stays null.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "rcpt-001"
+      },
+      "path": "/source_id",
+      "check": "is_null"
+    },
+    {
+      "id": "lines-null",
+      "description": "Unobserved lines stay null.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "rcpt-001"
+      },
+      "path": "/data/lines",
+      "check": "is_null"
+    },
+    {
+      "id": "delivery-groups-null",
+      "description": "Unobserved delivery_groups stay null.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "rcpt-001"
+      },
+      "path": "/data/delivery_groups",
+      "check": "is_null"
+    },
+    {
+      "id": "adjustments-null",
+      "description": "Unobserved adjustments stay null.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "rcpt-001"
+      },
+      "path": "/data/adjustments",
+      "check": "is_null"
+    },
+    {
+      "id": "planned-tenders-null",
+      "description": "Unobserved planned_tenders stay null.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "rcpt-001"
+      },
+      "path": "/data/planned_tenders",
+      "check": "is_null"
+    },
+    {
+      "id": "total-basis-unknown",
+      "description": "Total basis stays unknown.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "rcpt-001"
+      },
+      "path": "/data/totals/0/basis",
+      "check": "equals",
+      "expected": "unknown"
+    }
+  ]
+}

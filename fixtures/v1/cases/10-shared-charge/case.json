@@ -1,0 +1,99 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 10,
+  "id": "10-shared-charge",
+  "title": "Hypothesis • shared multi-order charge",
+  "evidence_status": "hypothesis",
+  "phase0_observed": false,
+  "synthetic_only": true,
+  "description": "Two orders sharing local line id l1 linked to a single -30.00 charge c1 with explicit confirmed per-order shares (12.00 and 18.00).",
+  "hypothesis_notes": "Models a single combined card charge explicitly allocated across two orders pending real captures.",
+  "snapshots": [
+    {
+      "name": "primary",
+      "source": "amazon",
+      "file": "snapshots.jsonl",
+      "expected_record_count": 3,
+      "expected_counts_by_kind": {
+        "order": 2,
+        "charge": 1,
+        "refund": 0
+      },
+      "expected_unresolved_references": [],
+      "byte_identical_to": null
+    }
+  ],
+  "assertions": [
+    {
+      "id": "oA-local-line-id",
+      "description": "Order oA keeps order-local line id l1.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "oA"
+      },
+      "path": "/data/lines/0/id",
+      "check": "equals",
+      "expected": "l1"
+    },
+    {
+      "id": "oB-local-line-id",
+      "description": "Order oB keeps independent order-local line id l1.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "oB"
+      },
+      "path": "/data/lines/0/id",
+      "check": "equals",
+      "expected": "l1"
+    },
+    {
+      "id": "shared-charge-oA-amount",
+      "description": "Confirmed oA share equals 12.00.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "charge",
+        "id": "c1"
+      },
+      "path": "/data/links/orders/0/amount/amount",
+      "check": "equals",
+      "expected": "12.00"
+    },
+    {
+      "id": "shared-charge-oB-amount",
+      "description": "Confirmed oB share equals 18.00.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "charge",
+        "id": "c1"
+      },
+      "path": "/data/links/orders/1/amount/amount",
+      "check": "equals",
+      "expected": "18.00"
+    },
+    {
+      "id": "shared-charge-lines-null",
+      "description": "Line links stay null.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "charge",
+        "id": "c1"
+      },
+      "path": "/data/links/lines",
+      "check": "is_null"
+    },
+    {
+      "id": "shared-charge-groups-null",
+      "description": "Delivery-group links stay null.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "charge",
+        "id": "c1"
+      },
+      "path": "/data/links/delivery_groups",
+      "check": "is_null"
+    }
+  ]
+}

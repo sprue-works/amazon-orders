@@ -12,6 +12,7 @@ dependencies = [
   "beautifulsoup4>=4.12.0",
   "cyclopts>=3.0.0",
   "jsonschema>=4.23.0",
+  "pydantic>=2.10.0",
   "rfc3339-validator>=0.1.4",
 ]
 
@@ -29,7 +30,6 @@ packages = ["src/amazon_orders"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "schemas/orders-v1.schema.json" = "amazon_orders/contract/_schemas/orders-v1.schema.json"
-"schemas/stream-info-v1.schema.json" = "amazon_orders/contract/_schemas/stream-info-v1.schema.json"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
