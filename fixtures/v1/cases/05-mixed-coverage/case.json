@@ -7,421 +7,90 @@
   "evidence_status": "hypothesis",
   "phase0_observed": false,
   "synthetic_only": true,
-  "table_group": "hypothesis",
-  "description": "Covers one debit linked to two orders emitted once, a fully gift-funded order with no inferred card charge, a digital order with empty delivery_groups (no invented physical shipment), and mixed funding scenarios (50.00 gross with 20.00 gift + 5.00 rewards + explicit 25.00 card, 25.00 remaining due with unknown funding coverage, and partially known planned tenders without double deductions).",
-  "hypothesis_notes": "Phase 0 did not observe multi-order debits, digital orders, or gift/rewards funding splits; all patterns here are synthetic hypotheses pending owner captures.",
-  "observations": [
-    {
-      "observation_id": "obs-05-multi-orders",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-05",
-      "view": "order_details",
-      "observed_at": "2026-02-05T10:00:00Z",
-      "scope": "o_multi_1+o_multi_2",
-      "completeness": "complete",
-      "kind": "order_snapshot",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        1,
-        2
-      ],
-      "notes": "Two separate orders placed the same day that will share one card debit.",
-      "payload": {
-        "order_refs": [
-          "111-0000005-0000001",
-          "111-0000005-0000002"
-        ]
-      }
-    },
-    {
-      "observation_id": "obs-05-multi-debit",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-05",
-      "view": "related_transactions",
-      "observed_at": "2026-02-06T10:00:00Z",
-      "scope": "o_multi_1+o_multi_2",
-      "completeness": "complete",
-      "kind": "payment_events",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        3
-      ],
-      "notes": "Single -45.00 debit referencing two orders; emitted once as c_multi.",
-      "payload": {
-        "amount": "-45.00",
-        "order_refs": [
-          "111-0000005-0000001",
-          "111-0000005-0000002"
-        ]
-      }
-    },
-    {
-      "observation_id": "obs-05-gift-only",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-05",
-      "view": "order_details",
-      "observed_at": "2026-02-07T10:00:00Z",
-      "scope": "o_gift_only",
-      "completeness": "complete",
-      "kind": "order_snapshot",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        4
-      ],
-      "notes": "Fully gift-funded order (25.00 gift card, 0.00 remaining due); must not infer a card debit.",
-      "payload": {
-        "order_ref": "111-0000005-0000003",
-        "gift_card": "25.00",
-        "remaining_due": "0.00"
-      }
-    },
-    {
-      "observation_id": "obs-05-digital",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-05",
-      "view": "digital_order_details",
-      "observed_at": "2026-02-08T10:00:00Z",
-      "scope": "o_digital",
-      "completeness": "complete",
-      "kind": "order_snapshot",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        5
-      ],
-      "notes": "Digital eBook order with affirmatively empty delivery_groups ([]).",
-      "payload": {
-        "order_ref": "D01-0000005-0000004",
-        "delivery_groups": []
-      }
-    },
-    {
-      "observation_id": "obs-05-funding-explicit",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-05",
-      "view": "order_details",
-      "observed_at": "2026-02-09T10:00:00Z",
-      "scope": "o_funding_explicit",
-      "completeness": "complete",
-      "kind": "order_snapshot",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        6
-      ],
-      "notes": "50.00 gross, 20.00 gift, 5.00 rewards, explicit 25.00 card contribution, 25.00 remaining due without double deduction.",
-      "payload": {
-        "order_ref": "111-0000005-0000005",
-        "gross": "50.00",
-        "gift": "20.00",
-        "rewards": "5.00",
-        "explicit_card": "25.00",
-        "remaining_due": "25.00"
-      }
-    },
-    {
-      "observation_id": "obs-05-funding-unknown",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-05",
-      "view": "order_details",
-      "observed_at": "2026-02-09T11:00:00Z",
-      "scope": "o_funding_unknown",
-      "completeness": "partial",
-      "kind": "order_snapshot",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        7
-      ],
-      "notes": "25.00 remaining balance displayed with unknown funding coverage and null planned_tenders.",
-      "payload": {
-        "order_ref": "111-0000005-0000006",
-        "remaining_due": "25.00",
-        "funding_known": false
-      }
-    },
-    {
-      "observation_id": "obs-05-funding-partial",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-05",
-      "view": "order_details",
-      "observed_at": "2026-02-09T12:00:00Z",
-      "scope": "o_funding_partial",
-      "completeness": "partial",
-      "kind": "order_snapshot",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        8
-      ],
-      "notes": "50.00 gross, 20.00 gift known, card amount unknown (null), 30.00 remaining due without double deduction.",
-      "payload": {
-        "order_ref": "111-0000005-0000007",
-        "gross": "50.00",
-        "gift": "20.00",
-        "card_amount": null,
-        "remaining_due": "30.00"
-      }
-    }
-  ],
-  "streams": [
+  "description": "Shared multi-order debit, gift-only zero-remaining order, digital order with empty delivery_groups, and explicit/unknown/partial planned funding splits.",
+  "hypothesis_notes": "Models multi-order shared charges, digital empty delivery_groups, and gift/rewards funding combinations pending real captures.",
+  "snapshots": [
     {
       "name": "primary",
       "source": "amazon",
-      "store_id": "fix-05",
-      "stream_file": "expected-stream.jsonl",
-      "stream_info_file": "expected-stream-info.json",
-      "expected_applied": 8,
-      "expected_noops": 0,
-      "expected_unresolved_references": []
+      "file": "snapshots.jsonl",
+      "expected_record_count": 8,
+      "expected_counts_by_kind": {
+        "order": 7,
+        "charge": 1,
+        "refund": 0
+      },
+      "expected_unresolved_references": [],
+      "byte_identical_to": null
     }
   ],
-  "expected_snapshots_file": "expected-snapshots.json",
-  "assertions": {
-    "must_stay_unknown": [
-      {
-        "id": "only-one-charge-emitted",
-        "description": "Shared debit appears once; gift-only, digital, and planned-funding orders emit zero inferred charges.",
-        "stream": "primary",
-        "check": "entity_count",
+  "assertions": [
+    {
+      "id": "digital-empty-groups",
+      "description": "Digital order affirmatively observes empty delivery_groups [].",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "o_digital"
+      },
+      "path": "/data/delivery_groups",
+      "check": "is_empty_list"
+    },
+    {
+      "id": "gift-only-zero-remaining",
+      "description": "Gift-only order preserves 0.00 remaining due.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "o_gift_only"
+      },
+      "path": "/data/totals/1/value/amount",
+      "check": "equals",
+      "expected": "0.00"
+    },
+    {
+      "id": "multi-charge-share-0-null",
+      "description": "Shared charge preserves null share for o_multi_1.",
+      "snapshot": "primary",
+      "target": {
         "kind": "charge",
-        "expected_active": 1,
-        "expected_retracted": 0
+        "id": "c_multi"
       },
-      {
-        "id": "shared-charge-links-two-orders",
-        "description": "c_multi links to both o_multi_1 and o_multi_2 as confirmed.",
-        "stream": "primary",
-        "check": "link_count",
-        "target": {
-          "kind": "charge",
-          "id": "c_multi"
-        },
-        "link_section": "orders",
-        "state": "confirmed",
-        "expected_count": 2
+      "path": "/data/links/orders/0/amount",
+      "check": "is_null"
+    },
+    {
+      "id": "multi-charge-share-1-null",
+      "description": "Shared charge preserves null share for o_multi_2.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "charge",
+        "id": "c_multi"
       },
-      {
-        "id": "shared-charge-links-o1",
-        "description": "First confirmed order link on c_multi targets o_multi_1.",
-        "stream": "primary",
-        "check": "field_equals",
-        "target": {
-          "kind": "charge",
-          "id": "c_multi"
-        },
-        "path": "/data/links/orders/0/order_id",
-        "expected": "o_multi_1"
+      "path": "/data/links/orders/1/amount",
+      "check": "is_null"
+    },
+    {
+      "id": "unknown-funding-tenders-null",
+      "description": "Unknown planned_tenders stays null.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "o_funding_unknown"
       },
-      {
-        "id": "shared-charge-links-o2",
-        "description": "Second confirmed order link on c_multi targets distinct order o_multi_2.",
-        "stream": "primary",
-        "check": "field_equals",
-        "target": {
-          "kind": "charge",
-          "id": "c_multi"
-        },
-        "path": "/data/links/orders/1/order_id",
-        "expected": "o_multi_2"
+      "path": "/data/planned_tenders",
+      "check": "is_null"
+    },
+    {
+      "id": "partial-funding-card-null",
+      "description": "Partial planned_tenders keeps card amount null.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "o_funding_partial"
       },
-      {
-        "id": "shared-charge-o1-share-null",
-        "description": "Unstated per-order share on c_multi for o_multi_1 stays null.",
-        "stream": "primary",
-        "check": "field_is_null",
-        "target": {
-          "kind": "charge",
-          "id": "c_multi"
-        },
-        "path": "/data/links/orders/0/amount"
-      },
-      {
-        "id": "shared-charge-o2-share-null",
-        "description": "Unstated per-order share on c_multi for o_multi_2 stays null.",
-        "stream": "primary",
-        "check": "field_is_null",
-        "target": {
-          "kind": "charge",
-          "id": "c_multi"
-        },
-        "path": "/data/links/orders/1/amount"
-      },
-      {
-        "id": "digital-order-empty-delivery-groups",
-        "description": "Digital order has affirmatively empty delivery_groups [] (no invented physical shipment).",
-        "stream": "primary",
-        "check": "field_equals",
-        "target": {
-          "kind": "order",
-          "id": "o_digital"
-        },
-        "path": "/data/delivery_groups",
-        "expected": []
-      },
-      {
-        "id": "gift-only-no-double-deduction",
-        "description": "Fully gift-funded order balances 25.00 - 25.00 = 0.00 with zero charges.",
-        "stream": "primary",
-        "check": "no_double_deduction",
-        "order_id": "o_gift_only",
-        "gross_total_label": "Grand Total",
-        "remaining_due_label": "Remaining Balance",
-        "expected_gross": "25.00",
-        "expected_applied_tender_ids": [
-          "pt_gift"
-        ],
-        "expected_applied_tender_amounts": {
-          "pt_gift": "25.00"
-        },
-        "expected_applied_tenders_sum": "25.00",
-        "expected_remaining_due": "0.00",
-        "expected_charge_count_for_order": 0
-      },
-      {
-        "id": "explicit-funding-no-double-deduction",
-        "description": "50.00 gross minus 20.00 gift and 5.00 rewards equals 25.00 remaining due without double deduction or inferred charge.",
-        "stream": "primary",
-        "check": "no_double_deduction",
-        "order_id": "o_funding_explicit",
-        "gross_total_label": "Gross Total",
-        "remaining_due_label": "Remaining Due",
-        "expected_gross": "50.00",
-        "expected_applied_tender_ids": [
-          "pt_gift",
-          "pt_rewards"
-        ],
-        "expected_applied_tender_amounts": {
-          "pt_gift": "20.00",
-          "pt_rewards": "5.00"
-        },
-        "expected_applied_tenders_sum": "25.00",
-        "expected_remaining_due": "25.00",
-        "expected_charge_count_for_order": 0
-      },
-      {
-        "id": "explicit-funding-card-contribution-25",
-        "description": "Explicit 25.00 planned card contribution is preserved with complete planned_tenders coverage.",
-        "stream": "primary",
-        "check": "field_equals",
-        "target": {
-          "kind": "order",
-          "id": "o_funding_explicit"
-        },
-        "path": "/data/planned_tenders/2/amount",
-        "expected": {
-          "amount": "25.00",
-          "currency": "USD"
-        }
-      },
-      {
-        "id": "explicit-funding-coverage-complete",
-        "description": "Explicit funding order records complete planned_tenders coverage.",
-        "stream": "primary",
-        "check": "field_equals",
-        "target": {
-          "kind": "order",
-          "id": "o_funding_explicit"
-        },
-        "path": "/data/coverage/planned_tenders/state",
-        "expected": "complete"
-      },
-      {
-        "id": "unknown-funding-planned-tenders-null",
-        "description": "25.00 remaining balance with unknown funding coverage preserves null planned_tenders and unknown coverage.",
-        "stream": "primary",
-        "check": "field_is_null",
-        "target": {
-          "kind": "order",
-          "id": "o_funding_unknown"
-        },
-        "path": "/data/planned_tenders"
-      },
-      {
-        "id": "unknown-funding-coverage-unknown",
-        "description": "Unknown funding order records unknown planned_tenders coverage.",
-        "stream": "primary",
-        "check": "field_equals",
-        "target": {
-          "kind": "order",
-          "id": "o_funding_unknown"
-        },
-        "path": "/data/coverage/planned_tenders/state",
-        "expected": "unknown"
-      },
-      {
-        "id": "unknown-funding-applied-tenders-null",
-        "description": "applied_tender_ids stays null when funding coverage is unknown.",
-        "stream": "primary",
-        "check": "field_is_null",
-        "target": {
-          "kind": "order",
-          "id": "o_funding_unknown"
-        },
-        "path": "/data/totals/0/applied_tender_ids"
-      },
-      {
-        "id": "partial-funding-no-double-deduction",
-        "description": "Partially known planned tenders balance 50.00 - 20.00 = 30.00 without double deduction or inferred charge.",
-        "stream": "primary",
-        "check": "no_double_deduction",
-        "order_id": "o_funding_partial",
-        "gross_total_label": "Gross Total",
-        "remaining_due_label": "Remaining Due",
-        "expected_gross": "50.00",
-        "expected_applied_tender_ids": [
-          "pt_gift"
-        ],
-        "expected_applied_tender_amounts": {
-          "pt_gift": "20.00"
-        },
-        "expected_applied_tenders_sum": "20.00",
-        "expected_remaining_due": "30.00",
-        "expected_charge_count_for_order": 0
-      },
-      {
-        "id": "partial-funding-coverage-partial",
-        "description": "Partially known planned tenders order records partial planned_tenders coverage.",
-        "stream": "primary",
-        "check": "field_equals",
-        "target": {
-          "kind": "order",
-          "id": "o_funding_partial"
-        },
-        "path": "/data/coverage/planned_tenders/state",
-        "expected": "partial"
-      },
-      {
-        "id": "partial-funding-card-amount-null",
-        "description": "Card tender amount stays null when only gift contribution is explicitly observed.",
-        "stream": "primary",
-        "check": "field_is_null",
-        "target": {
-          "kind": "order",
-          "id": "o_funding_partial"
-        },
-        "path": "/data/planned_tenders/1/amount"
-      }
-    ],
-    "sequence_and_replay_checks": [
-      {
-        "id": "replay-mixed-coverage",
-        "description": "Exact replay of shared charge and mixed-funding orders is a no-op.",
-        "stream": "primary",
-        "check": "exact_replay_noop",
-        "seqs": [
-          3,
-          4,
-          5,
-          6,
-          7,
-          8
-        ],
-        "permute_keys": true
-      }
-    ]
-  }
+      "path": "/data/planned_tenders/1/amount",
+      "check": "is_null"
+    }
+  ]
 }

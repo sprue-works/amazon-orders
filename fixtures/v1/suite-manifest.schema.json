@@ -1,65 +1,47 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Orders v1 Fixture Suite Manifest",
-  "description": "Index of all language-neutral offline lifecycle fixture cases for the v1 orders contract.",
+  "title": "Orders v1 Stateless Snapshot Fixture Suite Manifest",
   "type": "object",
   "additionalProperties": false,
-  "required": ["suite_version", "contract_version", "synthetic_only", "cases"],
+  "required": ["suite_version", "contract_version", "synthetic_only", "cases", "negative_cases"],
   "properties": {
-    "suite_version": {
-      "const": 1
-    },
-    "contract_version": {
-      "const": 1
-    },
-    "synthetic_only": {
-      "const": true
-    },
+    "suite_version": { "const": 1 },
+    "contract_version": { "const": 1 },
+    "synthetic_only": { "const": true },
     "cases": {
       "type": "array",
-      "minItems": 15,
+      "minItems": 1,
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": [
-          "number",
-          "id",
-          "title",
-          "evidence_status",
-          "phase0_observed",
-          "table_group",
-          "path"
-        ],
+        "required": ["number", "id", "title", "evidence_status", "phase0_observed", "path"],
         "properties": {
-          "number": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "id": {
-            "type": "string",
-            "pattern": "^[0-9]{2}-[a-z0-9-]+$"
-          },
-          "title": {
-            "type": "string",
-            "minLength": 1
-          },
-          "evidence_status": {
-            "enum": ["observed_pattern", "hypothesis", "contract_invariant"]
-          },
-          "phase0_observed": {
-            "type": "boolean"
-          },
-          "table_group": {
-            "enum": [
-              "observed_pattern",
-              "hypothesis",
-              "operational_and_portability",
-              "consumer_review"
+          "number": { "type": "integer", "minimum": 1 },
+          "id": { "type": "string", "pattern": "^[0-9]{2}-[a-z0-9-]+$" },
+          "title": { "type": "string", "minLength": 1 },
+          "evidence_status": { "enum": ["observed_pattern", "hypothesis", "contract_invariant"] },
+          "phase0_observed": { "type": "boolean" },
+          "path": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "negative_cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "description", "file", "expected_error_code"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+          "description": { "type": "string", "minLength": 1 },
+          "file": { "type": "string", "minLength": 1 },
+          "expected_error_code": { "type": "string", "minLength": 1 },
+          "expect_source": {
+            "anyOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
             ]
-          },
-          "path": {
-            "type": "string",
-            "pattern": "^cases/[0-9]{2}-[a-z0-9-]+/case\\.json$"
           }
         }
       }

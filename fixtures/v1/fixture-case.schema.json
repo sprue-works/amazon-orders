@@ -1,7 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Orders v1 Fixture Case",
-  "description": "Language-neutral definition of one offline order and payment lifecycle fixture case.",
+  "title": "Orders v1 Stateless Snapshot Fixture Case",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -13,12 +12,9 @@
     "evidence_status",
     "phase0_observed",
     "synthetic_only",
-    "table_group",
     "description",
     "hypothesis_notes",
-    "observations",
-    "streams",
-    "expected_snapshots_file",
+    "snapshots",
     "assertions"
   ],
   "properties": {
@@ -27,82 +23,123 @@
     "number": { "type": "integer", "minimum": 1 },
     "id": { "type": "string", "pattern": "^[0-9]{2}-[a-z0-9-]+$" },
     "title": { "type": "string", "minLength": 1 },
-    "evidence_status": {
-      "enum": ["observed_pattern", "hypothesis", "contract_invariant"]
-    },
+    "evidence_status": { "enum": ["observed_pattern", "hypothesis", "contract_invariant"] },
     "phase0_observed": { "type": "boolean" },
     "synthetic_only": { "const": true },
-    "table_group": {
-      "enum": [
-        "observed_pattern",
-        "hypothesis",
-        "operational_and_portability",
-        "consumer_review"
-      ]
-    },
     "description": { "type": "string", "minLength": 1 },
     "hypothesis_notes": {
-      "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }]
+      "anyOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
+    "snapshots": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "source",
+          "file",
+          "expected_record_count",
+          "expected_counts_by_kind",
+          "expected_unresolved_references"
+        ],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "source": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*(?:\\.[a-z0-9_-]+)*$" },
+          "file": { "type": "string", "minLength": 1 },
+          "expected_record_count": { "type": "integer", "minimum": 0 },
+          "expected_counts_by_kind": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["order", "charge", "refund"],
+            "properties": {
+              "order": { "type": "integer", "minimum": 0 },
+              "charge": { "type": "integer", "minimum": 0 },
+              "refund": { "type": "integer", "minimum": 0 }
+            }
+          },
+          "expected_unresolved_references": {
+            "type": "array",
+            "items": { "type": "object" }
+          },
+          "byte_identical_to": {
+            "anyOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" }
+            ]
+          }
+        }
+      }
+    },
+    "assertions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "description", "snapshot", "target", "path", "check"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "description": { "type": "string", "minLength": 1 },
+          "snapshot": { "type": "string", "minLength": 1 },
+          "target": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "id"],
+            "properties": {
+              "kind": { "enum": ["order", "charge", "refund"] },
+              "id": { "type": "string", "minLength": 1 }
+            }
+          },
+          "path": { "type": "string", "pattern": "^/" },
+          "check": { "enum": ["is_null", "is_absent", "is_empty_list", "equals"] },
+          "expected": {}
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": { "check": { "const": "equals" } },
+              "required": ["check"]
+            },
+            "then": { "required": ["expected"] }
+          }
+        ]
+      }
     },
     "privacy_canaries": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["description", "forbidden_substrings", "raw_capture_samples"],
+      "required": ["forbidden_substrings", "diagnostic_redaction_records"],
       "properties": {
-        "description": { "type": "string", "minLength": 1 },
         "forbidden_substrings": {
           "type": "array",
           "minItems": 1,
           "items": { "type": "string", "minLength": 1 }
         },
-        "raw_capture_samples": {
+        "diagnostic_redaction_records": {
           "type": "array",
           "minItems": 1,
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["sample_id", "view", "contains_canaries", "raw_text"],
+            "required": [
+              "id",
+              "description",
+              "record",
+              "expected_error_code",
+              "expected_instance_path"
+            ],
             "properties": {
-              "sample_id": { "type": "string", "minLength": 1 },
-              "view": { "type": "string", "minLength": 1 },
-              "contains_canaries": {
-                "type": "array",
-                "minItems": 1,
-                "items": { "type": "string", "minLength": 1 }
-              },
-              "raw_text": { "type": "string", "minLength": 1 }
+              "id": { "type": "string", "minLength": 1 },
+              "description": { "type": "string", "minLength": 1 },
+              "record": { "type": "object" },
+              "expected_error_code": { "type": "string", "minLength": 1 },
+              "expected_instance_path": { "type": "string" }
             }
           }
-        }
-      }
-    },
-    "observations": {
-      "type": "array",
-      "minItems": 1,
-      "items": { "$ref": "#/$defs/observation" }
-    },
-    "streams": {
-      "type": "array",
-      "minItems": 1,
-      "items": { "$ref": "#/$defs/stream_spec" }
-    },
-    "expected_snapshots_file": {
-      "type": "string",
-      "pattern": "^[a-z0-9._-]+\\.json$"
-    },
-    "assertions": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["must_stay_unknown", "sequence_and_replay_checks"],
-      "properties": {
-        "must_stay_unknown": {
-          "type": "array",
-          "minItems": 1,
-          "items": { "$ref": "#/$defs/assertion" }
-        },
-        "sequence_and_replay_checks": {
-          "type": "array",
-          "items": { "$ref": "#/$defs/sequence_check" }
         }
       }
     }
@@ -110,429 +147,33 @@
   "allOf": [
     {
       "if": {
-        "properties": { "evidence_status": { "const": "observed_pattern" } }
+        "properties": { "evidence_status": { "const": "observed_pattern" } },
+        "required": ["evidence_status"]
       },
       "then": {
         "properties": { "phase0_observed": { "const": true } }
-      },
-      "else": {
-        "properties": { "phase0_observed": { "const": false } }
       }
     },
     {
       "if": {
-        "properties": { "evidence_status": { "const": "hypothesis" } }
+        "properties": { "evidence_status": { "const": "hypothesis" } },
+        "required": ["evidence_status"]
       },
       "then": {
         "properties": {
+          "phase0_observed": { "const": false },
           "hypothesis_notes": { "type": "string", "minLength": 1 }
         }
       }
     },
     {
       "if": {
-        "required": ["privacy_canaries"]
+        "properties": { "evidence_status": { "const": "contract_invariant" } },
+        "required": ["evidence_status"]
       },
       "then": {
-        "properties": {
-          "assertions": {
-            "properties": {
-              "sequence_and_replay_checks": {
-                "minItems": 1
-              }
-            }
-          }
-        }
+        "properties": { "phase0_observed": { "const": false } }
       }
     }
-  ],
-  "$defs": {
-    "observation": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "observation_id",
-        "stream",
-        "source",
-        "store_id",
-        "view",
-        "observed_at",
-        "scope",
-        "completeness",
-        "kind",
-        "expected_effect",
-        "produces_seqs",
-        "notes",
-        "payload"
-      ],
-      "properties": {
-        "observation_id": { "type": "string", "minLength": 1 },
-        "stream": { "type": "string", "minLength": 1 },
-        "source": {
-          "type": "string",
-          "pattern": "^[a-z][a-z0-9_-]*(?:\\.[a-z0-9_-]+)*$"
-        },
-        "store_id": { "type": "string", "minLength": 1 },
-        "view": { "type": "string", "minLength": 1 },
-        "observed_at": {
-          "type": "string",
-          "format": "date-time",
-          "pattern": "Z$"
-        },
-        "scope": { "type": "string", "minLength": 1 },
-        "completeness": { "enum": ["complete", "partial", "unknown"] },
-        "kind": {
-          "enum": [
-            "order_snapshot",
-            "payment_events",
-            "return_status",
-            "link_correction",
-            "entity_retraction",
-            "entity_restoration",
-            "sparse_summary",
-            "empty_store_init",
-            "malformed_input"
-          ]
-        },
-        "expected_effect": {
-          "enum": ["emit", "noop", "reject"]
-        },
-        "produces_seqs": {
-          "type": "array",
-          "items": { "type": "integer", "minimum": 1 }
-        },
-        "notes": { "type": "string", "minLength": 1 },
-        "payload": { "type": "object" }
-      }
-    },
-    "stream_spec": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "source",
-        "store_id",
-        "stream_file",
-        "stream_info_file",
-        "expected_applied",
-        "expected_noops",
-        "expected_unresolved_references"
-      ],
-      "properties": {
-        "name": { "type": "string", "minLength": 1 },
-        "source": {
-          "type": "string",
-          "pattern": "^[a-z][a-z0-9_-]*(?:\\.[a-z0-9_-]+)*$"
-        },
-        "store_id": { "type": "string", "minLength": 1 },
-        "stream_file": { "type": "string", "pattern": "^[a-z0-9._-]+\\.jsonl$" },
-        "stream_info_file": { "type": "string", "pattern": "^[a-z0-9._-]+\\.json$" },
-        "expected_applied": { "type": "integer", "minimum": 0 },
-        "expected_noops": { "type": "integer", "minimum": 0 },
-        "expected_unresolved_references": {
-          "type": "array",
-          "items": { "type": "object" }
-        },
-        "intermediate_checks": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["after_seq", "description"],
-            "anyOf": [
-              { "required": ["expected_unresolved_references"] },
-              { "required": ["entity_assertions"] }
-            ],
-            "properties": {
-              "after_seq": { "type": "integer", "minimum": 1 },
-              "description": { "type": "string", "minLength": 1 },
-              "expected_unresolved_references": {
-                "type": "array",
-                "items": { "type": "object" }
-              },
-              "entity_assertions": {
-                "type": "array",
-                "items": { "$ref": "#/$defs/assertion" }
-              }
-            }
-          }
-        },
-        "matches_repo_file": { "type": "string", "minLength": 1 },
-        "matches_repo_stream_info": { "type": "string", "minLength": 1 }
-      }
-    },
-    "assertion": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["id", "description", "stream", "check"],
-      "properties": {
-        "id": { "type": "string", "minLength": 1 },
-        "description": { "type": "string", "minLength": 1 },
-        "stream": { "type": "string", "minLength": 1 },
-        "check": {
-          "enum": [
-            "field_is_null",
-            "field_equals",
-            "field_absent",
-            "entity_count",
-            "no_link_to",
-            "no_confirmed_link_to",
-            "link_count",
-            "no_double_deduction",
-            "no_forbidden_substrings"
-          ]
-        },
-        "target": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "id"],
-          "properties": {
-            "kind": { "enum": ["order", "charge", "refund"] },
-            "id": { "type": "string", "minLength": 1 }
-          }
-        },
-        "path": { "type": "string", "pattern": "^/" },
-        "expected": {},
-        "kind": { "enum": ["order", "charge", "refund"] },
-        "expected_active": { "type": "integer", "minimum": 0 },
-        "expected_retracted": { "type": "integer", "minimum": 0 },
-        "link_section": {
-          "enum": ["orders", "lines", "delivery_groups", "charges"]
-        },
-        "target_field": {
-          "enum": ["order_id", "line_id", "delivery_group_id", "charge_id"]
-        },
-        "target_value": { "type": "string", "minLength": 1 },
-        "state": { "enum": ["confirmed", "candidate", "any"] },
-        "expected_count": { "type": "integer", "minimum": 0 },
-        "order_id": { "type": "string", "minLength": 1 },
-        "gross_total_label": { "type": "string", "minLength": 1 },
-        "remaining_due_label": { "type": "string", "minLength": 1 },
-        "expected_gross": { "type": "string", "pattern": "^(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$" },
-        "expected_applied_tender_ids": {
-          "type": "array",
-          "minItems": 1,
-          "uniqueItems": true,
-          "items": { "type": "string", "minLength": 1 }
-        },
-        "expected_applied_tender_amounts": {
-          "type": "object",
-          "minProperties": 1,
-          "additionalProperties": { "type": "string", "pattern": "^(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$" }
-        },
-        "expected_applied_tenders_sum": { "type": "string", "pattern": "^(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$" },
-        "expected_remaining_due": { "type": "string", "pattern": "^(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$" },
-        "expected_charge_count_for_order": { "type": "integer", "minimum": 0 }
-      },
-      "allOf": [
-        {
-          "if": { "properties": { "check": { "enum": ["field_is_null", "field_absent"] } } },
-          "then": { "required": ["target", "path"] }
-        },
-        {
-          "if": { "properties": { "check": { "const": "field_equals" } } },
-          "then": { "required": ["target", "path", "expected"] }
-        },
-        {
-          "if": { "properties": { "check": { "const": "entity_count" } } },
-          "then": { "required": ["kind", "expected_active"] }
-        },
-        {
-          "if": { "properties": { "check": { "enum": ["no_link_to", "no_confirmed_link_to"] } } },
-          "then": {
-            "required": ["target", "link_section", "target_field", "target_value"],
-            "properties": {
-              "target": {
-                "properties": {
-                  "kind": { "enum": ["charge", "refund"] }
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": { "properties": { "check": { "const": "link_count" } } },
-          "then": {
-            "required": ["target", "link_section", "expected_count"],
-            "properties": {
-              "target": {
-                "properties": {
-                  "kind": { "enum": ["charge", "refund"] }
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "required": ["link_section"],
-            "properties": { "link_section": { "const": "orders" } }
-          },
-          "then": {
-            "properties": { "target_field": { "const": "order_id" } }
-          }
-        },
-        {
-          "if": {
-            "required": ["link_section"],
-            "properties": { "link_section": { "const": "lines" } }
-          },
-          "then": {
-            "properties": { "target_field": { "const": "line_id" } }
-          }
-        },
-        {
-          "if": {
-            "required": ["link_section"],
-            "properties": { "link_section": { "const": "delivery_groups" } }
-          },
-          "then": {
-            "properties": { "target_field": { "const": "delivery_group_id" } }
-          }
-        },
-        {
-          "if": {
-            "required": ["link_section"],
-            "properties": { "link_section": { "const": "charges" } }
-          },
-          "then": {
-            "properties": {
-              "target": { "properties": { "kind": { "const": "refund" } } },
-              "target_field": { "const": "charge_id" }
-            }
-          }
-        },
-        {
-          "if": { "properties": { "check": { "const": "no_double_deduction" } } },
-          "then": {
-            "required": [
-              "order_id",
-              "gross_total_label",
-              "remaining_due_label",
-              "expected_gross",
-              "expected_applied_tender_ids",
-              "expected_applied_tenders_sum",
-              "expected_remaining_due"
-            ]
-          }
-        }
-      ]
-    },
-    "sequence_check": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["id", "description", "check"],
-      "properties": {
-        "id": { "type": "string", "minLength": 1 },
-        "description": { "type": "string", "minLength": 1 },
-        "stream": { "type": "string", "minLength": 1 },
-        "check": {
-          "enum": [
-            "exact_replay_noop",
-            "cursor_resume",
-            "checkpoint_convergence",
-            "reject_stream_bytes",
-            "reject_record_after_stream",
-            "reject_stream_info",
-            "cross_stream_isolation",
-            "privacy_diagnostic_redaction"
-          ]
-        },
-        "seqs": {
-          "type": "array",
-          "minItems": 1,
-          "items": { "type": "integer", "minimum": 1 }
-        },
-        "permute_keys": { "type": "boolean" },
-        "after_seq": { "type": "integer", "minimum": 0 },
-        "min_available_seq": { "type": "integer", "minimum": 1 },
-        "expect_source": { "type": "string", "minLength": 1 },
-        "expect_store_id": { "type": "string", "minLength": 1 },
-        "expected_seqs": {
-          "type": "array",
-          "items": { "type": "integer", "minimum": 1 }
-        },
-        "omit_stream_info": { "type": "boolean" },
-        "readers": {
-          "type": "array",
-          "minItems": 2,
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["name", "batches"],
-            "properties": {
-              "name": { "type": "string", "minLength": 1 },
-              "batches": {
-                "type": "array",
-                "minItems": 1,
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": ["seqs"],
-                  "properties": {
-                    "after_seq": { "type": "integer", "minimum": 0 },
-                    "seqs": {
-                      "type": "array",
-                      "minItems": 1,
-                      "items": { "type": "integer", "minimum": 1 }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        },
-        "raw_jsonl": { "type": "string" },
-        "base_seqs": {
-          "type": "array",
-          "items": { "type": "integer", "minimum": 1 }
-        },
-        "record": { "type": "object" },
-        "expected_error_code": { "type": "string", "minLength": 1 },
-        "expected_instance_path": { "type": "string", "pattern": "^(?:/.*)?$" },
-        "expected_applied_before_error": { "type": "integer", "minimum": 0 },
-        "expected_max_seq_before_error": { "type": "integer", "minimum": 0 },
-        "streams": {
-          "type": "array",
-          "minItems": 2,
-          "uniqueItems": true,
-          "items": { "type": "string", "minLength": 1 }
-        }
-      },
-      "allOf": [
-        {
-          "if": { "properties": { "check": { "const": "exact_replay_noop" } } },
-          "then": { "required": ["stream", "seqs"] }
-        },
-        {
-          "if": { "properties": { "check": { "const": "cursor_resume" } } },
-          "then": { "required": ["stream", "after_seq", "expected_seqs"] }
-        },
-        {
-          "if": { "properties": { "check": { "const": "checkpoint_convergence" } } },
-          "then": { "required": ["stream", "readers"] }
-        },
-        {
-          "if": { "properties": { "check": { "const": "reject_stream_bytes" } } },
-          "then": { "required": ["raw_jsonl", "expected_error_code"] }
-        },
-        {
-          "if": { "properties": { "check": { "const": "reject_record_after_stream" } } },
-          "then": { "required": ["stream", "record", "expected_error_code"] }
-        },
-        {
-          "if": { "properties": { "check": { "const": "reject_stream_info" } } },
-          "then": { "required": ["stream", "expected_error_code"] }
-        },
-        {
-          "if": { "properties": { "check": { "const": "cross_stream_isolation" } } },
-          "then": { "required": ["streams"] }
-        },
-        {
-          "if": { "properties": { "check": { "const": "privacy_diagnostic_redaction" } } },
-          "then": { "required": ["stream", "record", "expected_error_code"] }
-        }
-      ]
-    }
-  }
+  ]
 }

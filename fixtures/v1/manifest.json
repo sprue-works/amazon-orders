@@ -9,7 +9,6 @@
       "title": "Observed pattern • delivery groups",
       "evidence_status": "observed_pattern",
       "phase0_observed": true,
-      "table_group": "observed_pattern",
       "path": "cases/01-delivery-groups/case.json"
     },
     {
@@ -18,7 +17,6 @@
       "title": "Observed pattern • subscription",
       "evidence_status": "observed_pattern",
       "phase0_observed": true,
-      "table_group": "observed_pattern",
       "path": "cases/02-subscription/case.json"
     },
     {
@@ -27,7 +25,6 @@
       "title": "Observed pattern • replacement vs refund",
       "evidence_status": "observed_pattern",
       "phase0_observed": true,
-      "table_group": "observed_pattern",
       "path": "cases/03-replacement-vs-refund/case.json"
     },
     {
@@ -36,7 +33,6 @@
       "title": "Hypothesis • ambiguous twins",
       "evidence_status": "hypothesis",
       "phase0_observed": false,
-      "table_group": "hypothesis",
       "path": "cases/04-ambiguous-twins/case.json"
     },
     {
@@ -45,7 +41,6 @@
       "title": "Hypothesis • mixed coverage",
       "evidence_status": "hypothesis",
       "phase0_observed": false,
-      "table_group": "hypothesis",
       "path": "cases/05-mixed-coverage/case.json"
     },
     {
@@ -54,89 +49,107 @@
       "title": "Hypothesis • changing quantities",
       "evidence_status": "hypothesis",
       "phase0_observed": false,
-      "table_group": "hypothesis",
       "path": "cases/06-changing-quantities/case.json"
     },
     {
       "number": 7,
-      "id": "07-recovery",
-      "title": "Recovery",
+      "id": "07-privacy",
+      "title": "Privacy canaries and diagnostic redaction",
       "evidence_status": "contract_invariant",
       "phase0_observed": false,
-      "table_group": "operational_and_portability",
-      "path": "cases/07-recovery/case.json"
+      "path": "cases/07-privacy/case.json"
     },
     {
       "number": 8,
-      "id": "08-privacy",
-      "title": "Privacy",
+      "id": "08-portability",
+      "title": "Cross-source portability and isolation",
       "evidence_status": "contract_invariant",
       "phase0_observed": false,
-      "table_group": "operational_and_portability",
-      "path": "cases/08-privacy/case.json"
+      "path": "cases/08-portability/case.json"
     },
     {
       "number": 9,
-      "id": "09-portability",
-      "title": "Portability",
+      "id": "09-sparse-receipt",
+      "title": "Sparse receipt",
       "evidence_status": "contract_invariant",
       "phase0_observed": false,
-      "table_group": "operational_and_portability",
-      "path": "cases/09-portability/case.json"
+      "path": "cases/09-sparse-receipt/case.json"
     },
     {
       "number": 10,
-      "id": "10-sparse-receipt",
-      "title": "Sparse receipt (contract only)",
-      "evidence_status": "contract_invariant",
-      "phase0_observed": false,
-      "table_group": "operational_and_portability",
-      "path": "cases/10-sparse-receipt/case.json"
-    },
-    {
-      "number": 11,
-      "id": "11-late-correction",
-      "title": "Late correction",
+      "id": "10-shared-charge",
+      "title": "Hypothesis • shared multi-order charge",
       "evidence_status": "hypothesis",
       "phase0_observed": false,
-      "table_group": "consumer_review",
-      "path": "cases/11-late-correction/case.json"
+      "path": "cases/10-shared-charge/case.json"
+    }
+  ],
+  "negative_cases": [
+    {
+      "id": "bad-money-currency-symbol",
+      "description": "Reject currency symbols inside exact decimal amount strings.",
+      "file": "negative/bad-money-currency-symbol.jsonl",
+      "expected_error_code": "schema_validation_failed"
     },
     {
-      "number": 12,
-      "id": "12-shared-charge",
-      "title": "Shared charge",
-      "evidence_status": "hypothesis",
-      "phase0_observed": false,
-      "table_group": "consumer_review",
-      "path": "cases/12-shared-charge/case.json"
+      "id": "bad-money-negative-zero",
+      "description": "Reject negative zero (-0.00) in exact decimal amount strings.",
+      "file": "negative/bad-money-negative-zero.jsonl",
+      "expected_error_code": "schema_validation_failed"
     },
     {
-      "number": 13,
-      "id": "13-refund-first",
-      "title": "Refund first",
-      "evidence_status": "hypothesis",
-      "phase0_observed": false,
-      "table_group": "consumer_review",
-      "path": "cases/13-refund-first/case.json"
+      "id": "bad-money-float",
+      "description": "Reject JSON numeric float amounts instead of exact decimal strings.",
+      "file": "negative/bad-money-float.jsonl",
+      "expected_error_code": "schema_validation_failed"
     },
     {
-      "number": 14,
-      "id": "14-restoration",
-      "title": "Restoration",
-      "evidence_status": "contract_invariant",
-      "phase0_observed": false,
-      "table_group": "consumer_review",
-      "path": "cases/14-restoration/case.json"
+      "id": "bad-version",
+      "description": "Reject unsupported contract version v: 2.",
+      "file": "negative/bad-version.jsonl",
+      "expected_error_code": "unsupported_version"
     },
     {
-      "number": 15,
-      "id": "15-empty-replacement-stream",
-      "title": "Empty replacement stream",
-      "evidence_status": "contract_invariant",
-      "phase0_observed": false,
-      "table_group": "consumer_review",
-      "path": "cases/15-empty-replacement-stream/case.json"
+      "id": "duplicate-entity",
+      "description": "Reject duplicate (source, kind, id) within a single snapshot emission.",
+      "file": "negative/duplicate-entity.jsonl",
+      "expected_error_code": "duplicate_entity"
+    },
+    {
+      "id": "dangling-line-ref",
+      "description": "Reject delivery_groups[].lines[].line_id pointing to an absent line.",
+      "file": "negative/dangling-line-ref.jsonl",
+      "expected_error_code": "unknown_line_ref"
+    },
+    {
+      "id": "dangling-group-ref",
+      "description": "Reject delivery_group-scoped total referencing an absent delivery group.",
+      "file": "negative/dangling-group-ref.jsonl",
+      "expected_error_code": "unknown_delivery_group_ref"
+    },
+    {
+      "id": "invalid-currency",
+      "description": "Reject syntactically valid 3-letter code not in active ISO 4217.",
+      "file": "negative/invalid-currency.jsonl",
+      "expected_error_code": "unknown_currency"
+    },
+    {
+      "id": "crlf-line-ending",
+      "description": "Reject CRLF line endings on the JSON Lines wire channel.",
+      "file": "negative/crlf-line-ending.jsonl",
+      "expected_error_code": "crlf_line_ending"
+    },
+    {
+      "id": "utf8-bom",
+      "description": "Reject UTF-8 BOM prefix on the JSON Lines wire channel.",
+      "file": "negative/utf8-bom.jsonl",
+      "expected_error_code": "utf8_bom"
+    },
+    {
+      "id": "partial-final-record",
+      "description": "Reject JSON Lines snapshot stream missing trailing LF.",
+      "file": "negative/partial-final-record.jsonl",
+      "expected_error_code": "partial_final_record"
     }
   ]
 }
