@@ -34,6 +34,7 @@ from .models import (
     TotalBasis,
     TotalScope,
     TransactionStatus,
+    format_model_validation_error,
     serialize_jsonl,
 )
 from .validator import (
@@ -108,6 +109,7 @@ __all__ = [
     "compile_draft_2020_12_schema",
     "create_contract_validator",
     "decode_utf8_strict",
+    "format_model_validation_error",
     "parse_json_lines_strict",
     "parse_json_strict",
     "serialize_jsonl",

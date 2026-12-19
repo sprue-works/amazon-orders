@@ -50,28 +50,35 @@
       "expected": "l1"
     },
     {
-      "id": "shared-charge-oA-amount",
-      "description": "Confirmed oA share equals 12.00.",
+      "id": "shared-charge-order-allocations",
+      "description": "Shared charge confirms exact 12.00 USD allocation for oA and 18.00 USD allocation for oB.",
       "snapshot": "primary",
       "target": {
         "kind": "charge",
         "id": "c1"
       },
-      "path": "/data/links/orders/0/amount/amount",
+      "path": "/data/links/orders",
       "check": "equals",
-      "expected": "12.00"
-    },
-    {
-      "id": "shared-charge-oB-amount",
-      "description": "Confirmed oB share equals 18.00.",
-      "snapshot": "primary",
-      "target": {
-        "kind": "charge",
-        "id": "c1"
-      },
-      "path": "/data/links/orders/1/amount/amount",
-      "check": "equals",
-      "expected": "18.00"
+      "expected": [
+        {
+          "order_id": "oA",
+          "state": "confirmed",
+          "basis": "related_transactions",
+          "amount": {
+            "amount": "12.00",
+            "currency": "USD"
+          }
+        },
+        {
+          "order_id": "oB",
+          "state": "confirmed",
+          "basis": "related_transactions",
+          "amount": {
+            "amount": "18.00",
+            "currency": "USD"
+          }
+        }
+      ]
     },
     {
       "id": "shared-charge-lines-null",
