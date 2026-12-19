@@ -26,6 +26,49 @@
   ],
   "assertions": [
     {
+      "id": "three-delivery-groups-preserved",
+      "description": "Order preserves all three delivery groups with their exact line memberships.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "o1"
+      },
+      "path": "/data/delivery_groups",
+      "check": "equals",
+      "expected": [
+        {
+          "id": "dg1",
+          "status": "delivered",
+          "lines": [
+            {
+              "line_id": "l1",
+              "quantity": 1
+            }
+          ]
+        },
+        {
+          "id": "dg2",
+          "status": "delivered",
+          "lines": [
+            {
+              "line_id": "l2",
+              "quantity": 1
+            }
+          ]
+        },
+        {
+          "id": "dg3",
+          "status": "delivered",
+          "lines": [
+            {
+              "line_id": "l3",
+              "quantity": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
       "id": "charge-delivery-groups-null",
       "description": "Charge does not invent delivery-group allocations.",
       "snapshot": "primary",

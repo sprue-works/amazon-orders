@@ -26,16 +26,23 @@
   ],
   "assertions": [
     {
-      "id": "refund-linked-to-o-refund",
-      "description": "Completed refund links strictly to o_refund.",
+      "id": "refund-linked-only-to-o-refund",
+      "description": "Completed refund links strictly and exclusively to o_refund (never o_replace).",
       "snapshot": "primary",
       "target": {
         "kind": "refund",
         "id": "r_refund"
       },
-      "path": "/data/links/orders/0/order_id",
+      "path": "/data/links/orders",
       "check": "equals",
-      "expected": "o_refund"
+      "expected": [
+        {
+          "order_id": "o_refund",
+          "state": "confirmed",
+          "basis": "related_transactions",
+          "amount": null
+        }
+      ]
     },
     {
       "id": "refund-charges-null",

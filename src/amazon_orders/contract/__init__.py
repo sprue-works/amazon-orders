@@ -2,6 +2,7 @@
 
 from .currencies import ISO_4217_CURRENCIES
 from .models import (
+    MAX_DECIMAL_DIGITS,
     ChargeData,
     ChargeLink,
     ChargeLinks,
@@ -59,6 +60,7 @@ from .validator import (
 
 __all__ = [
     "ISO_4217_CURRENCIES",
+    "MAX_DECIMAL_DIGITS",
     "MAX_INTEGER_BITS",
     "MAX_JSON_DEPTH",
     "MAX_JSON_NODES",

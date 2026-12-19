@@ -12,7 +12,7 @@ import sys
 import tomllib
 from typing import Any
 
-from pydantic import ValidationError as PydanticValidationError
+from pydantic import Field, ValidationError as PydanticValidationError
 import pytest
 
 from amazon_orders.contract import (
@@ -24,6 +24,7 @@ from amazon_orders.contract import (
     DeliveryGroupLine,
     DeliveryGroupLink,
     LineLink,
+    MAX_DECIMAL_DIGITS,
     MAX_INTEGER_BITS,
     MAX_JSON_DEPTH,
     MAX_JSON_NODES,
@@ -52,6 +53,7 @@ from amazon_orders.contract import (
     serialize_jsonl,
     validate_record_semantics,
 )
+import amazon_orders.contract.models as models_mod
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VALIDATOR = create_contract_validator()
@@ -218,7 +220,7 @@ def test_draft_2020_12_schema_compiles_with_format_assertions() -> None:
         "data",
     }
     for removed in ("store_id", "seq", "rev", "retracted"):
-        assert removed not in compiled.orders_schema["properties"]
+        assert compiled.orders_schema["properties"][removed] is False
         assert removed not in compiled.orders_schema["required"]
 
     # Format assertions actively reject impossible dates and bad timestamps.
@@ -391,9 +393,29 @@ def test_iso_4217_currency_membership() -> None:
         assert res.errors[0].code == "unknown_currency"
 
 
-def test_null_data_or_tombstone_rejected_in_stateless_v1() -> None:
+def test_null_data_or_legacy_stateful_fields_rejected_in_stateless_v1() -> None:
     tombstone = make_order({"retracted": True}, data_overrides=None)
     assert VALIDATOR.validate_record(tombstone).ok is False
+
+    for legacy_key, legacy_val in (
+        ("store_id", "demo"),
+        ("seq", 1),
+        ("rev", 1),
+        ("retracted", False),
+        ("retracted", True),
+    ):
+        assert VALIDATOR.validate_record(make_order({legacy_key: legacy_val})).ok is False
+
+    # Unknown coverage entry must forbid provenance fields on the wire as well as in models.
+    bad_unknown_cov = make_order()
+    bad_unknown_cov["data"]["coverage"]["payments"] = {
+        "state": "unknown",
+        "observed_at": "not a date",
+        "scope": 6,
+    }
+    assert VALIDATOR.validate_record(bad_unknown_cov).ok is False
+    with pytest.raises(PydanticValidationError):
+        SnapshotRecord.model_validate(bad_unknown_cov)
 
 
 def test_charge_forbids_charges_link_and_order_total_scope_rules() -> None:
@@ -565,6 +587,7 @@ def test_pydantic_models_preserve_decimal_scale_and_forbid_floats() -> None:
 def test_pydantic_models_build_full_snapshot_set_and_validate() -> None:
     obs_dt = dt.datetime(2026, 3, 1, 12, 30, 0, tzinfo=dt.timezone.utc)
     order_rec = SnapshotRecord(
+        v=1,
         source="amazon",
         kind="order",
         id="o1",
@@ -630,6 +653,7 @@ def test_pydantic_models_build_full_snapshot_set_and_validate() -> None:
     )
 
     charge_rec = SnapshotRecord(
+        v=1,
         source="amazon",
         kind="charge",
         id="c1",
@@ -652,6 +676,7 @@ def test_pydantic_models_build_full_snapshot_set_and_validate() -> None:
     )
 
     refund_rec = SnapshotRecord(
+        v=1,
         source="amazon",
         kind="refund",
         id="r1",
@@ -694,6 +719,12 @@ def test_pydantic_models_build_full_snapshot_set_and_validate() -> None:
     assert "last4" not in r_dict["data"]["tender"]
     assert r_dict["data"]["links"]["orders"][0]["amount"] is None
 
+    # Pydantic model_dump and model_dump_json also produce schema-valid output.
+    for rec in (order_rec, charge_rec, refund_rec):
+        assert VALIDATOR.validate_record(rec.model_dump()).ok is True
+        assert VALIDATOR.validate_record(rec.model_dump(mode="json")).ok is True
+        assert VALIDATOR.validate_record(json.loads(rec.model_dump_json())).ok is True
+
     # Frozen immutability.
     with pytest.raises(PydanticValidationError):
         order_rec.id = "o2"  # type: ignore[misc]
@@ -735,6 +766,7 @@ def test_pydantic_models_enforce_strictness_and_semantic_invariants() -> None:
     # Kind/data mismatch and float inside extensions rejected.
     with pytest.raises(PydanticValidationError):
         SnapshotRecord(
+            v=1,
             source="amazon",
             kind="charge",
             id="c1",
@@ -745,6 +777,164 @@ def test_pydantic_models_enforce_strictness_and_semantic_invariants() -> None:
     with pytest.raises(PydanticValidationError):
         bad_ext = make_order({"extensions": {"amazon": {"score": 0.5}}})
         SnapshotRecord.model_validate(bad_ext)
+
+
+def test_round1_regressions_subclass_allowlist_extensions_bounds_and_privacy() -> None:
+    # N1: StrictBool is not exported from models.
+    assert "StrictBool" not in models_mod.__all__
+
+    # H1: Subclass fields (even exclude=True) never leak into public dict, model_dump, or JSONL.
+    class InternalTender(TenderHint):
+        address: str = Field(default="742 Secret St", exclude=True)
+        extra_note: str = "internal-only"
+
+    charge_rec = SnapshotRecord(
+        v=1,
+        source="amazon",
+        kind="charge",
+        id="c1",
+        source_id=None,
+        observed_at="2026-01-03T12:00:00Z",
+        data=ChargeData(
+            status="completed",
+            date=dt.date(2026, 1, 2),
+            amount=MoneyDebit(amount="-12.00", currency="USD"),
+            tender=InternalTender(type="card", network="Visa", last4="1234"),
+            view="related_transactions",
+            links=ChargeLinks(orders=None, lines=None, delivery_groups=None),
+        ),
+    )
+    for serialized in (
+        json.dumps(charge_rec.to_public_dict()),
+        json.dumps(charge_rec.model_dump()),
+        charge_rec.model_dump_json(),
+        charge_rec.to_jsonl_line(),
+    ):
+        assert "742 Secret St" not in serialized
+        assert "address" not in serialized
+        assert "internal-only" not in serialized
+        assert "extra_note" not in serialized
+
+    # M1: Cyclic and huge shared-reference extensions fail fast without hanging.
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+    with pytest.raises(PydanticValidationError):
+        SnapshotRecord.model_validate(make_order({"extensions": {"amazon": cyclic}}))
+
+    shared: Any = {"leaf": 1}
+    for _ in range(25):
+        shared = [shared, shared]
+    with pytest.raises(PydanticValidationError):
+        SnapshotRecord.model_validate(make_order({"extensions": {"amazon": {"dag": shared}}}))
+
+    # M2 / L2: Frozen snapshot extensions cannot be mutated in place.
+    rec_with_ext = SnapshotRecord.model_validate(
+        make_order({"extensions": {"amazon": {"flag": True, "tags": ["a"]}}})
+    )
+    assert rec_with_ext.extensions is not None
+    with pytest.raises(TypeError):
+        rec_with_ext.extensions["Bad Key"] = {"score": 0.5}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        rec_with_ext.extensions["amazon"]["score"] = 0.5  # type: ignore[index]
+    assert isinstance(rec_with_ext.extensions["amazon"]["tags"], tuple)
+    # Reusing already-frozen extensions on a new SnapshotRecord works cleanly.
+    reused = SnapshotRecord.model_validate({**make_order(), "extensions": rec_with_ext.extensions})
+    assert VALIDATOR.validate_record(reused.to_public_dict()).ok is True
+
+    # M4: Aggregate record depth and multi-namespace node limits fail at construction time.
+    nested_127: dict[str, Any] = {}
+    cur = nested_127
+    for _ in range(MAX_JSON_DEPTH - 2):
+        nxt: dict[str, Any] = {}
+        cur["k"] = nxt
+        cur = nxt
+    with pytest.raises(PydanticValidationError):
+        SnapshotRecord.model_validate(make_order({"extensions": {"amazon": nested_127}}))
+
+    half_nodes = (MAX_JSON_NODES // 2) + 100
+    with pytest.raises(PydanticValidationError):
+        SnapshotRecord.model_validate(
+            make_order(
+                {
+                    "extensions": {
+                        "ext.one": {"a": [1] * half_nodes},
+                        "ext.two": {"b": [1] * half_nodes},
+                    }
+                }
+            )
+        )
+
+    # Claude M1: Missing v/source_id and explicit None on omit-only fields are rejected.
+    no_v = make_order()
+    del no_v["v"]
+    with pytest.raises(PydanticValidationError):
+        SnapshotRecord.model_validate(no_v)
+
+    no_source_id = make_order()
+    del no_source_id["source_id"]
+    with pytest.raises(PydanticValidationError):
+        SnapshotRecord.model_validate(no_source_id)
+
+    for bad_null_rec in (
+        make_order({"extensions": None}),
+        make_order(data_overrides={"merchant": None}),
+    ):
+        with pytest.raises(PydanticValidationError):
+            SnapshotRecord.model_validate(bad_null_rec)
+        assert VALIDATOR.validate_record(bad_null_rec).ok is False
+
+    bad_total_null_dg = make_order()
+    bad_total_null_dg["data"]["totals"][0]["delivery_group_id"] = None
+    with pytest.raises(PydanticValidationError):
+        SnapshotRecord.model_validate(bad_total_null_dg)
+    assert VALIDATOR.validate_record(bad_total_null_dg).ok is False
+
+    # Claude L1: Pydantic error hides raw input and preserves ("data", ...) location prefix.
+    canary = "CANARY_SECRET_MERCHANT_9988"
+    bad_order = make_order(data_overrides={"merchant": {"name": canary}, "placed": "2026-02-30"})
+    with pytest.raises(PydanticValidationError) as exc_info:
+        SnapshotRecord.model_validate(bad_order)
+    assert canary not in str(exc_info.value)
+    assert any(err["loc"][:2] == ("data", "placed") for err in exc_info.value.errors())
+
+    # GPT L1: Rendered fixed-point Decimal bound (1,000 digits) round-trips cleanly.
+    max_int = Decimal(f"1E+{MAX_DECIMAL_DIGITS - 1}")
+    ok_big = MoneyMagnitude(amount=max_int, currency="USD")
+    assert MoneyMagnitude.model_validate(ok_big.to_public_dict()) == ok_big
+
+    max_frac = Decimal(f"1E-{MAX_DECIMAL_DIGITS - 1}")
+    ok_small = MoneyMagnitude(amount=max_frac, currency="USD")
+    assert MoneyMagnitude.model_validate(ok_small.to_public_dict()) == ok_small
+
+    with pytest.raises(PydanticValidationError):
+        MoneyMagnitude(amount=Decimal(f"1E+{MAX_DECIMAL_DIGITS}"), currency="USD")
+    with pytest.raises(PydanticValidationError):
+        MoneyMagnitude(amount=Decimal(f"1E-{MAX_DECIMAL_DIGITS}"), currency="USD")
+
+    # H2: Validator and CLI diagnostics never leak arbitrary IDs/keys on duplicate/mismatch errors.
+    pan = "4111-1111-1111-4242"
+    dup_entity_stream = to_jsonl([make_order({"id": pan}), make_order({"id": pan})])
+    dup_res = VALIDATOR.validate_stream(dup_entity_stream)
+    assert dup_res.ok is False and dup_res.errors[0].code == "duplicate_entity"
+    assert pan not in dup_res.errors[0].message
+    assert pan not in json.dumps(dup_res.errors[0].details)
+
+    dup_key_stream = f'{{"{pan}":1,"{pan}":2}}\n'
+    dup_key_res = VALIDATOR.validate_stream(dup_key_stream)
+    assert dup_key_res.ok is False and dup_key_res.errors[0].code == "duplicate_key"
+    assert pan not in dup_key_res.errors[0].message
+    assert pan not in json.dumps(dup_key_res.errors[0].details)
+
+    for raw_stream in (dup_entity_stream.encode("utf-8"), dup_key_stream.encode("utf-8")):
+        proc = subprocess.run(
+            [sys.executable, "-m", "amazon_orders.contract.cli", "--stream", "-"],
+            input=raw_stream,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        assert pan.encode("utf-8") not in proc.stderr
+        assert pan.encode("utf-8") not in proc.stdout
 
 
 # ---------------------------------------------------------------------------

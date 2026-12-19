@@ -352,22 +352,21 @@ class StreamValidationResult:
 
 
 class _DuplicateKeyError(ValueError):
-    def __init__(self, key: str) -> None:
-        super().__init__(f"Duplicate JSON object member {json.dumps(key)}")
-        self.key = key
+    def __init__(self) -> None:
+        super().__init__("Duplicate JSON object member")
 
 
-def _reject_constant(token: str) -> Any:
-    raise ValueError(f"Non-standard JSON constant {token!r} is not permitted")
+def _reject_constant(_token: str) -> Any:
+    raise ValueError("Non-standard JSON constant is not permitted")
 
 
 def _parse_json_float(token: str) -> Decimal:
     try:
         val = Decimal(token)
     except InvalidOperation as exc:
-        raise ValueError(f"Invalid JSON number {token!r}: {exc}") from exc
+        raise ValueError("Invalid JSON number") from exc
     if not val.is_finite():
-        raise ValueError(f"Non-finite JSON number {token!r} is not permitted")
+        raise ValueError("Non-finite JSON number is not permitted")
     return val
 
 
@@ -375,7 +374,7 @@ def _unique_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, val in pairs:
         if key in obj:
-            raise _DuplicateKeyError(key)
+            raise _DuplicateKeyError()
         obj[key] = val
     return obj
 
@@ -385,6 +384,8 @@ def _check_value_safety(
     *,
     max_depth: int = MAX_JSON_DEPTH,
     max_nodes: int = MAX_JSON_NODES,
+    reject_floats: bool = False,
+    allow_tuples: bool = False,
 ) -> ContractError | None:
     """Iteratively reject excessive depth, huge shared-ref graphs, non-JSON types/keys, surrogates, and non-finite numbers."""
     stack: list[tuple[Any, int]] = [(value, 0)]
@@ -411,16 +412,21 @@ def _check_value_safety(
                     ),
                 )
         elif isinstance(node, float):
+            if reject_floats:
+                return ContractError(
+                    code="invalid_json_value",
+                    message="Binary float values are not permitted",
+                )
             if not math.isfinite(node):
                 return ContractError(
                     code="malformed_json",
-                    message=f"Non-finite numeric value {node!r} is not permitted in JSON",
+                    message="Non-finite numeric value is not permitted in JSON",
                 )
         elif isinstance(node, Decimal):
             if not node.is_finite():
                 return ContractError(
                     code="malformed_json",
-                    message=f"Non-finite numeric value {node!r} is not permitted in JSON",
+                    message="Non-finite numeric value is not permitted in JSON",
                 )
             if _integral_decimal_exceeds_bit_limit(node):
                 return ContractError(
@@ -459,7 +465,7 @@ def _check_value_safety(
                         details={"max_nodes": max_nodes},
                     )
                 stack.append((v, container_depth))
-        elif isinstance(node, list):
+        elif isinstance(node, list) or (allow_tuples and isinstance(node, tuple)):
             container_depth = depth + 1
             if container_depth > max_depth:
                 return ContractError(
@@ -627,7 +633,6 @@ def parse_json_strict(text: str, *, include_line: bool = True) -> JsonParseResul
             error=ContractError(
                 code="duplicate_key",
                 message=str(exc),
-                details={"key": exc.key},
             ),
         )
     except RecursionError:
@@ -919,9 +924,9 @@ def _canonical_number(value: int | float | Decimal) -> str:
     return f"{prefix}{mantissa}e{exp_sign}{abs(adjusted)}"
 
 
-def _serialize_json(value: Any, *, sort_keys: bool) -> str:
+def _serialize_json(value: Any, *, sort_keys: bool, reject_floats: bool = False) -> str:
     """Iteratively serialize a validated JSON value with exact numeric representation."""
-    safety_err = _check_value_safety(value)
+    safety_err = _check_value_safety(value, reject_floats=reject_floats)
     if safety_err is not None:
         if safety_err.code == "invalid_json_value":
             raise TypeError(safety_err.message)
@@ -976,9 +981,9 @@ def canonical_json(value: Any) -> str:
     return _serialize_json(value, sort_keys=True)
 
 
-def _dump_json_compact(value: Any) -> str:
+def _dump_json_compact(value: Any, *, reject_floats: bool = False) -> str:
     """Compact single-line JSON serialization preserving insertion key order and exact Decimals."""
-    return _serialize_json(value, sort_keys=False)
+    return _serialize_json(value, sort_keys=False, reject_floats=reject_floats)
 
 
 def _is_valid_rfc3339_date(instance: str) -> bool:
@@ -1087,8 +1092,8 @@ def _collect_currency_errors(
             errors.append(
                 ContractError(
                     code="unknown_currency",
-                    message=f"Unrecognized ISO 4217 currency {json.dumps(code)} at {path}",
-                    details={"path": path, "currency": code},
+                    message=f"Unrecognized ISO 4217 currency at {path}",
+                    details={"path": path},
                 )
             )
 
@@ -1154,12 +1159,10 @@ def validate_record_semantics(
     raw_version = record.get("v")
     version = _as_exact_int(raw_version)
     if version != SUPPORTED_VERSION:
-        safe_v = _safe_error_value(raw_version)
         return (
             ContractError(
                 code="unsupported_version",
-                message=f"Unsupported contract version {safe_v!r}; expected {SUPPORTED_VERSION}",
-                details={"version": safe_v},
+                message=f"Unsupported contract version; expected {SUPPORTED_VERSION}",
             ),
         )
 
@@ -1182,27 +1185,19 @@ def validate_record_semantics(
                     errors.append(
                         ContractError(
                             code="duplicate_line_id",
-                            message=f"Duplicate line id {json.dumps(lid)} at /data/lines/{i}",
-                            details={"path": f"/data/lines/{i}/id", "id": lid},
+                            message=f"Duplicate line id at /data/lines/{i}",
+                            details={"path": f"/data/lines/{i}/id"},
                         )
                     )
                 line_ids.add(lid)
             qty = _as_exact_integral_comparable(line.get("quantity"))
             cancelled = _as_exact_integral_comparable(line.get("cancelled_quantity"))
             if qty is not None and cancelled is not None and cancelled > qty:
-                safe_cancelled = _safe_error_value(cancelled)
-                safe_qty = _safe_error_value(qty)
                 errors.append(
                     ContractError(
                         code="cancelled_exceeds_ordered",
-                        message=(
-                            f"cancelled_quantity ({safe_cancelled}) exceeds ordered quantity ({safe_qty}) "
-                            f"at /data/lines/{i}"
-                        ),
-                        details={
-                            "path": f"/data/lines/{i}/cancelled_quantity",
-                            "line_id": _safe_error_value(lid),
-                        },
+                        message=f"cancelled_quantity exceeds ordered quantity at /data/lines/{i}",
+                        details={"path": f"/data/lines/{i}/cancelled_quantity"},
                     )
                 )
 
@@ -1219,8 +1214,8 @@ def validate_record_semantics(
                     errors.append(
                         ContractError(
                             code="duplicate_delivery_group_id",
-                            message=f"Duplicate delivery_group id {json.dumps(gid)} at /data/delivery_groups/{i}",
-                            details={"path": f"/data/delivery_groups/{i}/id", "id": gid},
+                            message=f"Duplicate delivery_group id at /data/delivery_groups/{i}",
+                            details={"path": f"/data/delivery_groups/{i}/id"},
                         )
                     )
                 group_ids.add(gid)
@@ -1238,8 +1233,8 @@ def validate_record_semantics(
                     errors.append(
                         ContractError(
                             code="duplicate_planned_tender_id",
-                            message=f"Duplicate planned_tender id {json.dumps(tid)} at /data/planned_tenders/{i}",
-                            details={"path": f"/data/planned_tenders/{i}/id", "id": tid},
+                            message=f"Duplicate planned_tender id at /data/planned_tenders/{i}",
+                            details={"path": f"/data/planned_tenders/{i}/id"},
                         )
                     )
                 planned_tender_ids.add(tid)
@@ -1258,13 +1253,9 @@ def validate_record_semantics(
                             errors.append(
                                 ContractError(
                                     code="unknown_line_ref",
-                                    message=(
-                                        f"delivery_groups[{gi}].lines[{li}] references "
-                                        f"unknown line_id {json.dumps(ref_lid)}"
-                                    ),
+                                    message=f"delivery_groups[{gi}].lines[{li}] references unknown line_id",
                                     details={
                                         "path": f"/data/delivery_groups/{gi}/lines/{li}/line_id",
-                                        "line_id": ref_lid,
                                     },
                                 )
                             )
@@ -1278,28 +1269,21 @@ def validate_record_semantics(
             if "line_id" in adj:
                 adj_lid = adj["line_id"]
                 if not isinstance(adj_lid, str) or adj_lid not in line_ids:
-                    safe_lid = _safe_error_value(adj_lid)
                     errors.append(
                         ContractError(
                             code="unknown_line_ref",
-                            message=f"adjustments[{i}] references unknown line_id {safe_lid!r}",
-                            details={"path": f"/data/adjustments/{i}/line_id", "line_id": safe_lid},
+                            message=f"adjustments[{i}] references unknown line_id",
+                            details={"path": f"/data/adjustments/{i}/line_id"},
                         )
                     )
             if "delivery_group_id" in adj:
                 adj_gid = adj["delivery_group_id"]
                 if not isinstance(adj_gid, str) or adj_gid not in group_ids:
-                    safe_gid = _safe_error_value(adj_gid)
                     errors.append(
                         ContractError(
                             code="unknown_delivery_group_ref",
-                            message=(
-                                f"adjustments[{i}] references unknown delivery_group_id {safe_gid!r}"
-                            ),
-                            details={
-                                "path": f"/data/adjustments/{i}/delivery_group_id",
-                                "delivery_group_id": safe_gid,
-                            },
+                            message=f"adjustments[{i}] references unknown delivery_group_id",
+                            details={"path": f"/data/adjustments/{i}/delivery_group_id"},
                         )
                     )
 
@@ -1312,35 +1296,25 @@ def validate_record_semantics(
             if tot.get("scope") == "delivery_group":
                 tot_gid = tot.get("delivery_group_id")
                 if not isinstance(tot_gid, str) or tot_gid not in group_ids:
-                    safe_gid = _safe_error_value(tot_gid)
                     errors.append(
                         ContractError(
                             code="unknown_delivery_group_ref",
-                            message=(
-                                f"totals[{i}] references unknown delivery_group_id {safe_gid!r}"
-                            ),
-                            details={
-                                "path": f"/data/totals/{i}/delivery_group_id",
-                                "delivery_group_id": safe_gid,
-                            },
+                            message=f"totals[{i}] references unknown delivery_group_id",
+                            details={"path": f"/data/totals/{i}/delivery_group_id"},
                         )
                     )
             applied_ids = tot.get("applied_tender_ids")
             if isinstance(applied_ids, list):
                 for ti, tid in enumerate(applied_ids):
                     if not isinstance(tid, str) or tid not in planned_tender_ids:
-                        safe_tid = _safe_error_value(tid)
                         errors.append(
                             ContractError(
                                 code="unknown_planned_tender_ref",
                                 message=(
                                     f"totals[{i}].applied_tender_ids[{ti}] references "
-                                    f"unknown planned_tender id {safe_tid!r}"
+                                    "unknown planned_tender id"
                                 ),
-                                details={
-                                    "path": f"/data/totals/{i}/applied_tender_ids/{ti}",
-                                    "tender_id": safe_tid,
-                                },
+                                details={"path": f"/data/totals/{i}/applied_tender_ids/{ti}"},
                             )
                         )
 
@@ -1381,13 +1355,23 @@ def _inspect_snapshot_cross_references(
     """Return unresolved cross-record links strictly within each `source` namespace."""
     unresolved: list[dict[str, Any]] = []
     for source, source_records in by_source.items():
-        orders_by_id: dict[str, Mapping[str, Any]] = {}
+        order_ids: set[str] = set()
+        order_line_ids: dict[str, set[str]] = {}
+        order_group_ids: dict[str, set[str]] = {}
         charge_ids: set[str] = set()
 
         for rec in source_records:
             kind = rec["kind"]
             if kind == "order":
-                orders_by_id[rec["id"]] = rec["data"]
+                oid = rec["id"]
+                order_ids.add(oid)
+                data = rec["data"]
+                raw_lines = data.get("lines")
+                if isinstance(raw_lines, list):
+                    order_line_ids[oid] = {line["id"] for line in raw_lines}
+                raw_groups = data.get("delivery_groups")
+                if isinstance(raw_groups, list):
+                    order_group_ids[oid] = {grp["id"] for grp in raw_groups}
             elif kind == "charge":
                 charge_ids.add(rec["id"])
 
@@ -1400,7 +1384,7 @@ def _inspect_snapshot_cross_references(
 
             if isinstance(links.get("orders"), list):
                 for link in links["orders"]:
-                    if link["order_id"] not in orders_by_id:
+                    if link["order_id"] not in order_ids:
                         unresolved.append(
                             {
                                 "source": source,
@@ -1414,12 +1398,8 @@ def _inspect_snapshot_cross_references(
 
             if isinstance(links.get("lines"), list):
                 for link in links["lines"]:
-                    order = orders_by_id.get(link["order_id"])
-                    order_lines = order.get("lines") if order is not None else None
-                    has_line = isinstance(order_lines, list) and any(
-                        line["id"] == link["line_id"] for line in order_lines
-                    )
-                    if not has_line:
+                    target_lines = order_line_ids.get(link["order_id"])
+                    if target_lines is None or link["line_id"] not in target_lines:
                         unresolved.append(
                             {
                                 "source": source,
@@ -1434,12 +1414,8 @@ def _inspect_snapshot_cross_references(
 
             if isinstance(links.get("delivery_groups"), list):
                 for link in links["delivery_groups"]:
-                    order = orders_by_id.get(link["order_id"])
-                    order_groups = order.get("delivery_groups") if order is not None else None
-                    has_group = isinstance(order_groups, list) and any(
-                        grp["id"] == link["delivery_group_id"] for grp in order_groups
-                    )
-                    if not has_group:
+                    target_groups = order_group_ids.get(link["order_id"])
+                    if target_groups is None or link["delivery_group_id"] not in target_groups:
                         unresolved.append(
                             {
                                 "source": source,
@@ -1753,6 +1729,7 @@ class ContractValidator:
         seen: set[tuple[str, str, str]] = set()
         for err in leaf_errors:
             pointer = self._format_json_pointer(err.absolute_path)
+            safe_pointer = self._sanitize_pointer_for_message(pointer)
             is_bad_version = (
                 isinstance(instance, Mapping)
                 and "v" in instance
@@ -1761,7 +1738,7 @@ class ContractValidator:
             )
             code = "unsupported_version" if is_bad_version else "schema_validation_failed"
             msg = self._format_schema_error_message(err, pointer)
-            dedup_key = (code, pointer, msg)
+            dedup_key = (code, safe_pointer, msg)
             if dedup_key in seen:
                 continue
             seen.add(dedup_key)
@@ -1771,7 +1748,7 @@ class ContractValidator:
                     message=msg,
                     details={
                         "keyword": err.validator if err.validator is not None else "false",
-                        "instance_path": pointer,
+                        "instance_path": safe_pointer,
                         "schema_path": self._format_json_pointer(err.absolute_schema_path),
                     },
                 )
@@ -1838,11 +1815,7 @@ class ContractValidator:
             if expect_source is not None and source != expect_source:
                 err = ContractError(
                     code="source_mismatch",
-                    message=(
-                        f"Record source {json.dumps(source)} does not match "
-                        f"expected {json.dumps(expect_source)}"
-                    ),
-                    details={"actual": source, "expected": expect_source},
+                    message="Record source does not match expected source",
                 )
                 return StreamValidationResult(
                     ok=False,
@@ -1855,19 +1828,12 @@ class ContractValidator:
             entity_key = (source, kind, entity_id)
             if entity_key in seen_entities:
                 first_line = seen_entities[entity_key]
-                details: dict[str, Any] = {
-                    "source": source,
-                    "kind": kind,
-                    "id": entity_id,
-                }
+                details: dict[str, Any] = {"kind": kind}
                 if first_line is not None:
                     details["first_line"] = first_line
                 err = ContractError(
                     code="duplicate_entity",
-                    message=(
-                        f"Duplicate entity snapshot ({json.dumps(source)}, "
-                        f"{json.dumps(kind)}, {json.dumps(entity_id)}) within one emission"
-                    ),
+                    message=f"Duplicate {kind} snapshot within one emission",
                     details=details,
                 )
                 return StreamValidationResult(

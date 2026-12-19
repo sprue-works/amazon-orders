@@ -44,7 +44,7 @@ fixtures/v1/
 
 ## Negative Validation Vectors
 
-`fixtures/v1/negative/` holds 11 raw invalid JSONL files covering bad money formatting (`"$18.00"`, `"-0.00"`, float `18.0`), unsupported version (`v: 2`), duplicate `(source, kind, id)` within one emission, dangling same-snapshot `line_id` and `delivery_group_id` references, unrecognized ISO 4217 currency (`"ZZZ"`), CRLF line endings, UTF-8 BOM, and unterminated partial final records.
+`fixtures/v1/negative/` holds 13 raw invalid JSONL files covering bad money formatting (`"$18.00"`, `"-0.00"`, float `18.0`), unsupported version (`v: 2`), legacy stateful envelope fields (`store_id`/`seq`/`rev`/`retracted`), duplicate `(source, kind, id)` within one emission, duplicate JSON object keys, dangling same-snapshot `line_id` and `delivery_group_id` references, unrecognized ISO 4217 currency (`"ZZZ"`), CRLF line endings, UTF-8 BOM, and unterminated partial final records.
 
 ## Running Offline Validation
 
