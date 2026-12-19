@@ -909,7 +909,13 @@ def _canonical_number(value: int | float | Decimal) -> str:
     return f"{prefix}{mantissa}e{exp_sign}{abs(adjusted)}"
 
 
-def _serialize_json(value: Any, *, sort_keys: bool, reject_floats: bool = False) -> str:
+def _serialize_json(
+    value: Any,
+    *,
+    sort_keys: bool,
+    reject_floats: bool = False,
+    preserve_exact_ints: bool = False,
+) -> str:
     """Iteratively serialize a validated JSON value with exact numeric representation."""
     safety_err = _check_value_safety(value, reject_floats=reject_floats)
     if safety_err is not None:
@@ -928,6 +934,8 @@ def _serialize_json(value: Any, *, sort_keys: bool, reject_floats: bool = False)
             parts.append("null")
         elif isinstance(item, bool):
             parts.append("true" if item else "false")
+        elif isinstance(item, int) and preserve_exact_ints:
+            parts.append(str(item))
         elif isinstance(item, (int, float, Decimal)):
             parts.append(_canonical_number(item))
         elif isinstance(item, str):
@@ -967,8 +975,13 @@ def canonical_json(value: Any) -> str:
 
 
 def _dump_json_compact(value: Any, *, reject_floats: bool = False) -> str:
-    """Compact single-line JSON serialization preserving insertion key order and exact Decimals."""
-    return _serialize_json(value, sort_keys=False, reject_floats=reject_floats)
+    """Compact single-line JSON serialization preserving insertion key order and exact integers."""
+    return _serialize_json(
+        value,
+        sort_keys=False,
+        reject_floats=reject_floats,
+        preserve_exact_ints=True,
+    )
 
 
 def _is_valid_rfc3339_date(instance: str) -> bool:
