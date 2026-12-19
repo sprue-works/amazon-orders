@@ -316,6 +316,8 @@ def _check_model_resource_bounds(
                     f"JSON nesting depth exceeds maximum supported limit ({max_depth})"
                 )
             for field_name in node._public_field_names():
+                if not hasattr(node, field_name):
+                    continue
                 val = getattr(node, field_name)
                 if field_name in node._OMIT_IF_NONE_FIELDS and val is None:
                     continue
@@ -383,6 +385,7 @@ RecordKind = Literal["order", "charge", "refund"]
 
 # Module-private allowlist mapping each official contract model class to its public v1 fields.
 _CONTRACT_PUBLIC_FIELDS: dict[type[_ContractModel], tuple[str, ...]] = {}
+_MODELS_SEALED = False
 _KNOWN_LOCATION_KEYS: frozenset[str] = frozenset()
 
 
@@ -409,7 +412,7 @@ def _model_to_validation_dict(instance: _ContractModel) -> dict[str, Any]:
         if not hasattr(instance, k):
             continue
         val = getattr(instance, k)
-        if k in cls._OMIT_IF_NONE_FIELDS and val is None:
+        if k in cls._OMIT_IF_NONE_FIELDS and val is None and k not in fields_set:
             continue
         if k not in cls._REQUIRED_FIELDS and k not in fields_set and val is None:
             continue
@@ -441,7 +444,7 @@ class _ContractModel(BaseModel):
     @classmethod
     def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
         super().__pydantic_init_subclass__(**kwargs)
-        if cls.__module__ != __name__:
+        if _MODELS_SEALED or cls.__module__ != __name__:
             raise TypeError(f"{cls.__name__} cannot subclass sealed contract model")
         if not cls.__name__.startswith("_"):
             _CONTRACT_PUBLIC_FIELDS[cls] = tuple(cls.model_fields)
@@ -1011,9 +1014,15 @@ class SnapshotRecord(_ContractModel):
             return target_cls.model_validate(value)
         return value
 
-    @field_serializer("extensions")
-    def _serialize_extensions(self, value: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any] | None:
-        return _unfreeze_json_value(value) if value is not None else None
+    @field_serializer("extensions", mode="wrap")
+    def _serialize_extensions(
+        self,
+        value: Mapping[str, Mapping[str, Any]] | None,
+        handler: SerializerFunctionWrapHandler,
+    ) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        return handler(_unfreeze_json_value(value))
 
     @model_validator(mode="after")
     def _check_record_invariants(self) -> SnapshotRecord:
@@ -1032,6 +1041,7 @@ class SnapshotRecord(_ContractModel):
         return _dump_json_compact(self.to_public_dict(), reject_floats=True)
 
 
+_MODELS_SEALED = True
 _KNOWN_LOCATION_KEYS = frozenset(
     field_name for fields in _CONTRACT_PUBLIC_FIELDS.values() for field_name in fields
 )

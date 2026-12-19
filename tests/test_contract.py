@@ -1028,6 +1028,59 @@ def test_round1_and_round2_regressions_sealed_models_privacy_bounds_and_serializ
         assert pan.encode("utf-8") not in proc.stdout
 
 
+def test_round3_regressions_nested_extension_filters_large_ints_and_partial_construct() -> None:
+    # GPT R3 M1: Nested extension include/exclude filters are honored by model_dump & model_dump_json.
+    rec = SnapshotRecord.model_validate(
+        make_order({"extensions": {"foo": {"secret": "CANARY", "b": 2}}})
+    )
+    dumped_excl = rec.model_dump(exclude={"extensions": {"foo": {"secret"}}})
+    assert dumped_excl["extensions"] == {"foo": {"b": 2}}
+    json_incl = json.loads(rec.model_dump_json(include={"extensions": {"foo": {"b"}}}))
+    assert json_incl == {"extensions": {"foo": {"b": 2}}}
+
+    # GPT R3 M2: Large extension integers (> 10**20) stay exact integers in to_jsonl_line() and round-trip.
+    big_int = 10**21 + 1
+    rec_big = SnapshotRecord.model_validate(
+        make_order({"extensions": {"amazon": {"counter": big_int}}})
+    )
+    line = rec_big.to_jsonl_line()
+    assert str(big_int) in line
+    assert "e+" not in line
+    assert SnapshotRecord.model_validate_json(line) == rec_big
+
+    # GPT R3 L1 / Claude R3 L2: Partial model_construct raises ValidationError (never AttributeError).
+    partial_money = MoneyDebit.model_construct(amount=Decimal("-1.00"))
+    with pytest.raises(PydanticValidationError):
+        SnapshotRecord.model_validate(
+            {
+                **make_charge(),
+                "data": {**make_charge()["data"], "amount": partial_money},
+            }
+        )
+
+    # GPT R3 L2: Explicit null on omit-only field via model_construct is rejected on nested revalidation.
+    null_last4_tender = TenderHint.model_construct(
+        _fields_set={"type", "last4"},
+        type="card",
+        last4=None,
+    )
+    with pytest.raises(PydanticValidationError):
+        SnapshotRecord.model_validate(
+            {
+                **make_charge(),
+                "data": {**make_charge()["data"], "tender": null_last4_tender},
+            }
+        )
+
+    # Claude R3 N2: Seal cannot be bypassed even by spoofing __module__.
+    with pytest.raises(TypeError, match="cannot subclass sealed contract model"):
+        type(
+            "SpoofedTender",
+            (TenderHint,),
+            {"__module__": "amazon_orders.contract.models"},
+        )
+
+
 # ---------------------------------------------------------------------------
 # 6. CLI (file mode, schema-only mode, stdin '-', and error handling)
 # ---------------------------------------------------------------------------
