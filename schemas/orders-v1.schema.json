@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Orders v1 — one JSON Lines record",
-  "description": "Retailer-neutral v1 JSON Lines record representing a full snapshot or tombstone of an order, charge, or refund.",
+  "title": "Orders v1 — one JSON Lines snapshot record",
+  "description": "Retailer-neutral v1 JSON Lines record representing a current snapshot of an order, charge, or refund.",
   "type": "object",
   "properties": {
     "v": {
@@ -11,26 +11,12 @@
       "type": "string",
       "pattern": "^[a-z][a-z0-9_-]*(?:\\.[a-z0-9_-]+)*$"
     },
-    "store_id": {
-      "type": "string",
-      "minLength": 1
-    },
-    "seq": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 9007199254740991
-    },
     "kind": {
       "enum": ["order", "charge", "refund"]
     },
     "id": {
       "type": "string",
       "minLength": 1
-    },
-    "rev": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 9007199254740991
     },
     "source_id": {
       "anyOf": [
@@ -44,9 +30,10 @@
       "pattern": "Z$"
     },
     "data": {},
-    "retracted": {
-      "type": "boolean"
-    },
+    "store_id": { "not": {} },
+    "seq": { "not": {} },
+    "rev": { "not": {} },
+    "retracted": { "not": {} },
     "extensions": {
       "type": "object",
       "propertyNames": {
@@ -61,11 +48,8 @@
   "required": [
     "v",
     "source",
-    "store_id",
-    "seq",
     "kind",
     "id",
-    "rev",
     "source_id",
     "observed_at",
     "data"
@@ -74,16 +58,7 @@
     {
       "type": "object",
       "properties": {
-        "retracted": { "const": true },
-        "data": { "type": "null" }
-      },
-      "required": ["retracted", "data"]
-    },
-    {
-      "type": "object",
-      "properties": {
         "kind": { "const": "order" },
-        "retracted": { "const": false },
         "data": { "$ref": "#/$defs/order" }
       },
       "required": ["kind", "data"]
@@ -92,7 +67,6 @@
       "type": "object",
       "properties": {
         "kind": { "const": "charge" },
-        "retracted": { "const": false },
         "data": { "$ref": "#/$defs/charge" }
       },
       "required": ["kind", "data"]
@@ -101,7 +75,6 @@
       "type": "object",
       "properties": {
         "kind": { "const": "refund" },
-        "retracted": { "const": false },
         "data": { "$ref": "#/$defs/refund" }
       },
       "required": ["kind", "data"]
@@ -173,7 +146,10 @@
         {
           "type": "object",
           "properties": {
-            "state": { "const": "unknown" }
+            "state": { "const": "unknown" },
+            "scope": { "not": {} },
+            "view": { "not": {} },
+            "observed_at": { "not": {} }
           },
           "required": ["state"]
         },
@@ -302,7 +278,7 @@
           "type": "object",
           "properties": {
             "scope": { "const": "order" },
-            "delivery_group_id": false
+            "delivery_group_id": { "not": {} }
           },
           "required": ["scope"]
         },
@@ -609,7 +585,7 @@
                 { "type": "null" }
               ]
             },
-            "charges": false
+            "charges": { "not": {} }
           },
           "required": ["orders", "lines", "delivery_groups"]
         }

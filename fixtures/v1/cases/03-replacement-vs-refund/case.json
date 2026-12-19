@@ -7,234 +7,87 @@
   "evidence_status": "observed_pattern",
   "phase0_observed": true,
   "synthetic_only": true,
-  "table_group": "observed_pattern",
-  "description": "Distinguishes a replacement showing a return/refund status link without any visible credit from an issued refund with a separate completed positive credit alongside the original debit. Both the original debit and the completed credit survive replay.",
+  "description": "Replacement order has no refund credit; refunded order has a separate positive refund record linked only to o_refund.",
   "hypothesis_notes": null,
-  "observations": [
-    {
-      "observation_id": "obs-03-replace-order",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-03",
-      "view": "order_details",
-      "observed_at": "2026-01-20T10:00:00Z",
-      "scope": "o_replace",
-      "completeness": "complete",
-      "kind": "order_snapshot",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        1
-      ],
-      "notes": "Replacement order snapshot.",
-      "payload": {
-        "order_ref": "111-0000003-0000001",
-        "grand_total": "35.00"
-      }
-    },
-    {
-      "observation_id": "obs-03-replace-charge",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-03",
-      "view": "related_transactions",
-      "observed_at": "2026-01-21T10:00:00Z",
-      "scope": "o_replace",
-      "completeness": "complete",
-      "kind": "payment_events",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        2
-      ],
-      "notes": "Original completed debit on replacement order.",
-      "payload": {
-        "order_ref": "111-0000003-0000001",
-        "amount": "-35.00"
-      }
-    },
-    {
-      "observation_id": "obs-03-replace-status-link",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-03",
-      "view": "returns_refunds",
-      "observed_at": "2026-01-23T15:00:00Z",
-      "scope": "o_replace",
-      "completeness": "partial",
-      "kind": "return_status",
-      "expected_effect": "noop",
-      "produces_seqs": [],
-      "notes": "Replacement exposes a refund-status link with no visible credit row; must emit no refund.",
-      "payload": {
-        "order_ref": "111-0000003-0000001",
-        "has_refund_status_link": true,
-        "resolution": "replacement",
-        "visible_credit_rows": []
-      }
-    },
-    {
-      "observation_id": "obs-03-refund-order",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-03",
-      "view": "order_details",
-      "observed_at": "2026-01-22T11:00:00Z",
-      "scope": "o_refund",
-      "completeness": "complete",
-      "kind": "order_snapshot",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        3
-      ],
-      "notes": "Refunded order with both Grand Total and Refund Total displayed.",
-      "payload": {
-        "order_ref": "111-0000003-0000002",
-        "grand_total": "48.00",
-        "refund_total": "48.00"
-      }
-    },
-    {
-      "observation_id": "obs-03-refund-charge",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-03",
-      "view": "related_transactions",
-      "observed_at": "2026-01-23T11:00:00Z",
-      "scope": "o_refund",
-      "completeness": "complete",
-      "kind": "payment_events",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        4
-      ],
-      "notes": "Original completed debit on refunded order.",
-      "payload": {
-        "order_ref": "111-0000003-0000002",
-        "amount": "-48.00"
-      }
-    },
-    {
-      "observation_id": "obs-03-refund-credit",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-03",
-      "view": "related_transactions",
-      "observed_at": "2026-01-29T16:00:00Z",
-      "scope": "o_refund",
-      "completeness": "complete",
-      "kind": "payment_events",
-      "expected_effect": "emit",
-      "produces_seqs": [
-        5
-      ],
-      "notes": "Separate completed positive credit row alongside original debit.",
-      "payload": {
-        "order_ref": "111-0000003-0000002",
-        "amount": "48.00"
-      }
-    },
-    {
-      "observation_id": "obs-03-replay",
-      "stream": "primary",
-      "source": "amazon",
-      "store_id": "fix-03",
-      "view": "related_transactions",
-      "observed_at": "2026-01-30T09:00:00Z",
-      "scope": "o_refund",
-      "completeness": "complete",
-      "kind": "payment_events",
-      "expected_effect": "noop",
-      "produces_seqs": [],
-      "notes": "Replaying the completed debit and credit produces no duplicate emission.",
-      "payload": {
-        "replayed_order_ref": "111-0000003-0000002",
-        "amounts": [
-          "-48.00",
-          "48.00"
-        ]
-      }
-    }
-  ],
-  "streams": [
+  "snapshots": [
     {
       "name": "primary",
       "source": "amazon",
-      "store_id": "fix-03",
-      "stream_file": "expected-stream.jsonl",
-      "stream_info_file": "expected-stream-info.json",
-      "expected_applied": 5,
-      "expected_noops": 0,
-      "expected_unresolved_references": []
+      "file": "snapshots.jsonl",
+      "expected_record_count": 5,
+      "expected_counts_by_kind": {
+        "order": 2,
+        "charge": 2,
+        "refund": 1
+      },
+      "expected_unresolved_references": [],
+      "byte_identical_to": null
     }
   ],
-  "expected_snapshots_file": "expected-snapshots.json",
-  "assertions": {
-    "must_stay_unknown": [
-      {
-        "id": "only-one-refund-emitted",
-        "description": "Replacement status link emits no refund; only the separate completed credit r_refund exists.",
-        "stream": "primary",
-        "check": "entity_count",
+  "assertions": [
+    {
+      "id": "refund-linked-only-to-o-refund",
+      "description": "Completed refund links strictly and exclusively to o_refund (never o_replace).",
+      "snapshot": "primary",
+      "target": {
         "kind": "refund",
-        "expected_active": 1,
-        "expected_retracted": 0
+        "id": "r_refund"
       },
-      {
-        "id": "both-original-debits-preserved",
-        "description": "Original debits for both o_replace and o_refund survive alongside r_refund.",
-        "stream": "primary",
-        "check": "entity_count",
-        "kind": "charge",
-        "expected_active": 2,
-        "expected_retracted": 0
+      "path": "/data/links/orders",
+      "check": "equals",
+      "expected": [
+        {
+          "order_id": "o_refund",
+          "state": "confirmed",
+          "basis": "related_transactions",
+          "amount": null
+        }
+      ]
+    },
+    {
+      "id": "refund-charges-null",
+      "description": "Parent charge link stays null when unobserved.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "refund",
+        "id": "r_refund"
       },
-      {
-        "id": "refund-not-linked-to-replacement",
-        "description": "r_refund is never linked to o_replace.",
-        "stream": "primary",
-        "check": "no_link_to",
-        "target": {
-          "kind": "refund",
-          "id": "r_refund"
-        },
-        "link_section": "orders",
-        "target_field": "order_id",
-        "target_value": "o_replace"
+      "path": "/data/links/charges",
+      "check": "is_null"
+    },
+    {
+      "id": "refund-lines-null",
+      "description": "Line links stay null when unobserved.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "refund",
+        "id": "r_refund"
       },
-      {
-        "id": "refund-parent-charge-unknown",
-        "description": "Parent charge link stays null when related_transactions links only to the order.",
-        "stream": "primary",
-        "check": "field_is_null",
-        "target": {
-          "kind": "refund",
-          "id": "r_refund"
-        },
-        "path": "/data/links/charges"
+      "path": "/data/links/lines",
+      "check": "is_null"
+    },
+    {
+      "id": "refund-delivery-groups-null",
+      "description": "Delivery-group links stay null so refund cannot associate with replacement shipments.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "refund",
+        "id": "r_refund"
       },
-      {
-        "id": "refund-lines-null",
-        "description": "Line-level refund allocation stays null when not explicitly observed.",
-        "stream": "primary",
-        "check": "field_is_null",
-        "target": {
-          "kind": "refund",
-          "id": "r_refund"
-        },
-        "path": "/data/links/lines"
-      }
-    ],
-    "sequence_and_replay_checks": [
-      {
-        "id": "replay-debit-and-credit",
-        "description": "Replaying original debit and completed credit is a no-op and preserves both.",
-        "stream": "primary",
-        "check": "exact_replay_noop",
-        "seqs": [
-          4,
-          5
-        ],
-        "permute_keys": true
-      }
-    ]
-  }
+      "path": "/data/links/delivery_groups",
+      "check": "is_null"
+    },
+    {
+      "id": "refund-total-basis",
+      "description": "Refund total uses explicit refund_total basis.",
+      "snapshot": "primary",
+      "target": {
+        "kind": "order",
+        "id": "o_refund"
+      },
+      "path": "/data/totals/1/basis",
+      "check": "equals",
+      "expected": "refund_total"
+    }
+  ]
 }

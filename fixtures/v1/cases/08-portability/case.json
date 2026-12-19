@@ -1,0 +1,76 @@
+{
+  "suite_version": 1,
+  "contract_version": 1,
+  "number": 8,
+  "id": "08-portability",
+  "title": "Cross-source portability and isolation",
+  "evidence_status": "contract_invariant",
+  "phase0_observed": false,
+  "synthetic_only": true,
+  "description": "Two sources sharing entity IDs (o1, c1, r1): amazon (byte-identical to examples/reference-stream.jsonl) and receipts (leading-zero GTIN, no extensions).",
+  "hypothesis_notes": null,
+  "snapshots": [
+    {
+      "name": "amazon_reference",
+      "source": "amazon",
+      "file": "snapshots-amazon.jsonl",
+      "expected_record_count": 3,
+      "expected_counts_by_kind": {
+        "order": 1,
+        "charge": 1,
+        "refund": 1
+      },
+      "expected_unresolved_references": [],
+      "byte_identical_to": "examples/reference-stream.jsonl"
+    },
+    {
+      "name": "receipts_colliding",
+      "source": "receipts",
+      "file": "snapshots-receipts.jsonl",
+      "expected_record_count": 3,
+      "expected_counts_by_kind": {
+        "order": 1,
+        "charge": 1,
+        "refund": 1
+      },
+      "expected_unresolved_references": [],
+      "byte_identical_to": null
+    }
+  ],
+  "assertions": [
+    {
+      "id": "receipts-gtin-leading-zero",
+      "description": "Leading zeros in GTIN string value are preserved.",
+      "snapshot": "receipts_colliding",
+      "target": {
+        "kind": "order",
+        "id": "o1"
+      },
+      "path": "/data/lines/0/product_ids/0/value",
+      "check": "equals",
+      "expected": "00012345678905"
+    },
+    {
+      "id": "receipts-no-extensions",
+      "description": "Non-Amazon source omits extensions cleanly.",
+      "snapshot": "receipts_colliding",
+      "target": {
+        "kind": "order",
+        "id": "o1"
+      },
+      "path": "/extensions",
+      "check": "is_absent"
+    },
+    {
+      "id": "receipts-refund-charges-null",
+      "description": "Refund charge link stays null.",
+      "snapshot": "receipts_colliding",
+      "target": {
+        "kind": "refund",
+        "id": "r1"
+      },
+      "path": "/data/links/charges",
+      "check": "is_null"
+    }
+  ]
+}
