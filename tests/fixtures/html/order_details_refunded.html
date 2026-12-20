@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Order Details - Refunded</title>
+</head>
+<body>
+  <main id="orderDetails" class="order-details">
+    <h1>Order Details</h1>
+    <div class="order-header">
+      <span class="order-date">Ordered on January 22, 2026</span>
+      <span class="order-id">Order # 111-0000003-0000002</span>
+      <span class="order-status">Refunded</span>
+      <span class="merchant-name">Sold by: Example Marketplace</span>
+    </div>
+
+    <div class="order-actions">
+      <a href="/spr/returns/status">View return/refund status</a>
+    </div>
+
+    <div id="od-subtotals" class="order-summary">
+      <div class="summary-row"><span class="summary-label">Item(s) Subtotal:</span><span class="summary-value">$48.00</span></div>
+      <div class="summary-row"><span class="summary-label">Grand Total:</span><span class="summary-value">$48.00</span></div>
+      <div class="summary-row"><span class="summary-label">Refund Total:</span><span class="summary-value">$48.00</span></div>
+    </div>
+
+    <section class="shipment">
+      <h2 class="shipment-status">Returned</h2>
+      <div class="order-item">
+        <a class="item-title" href="/dp/B000FIX03B">Portable Bluetooth Speaker</a>
+        <span class="item-qty">Qty: 1</span>
+        <span class="unit-price">$48.00</span>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
