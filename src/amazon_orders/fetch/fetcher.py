@@ -59,10 +59,8 @@ _NEXT_WIDGET_NAME_RE = re.compile(r"nextpage(?:navigationevent)?|next_page", re.
 _YEAR_FILTER_RE = re.compile(r"\Ayear-((?:19|20)\d{2})\Z", re.IGNORECASE | re.ASCII)
 _MONTHS_FILTER_RE = re.compile(r"\Amonths-([1-9]\d{0,2})\Z", re.IGNORECASE | re.ASCII)
 _DAYS_FILTER_RE = re.compile(r"\Alast([1-9]\d{0,2})\Z", re.IGNORECASE | re.ASCII)
-_ROLLING_TEXT_MARKER_RE = re.compile(
-    r"\b(?:past|last)\s+(?:3\s+months|30\s+days)\b",
-    re.IGNORECASE,
-)
+_ROLLING_30_DAYS_RE = re.compile(r"\b(?:past|last)\s+30\s+days\b", re.IGNORECASE)
+_ROLLING_3_MONTHS_RE = re.compile(r"\b(?:past|last)\s+3\s+months\b", re.IGNORECASE)
 
 _EXPECTED_VIEWS_BY_KIND: dict[AmazonLinkKind, frozenset[PageView]] = {
     "order_history": frozenset({"order_history"}),
@@ -93,7 +91,7 @@ class _TimeFilterInfo:
     present: bool
     selected: str | None
     available_years: tuple[int, ...]
-    rolling_text_only: bool
+    rolling_text_filter: str | None
 
 
 def _norm_text(text: str) -> str:
@@ -311,9 +309,12 @@ def _find_next_page(
         if _is_inside_excluded_region(anchor):
             continue
         text = _norm_text(anchor.get_text(" ", strip=True))
-        if _NEXT_EXPLICIT_TEXT_RE.fullmatch(text):
+        aria = _norm_text(str(anchor.get("aria-label", "")))
+        if _NEXT_EXPLICIT_TEXT_RE.fullmatch(text) or (aria and _NEXT_EXPLICIT_TEXT_RE.fullmatch(aria)):
             candidate_anchors.append(anchor)
-        elif _NEXT_SHORT_TEXT_RE.fullmatch(text) and _is_inside_pagination_region(anchor):
+        elif (
+            _NEXT_SHORT_TEXT_RE.fullmatch(text) or (aria and _NEXT_SHORT_TEXT_RE.fullmatch(aria))
+        ) and _is_inside_pagination_region(anchor):
             candidate_anchors.append(anchor)
 
     seen_ids: set[int] = set()
@@ -368,8 +369,9 @@ def _find_next_page(
             continue
         if _NEXT_EXPLICIT_TEXT_RE.fullmatch(label):
             return _NextPageOutcome(url=None, unsupported=True)
-        if _NEXT_SHORT_TEXT_RE.fullmatch(label) and _is_inside_pagination_region(ctrl):
-            return _NextPageOutcome(url=None, unsupported=True)
+        if _NEXT_SHORT_TEXT_RE.fullmatch(label):
+            if ctrl.name == "button" or _is_inside_pagination_region(ctrl):
+                return _NextPageOutcome(url=None, unsupported=True)
 
     return _NextPageOutcome(url=None, unsupported=False)
 
@@ -408,17 +410,21 @@ def _inspect_time_filter(soup: BeautifulSoup) -> _TimeFilterInfo:
             present=True,
             selected=selected_val,
             available_years=tuple(years),
-            rolling_text_only=False,
+            rolling_text_filter=None,
         )
 
     # No <select> found: check visible text for rolling-window restriction markers
     visible_text = _norm_text(soup.get_text(" ", strip=True))
-    rolling_only = _ROLLING_TEXT_MARKER_RE.search(visible_text) is not None
+    rolling_text_filter: str | None = None
+    if _ROLLING_30_DAYS_RE.search(visible_text) is not None:
+        rolling_text_filter = "last30"
+    elif _ROLLING_3_MONTHS_RE.search(visible_text) is not None:
+        rolling_text_filter = "months-3"
     return _TimeFilterInfo(
         present=False,
         selected=None,
         available_years=(),
-        rolling_text_only=rolling_only,
+        rolling_text_filter=rolling_text_filter,
     )
 
 
@@ -616,7 +622,7 @@ class _FetchSession:
             return
         if parsed.view == "related_transactions":
             url_oids = extract_query_order_ids(final_url)
-            if url_oids and expected_order_id not in url_oids:
+            if url_oids and not all(oid == expected_order_id for oid in url_oids):
                 raise BrowserFetchError(
                     "order_mismatch",
                     "Fetched related transactions page redirected to a different order ID.",
@@ -927,9 +933,9 @@ class BrowserPageFetcher:
                 total_pages_counter[0] += 1
                 link_soup = _parse_link_soup(hist_doc.html)
 
-            if is_first_page and expected_time_filter is not None:
-                # Verify Amazon honored the requested `timeFilter=year-YYYY` and did not redirect
-                # back to the initial rolling view or a different filter.
+            if expected_time_filter is not None:
+                # Verify EVERY page in an expanded `timeFilter=year-YYYY` stream honored the
+                # requested year and did not redirect back to a rolling view or different filter.
                 if disallowed_redirect_url is not None and final_hist_url == disallowed_redirect_url:
                     raise BrowserFetchError(
                         "incomplete_history_window",
@@ -944,6 +950,12 @@ class BrowserPageFetcher:
                         source_label=hist_doc.source_label,
                     ) from None
                 tf_state = _inspect_time_filter(link_soup)
+                if tf_state.rolling_text_filter is not None:
+                    raise BrowserFetchError(
+                        "incomplete_history_window",
+                        "Order history year page fell back to a rolling time window.",
+                        source_label=hist_doc.source_label,
+                    ) from None
                 if tf_state.present and (
                     tf_state.selected is None
                     or tf_state.selected.lower() != expected_time_filter.lower()
@@ -1050,9 +1062,9 @@ class BrowserPageFetcher:
         first_soup = _parse_link_soup(first_doc.html)
         tf = _inspect_time_filter(first_soup)
 
-        if tf.rolling_text_only:
+        if tf.rolling_text_filter is not None:
             if not _rolling_filter_covers_window(
-                "months-3",
+                tf.rolling_text_filter,
                 observed_at=first_doc.observed_at,
                 since=since_val,
             ):

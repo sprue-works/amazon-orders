@@ -1882,3 +1882,127 @@ def test_r2_cdp_version_overall_deadline_and_malformed_close_acknowledgements() 
                     t.fetch_url(u_ok)
             assert ack_exc.value.code == expected_code
             assert srv_bad_ack.server_errors == []
+
+
+# ---------------------------------------------------------------------------
+# 7. Round 3 Cross-Model Review Polish Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_r3_year_subpage_redirect_text_30d_aria_next_standalone_btn_dup_oid_and_partial_send() -> None:
+    """Verify all 5 Round 3 findings (GPT + Claude partial-write timeout)."""
+    u_hist = "https://www.amazon.com/your-orders/orders"
+    u_y2025 = "https://www.amazon.com/your-orders/orders?timeFilter=year-2025"
+    u_y2025_p2 = "https://www.amazon.com/your-orders/orders?timeFilter=year-2025&startIndex=10"
+
+    # 1. Subsequent page of expanded year stream redirecting to rolling view fails closed
+    hist_m3 = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <select name="timeFilter"><option value="months-3" selected>past 3 months</option><option value="year-2025">2025</option></select>
+      <p>0 orders</p>
+    </main></body></html>"""
+    hist_2025_p1 = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <select name="timeFilter"><option value="months-3">past 3 months</option><option value="year-2025" selected>2025</option></select>
+      <p>0 orders</p>
+      <a rel="next" href="/your-orders/orders?timeFilter=year-2025&amp;startIndex=10">Next</a>
+    </main></body></html>"""
+    t_sub = MockBrowserTransport(
+        {
+            u_hist: FetchedPage(url=u_hist, html=hist_m3, observed_at=OBS_T1),
+            u_y2025: FetchedPage(url=u_y2025, html=hist_2025_p1, observed_at=OBS_T1),
+            u_y2025_p2: FetchedPage(url=u_hist, html=hist_m3, observed_at=OBS_T1),
+        }
+    )
+    with BrowserPageFetcher(t_sub) as fetcher:
+        with pytest.raises(BrowserFetchError) as sub_exc:
+            fetcher.fetch_list_pages(since=_dt.date(2025, 1, 1), before=_dt.date(2026, 1, 1))
+    assert sub_exc.value.code == "incomplete_history_window"
+
+    # 2. Text-only "last 30 days" window rejects a 59-day query (OBS_T1 is 2026-03-15 -> 59 days earlier is 2026-01-15)
+    hist_30d = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history"><p>0 orders placed in last 30 days</p></main></body></html>"""
+    t_30d = MockBrowserTransport({u_hist: FetchedPage(url=u_hist, html=hist_30d, observed_at=OBS_T1)})
+    with BrowserPageFetcher(t_30d) as fetcher:
+        with pytest.raises(BrowserFetchError) as d30_exc:
+            fetcher.fetch_list_pages(since=_dt.date(2026, 1, 15))
+    assert d30_exc.value.code == "incomplete_history_window"
+
+    # 3. Icon-only `<a aria-label="Next page" href="?page=2">→</a>` IS followed; standalone `<button>Next</button>` fails closed
+    u_p2 = "https://www.amazon.com/your-orders/orders?page=2"
+    hist_aria = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history"><p>0 orders</p>
+      <nav aria-label="pagination"><a aria-label="Next page" href="?page=2">→</a></nav>
+    </main></body></html>"""
+    hist_done = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history"><p>0 orders</p></main></body></html>"""
+    t_aria = MockBrowserTransport(
+        {
+            u_hist: FetchedPage(url=u_hist, html=hist_aria, observed_at=OBS_T1),
+            u_p2: FetchedPage(url=u_p2, html=hist_done, observed_at=OBS_T1),
+        }
+    )
+    with BrowserPageFetcher(t_aria) as fetcher:
+        fetcher.fetch_list_pages()
+    assert t_aria.visited_urls == [u_hist, u_p2]
+
+    hist_btn_next = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history"><p>0 orders</p><button>Next</button></main></body></html>"""
+    t_btn = MockBrowserTransport({u_hist: FetchedPage(url=u_hist, html=hist_btn_next, observed_at=OBS_T1)})
+    with BrowserPageFetcher(t_btn) as fetcher:
+        with pytest.raises(BrowserFetchError) as btn_exc:
+            fetcher.fetch_list_pages()
+    assert btn_exc.value.code == "unsupported_pagination"
+
+    # 4. Conflicting duplicate orderId query params on final tx URL fail closed
+    u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
+    u_tx_scoped = "https://www.amazon.com/cpe/yourpayments/transactions?orderId=111-0000001-0000001"
+    det_scoped = _fixture_html("order_details_standard.html").replace(
+        "</main>",
+        '<a href="/cpe/yourpayments/transactions?orderId=111-0000001-0000001">TX</a></main>',
+    )
+    t_dup_oid = MockBrowserTransport(
+        {
+            u_det: FetchedPage(url=u_det, html=det_scoped, observed_at=OBS_T1),
+            u_tx_scoped: FetchedPage(
+                url="https://www.amazon.com/cpe/yourpayments/transactions?orderId=111-0000001-0000001&orderId=111-0000002-0000002",
+                html=_fixture_html("related_transactions_multi_group.html"),
+                observed_at=OBS_T1,
+            ),
+        }
+    )
+    with BrowserPageFetcher(t_dup_oid) as fetcher:
+        with pytest.raises(BrowserFetchError) as dup_exc:
+            fetcher.fetch_order_pages("111-0000001-0000001")
+    assert dup_exc.value.code == "order_mismatch"
+
+    # 5. Deadline expiring between partial WebSocket writes closes socket cleanly
+    import time
+    from amazon_orders.fetch.cdp import _LoopbackWebSocket
+
+    class _PartialWriteSocket:
+        def __init__(self) -> None:
+            self.closed = False
+            self.calls = 0
+
+        def settimeout(self, _t: float) -> None:
+            return None
+
+        def send(self, _data: memoryview) -> int:
+            self.calls += 1
+            time.sleep(0.05)
+            return 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    ws = object.__new__(_LoopbackWebSocket)
+    ws._sock = _PartialWriteSocket()  # type: ignore[assignment]
+    ws._buf = bytearray()
+    ws._closed = False
+    ws._in_frame = False
+    with pytest.raises(BrowserFetchError) as send_exc:
+        ws._send_all(b"abcdef", deadline=time.monotonic() + 0.03)
+    assert send_exc.value.code == "browser_timeout"
+    assert ws.closed is True
+    assert ws._sock.closed is True  # type: ignore[attr-defined]

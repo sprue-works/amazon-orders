@@ -503,9 +503,13 @@ class _LoopbackWebSocket:
         view = memoryview(data)
         sent = 0
         while sent < len(view):
-            self._set_remaining_timeout(deadline)
             try:
+                self._set_remaining_timeout(deadline)
                 n = self._sock.send(view[sent:])
+            except BrowserFetchError:
+                if sent > 0:
+                    self._mark_closed()
+                raise
             except TimeoutError:
                 if sent > 0:
                     self._mark_closed()
