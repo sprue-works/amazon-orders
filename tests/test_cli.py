@@ -209,12 +209,16 @@ def test_query_date_and_order_id_validation_redacted() -> None:
     for bad_oid in (
         "",
         "   ",
+        "\u00a0",
         "111\x00222",
         "111\n222",
         "111-0000001-0000001\n",
         "111-0000001-0000001\r",
         "\t111-0000001-0000001",
         "111\x7f222",
+        "111\u0085222",
+        "111\u2028222",
+        "111\u202e222",
         "\ud800",
         123,
     ):  # type: ignore[arg-type]
@@ -739,6 +743,8 @@ def test_cli_get_from_multiple_paths_env_var_and_validator_pipeline(tmp_path: Pa
         ["get"],
         ["get", "111-0000001-0000001"],
         ["get", "   ", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+        ["get", "\u00a0", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+        ["get", "111\u0085222", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
         ["get", "111-0000001-0000001\n", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
         ["get", "\t111-0000001-0000001", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
         ["get", "111-0000001-0000001", "--from"],
@@ -1249,6 +1255,7 @@ def test_r1_xml_prolog_warnings_never_leak_to_stderr(tmp_path: Path) -> None:
 
 
 def test_r1_directories_only_enforced_at_open_time_against_dir_to_file_swap(
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     with pytest.raises(PageSourceError) as cfg_exc:
@@ -1259,13 +1266,87 @@ def test_r1_directories_only_enforced_at_open_time_against_dir_to_file_swap(
     target.mkdir()
     src = LocalHtmlSource(target, directories_only=True, observed_at=OBS_T1)
 
-    # Swap the directory to a regular .html file AFTER LocalHtmlSource construction
+    # 1. Swap the directory to a regular .html file before fetch_pages()
     target.rmdir()
     shutil.copy2(FIXTURES_DIR / "order_details_standard.html", target)
 
     with pytest.raises(PageSourceError) as exc_info:
         src.fetch_pages()
     assert exc_info.value.code == "not_directory"
+
+    # 2. Simulate the exact lstat -> os.open race window: lstat reports a directory,
+    #    then kernel O_DIRECTORY open encounters the regular file and fails with ENOTDIR.
+    dir_stat = os.lstat(tmp_path)
+    monkeypatch.setattr("amazon_orders.sources._lstat_safe", lambda _p, *, source_label: dir_stat)
+    with pytest.raises(PageSourceError) as race_exc:
+        src.fetch_pages()
+    assert race_exc.value.code == "not_directory"
+
+
+def test_r2_nonblocking_stdout_and_short_writes_handled_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # 1. Partial writes on stdout.buffer loop until the full payload is written
+    import amazon_orders.cli as cli_mod
+
+    written_chunks: list[bytes] = []
+
+    class _ShortWriteBuffer:
+        def write(self, data: memoryview | bytes) -> int:
+            chunk = bytes(data[:17])
+            written_chunks.append(chunk)
+            return len(chunk)
+
+        def flush(self) -> None:
+            return None
+
+    class _FakeStdout:
+        buffer = _ShortWriteBuffer()
+
+    records = list_snapshots(
+        LocalHtmlSource(FIXTURES_DIR / "order_details_digital.html", observed_at=OBS_T1)
+    )
+    expected_bytes = serialize_jsonl(records).encode("utf-8")
+    monkeypatch.setattr(cli_mod.sys, "stdout", _FakeStdout())
+    cli_mod._write_stdout_jsonl(records)
+    assert b"".join(written_chunks) == expected_bytes
+    assert len(written_chunks) > 1
+
+    # 2. Full non-blocking stdout pipe fails cleanly with exit 1 (both buffered & unbuffered),
+    #    never silently exiting 0 or failing with exit 120 on interpreter shutdown.
+    if hasattr(os, "set_blocking"):
+        for extra_env in ({"PYTHONUNBUFFERED": "1"}, {}):
+            r_fd, w_fd = os.pipe()
+            try:
+                os.set_blocking(w_fd, False)
+                # Fill pipe buffer completely so the next write returns EAGAIN / None
+                block = b"x" * 4096
+                while True:
+                    try:
+                        os.write(w_fd, block)
+                    except BlockingIOError:
+                        break
+
+                proc = subprocess.run(
+                    _cli_cmd()
+                    + [
+                        "list",
+                        "--from",
+                        str(FIXTURES_DIR / "order_details_standard.html"),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=w_fd,
+                    stderr=subprocess.PIPE,
+                    env=_clean_env(extra_env),
+                    check=False,
+                )
+                assert proc.returncode == 1, f"env={extra_env} rc={proc.returncode} err={proc.stderr!r}"
+                stderr_text = proc.stderr.decode("utf-8")
+                assert stderr_text == "error [io_error]: Unable to write complete output to stdout.\n"
+            finally:
+                os.close(r_fd)
+                os.close(w_fd)
 
 
 def test_r1_broken_pipe_and_keyboard_interrupt_hygiene(
