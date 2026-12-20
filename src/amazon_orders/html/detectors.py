@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import warnings
 
 from bs4 import (
     BeautifulSoup,
@@ -277,7 +278,9 @@ def parse_safe_soup(html: str, *, source_label: str | None = None) -> BeautifulS
         ) from None
 
     try:
-        soup = BeautifulSoup(html, "html.parser")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            soup = BeautifulSoup(html, "html.parser")
     except Exception:
         raise HtmlParseError(
             "malformed_html",

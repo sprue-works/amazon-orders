@@ -258,7 +258,13 @@ class PageFetcher(Protocol):
         since: _dt.date | None = None,
         before: _dt.date | None = None,
     ) -> tuple[PageDocument, ...]:
-        """Fetch order history or transaction list pages for an optional date window."""
+        """Fetch list/history pages (and any connected detail/transaction pages) for a date window.
+
+        Implementations should return a superset covering orders placed in half-open
+        `[since, before)` plus any connected transaction pages regardless of settlement date;
+        the query layer (`amazon_orders.query.list_snapshots`) applies authoritative `[since, before)`
+        filtering, deduplication, and ContractValidator checks.
+        """
         ...
 
 
@@ -306,6 +312,12 @@ def _translate_open_error(exc: OSError, *, source_label: str) -> PageSourceError
         return PageSourceError(
             "path_not_found",
             f"Input path does not exist ({source_label}).",
+            source_label=source_label,
+        )
+    if exc.errno == errno.ENOTDIR:
+        return PageSourceError(
+            "not_directory",
+            f"Input path is not a directory ({source_label}).",
             source_label=source_label,
         )
     if exc.errno == errno.EACCES:
@@ -527,6 +539,7 @@ class LocalHtmlSource:
         view_hint: PageView | None = None,
         recursive: bool = False,
         allow_symlinks: bool = False,
+        directories_only: bool = False,
         max_file_bytes: int = DEFAULT_MAX_HTML_BYTES,
         max_total_bytes: int = DEFAULT_MAX_TOTAL_HTML_BYTES,
         max_files: int = DEFAULT_MAX_FILES,
@@ -574,6 +587,8 @@ class LocalHtmlSource:
             raise PageSourceError("invalid_config", "recursive must be a bool.") from None
         if not isinstance(allow_symlinks, bool):
             raise PageSourceError("invalid_config", "allow_symlinks must be a bool.") from None
+        if not isinstance(directories_only, bool):
+            raise PageSourceError("invalid_config", "directories_only must be a bool.") from None
 
         for cfg_name, cfg_val in (
             ("max_file_bytes", max_file_bytes),
@@ -600,6 +615,7 @@ class LocalHtmlSource:
         self._view_hint: PageView | None = view_hint
         self._recursive: bool = recursive
         self._allow_symlinks: bool = allow_symlinks
+        self._directories_only: bool = directories_only
         self._max_file_bytes: int = max_file_bytes
         self._max_total_bytes: int = max_total_bytes
         self._max_files: int = max_files
@@ -788,6 +804,12 @@ class LocalHtmlSource:
                     staged=staged,
                     remaining_bytes=remaining_bytes,
                 )
+            elif self._directories_only:
+                raise PageSourceError(
+                    "not_directory",
+                    f"Input path is not a directory ({input_label}).",
+                    source_label=input_label,
+                ) from None
             elif stat.S_ISREG(st.st_mode):
                 if path.suffix.lower() not in _HTML_SUFFIXES:
                     raise PageSourceError(
