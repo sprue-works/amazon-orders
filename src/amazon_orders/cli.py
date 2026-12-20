@@ -26,6 +26,7 @@ from amazon_orders.fetch import (
     BrowserPageFetcher,
     DEFAULT_CDP_URL,
     DEFAULT_MARKETPLACE,
+    validate_amazon_order_id,
     validate_cdp_url,
     validate_marketplace,
 )
@@ -339,6 +340,13 @@ def _validate_and_resolve_source(
     if has_env_cdp:
         return _resolve_browser_source(cdp_url=None, marketplace=marketplace)
 
+    if has_marketplace_flag:
+        raise QueryArgumentError(
+            "missing_input",
+            f"--marketplace requires browser fetching: pass --source browser, --cdp-url URL, "
+            f"or set {ENV_CDP_URL}.",
+        ) from None
+
     raise QueryArgumentError(
         "missing_input",
         f"An input source is required: pass --from PATH [...], --html-dir DIR, "
@@ -422,6 +430,11 @@ def get_command(
             cdp_url=cdp_url,
             marketplace=marketplace,
         )
+        if isinstance(fetcher, BrowserPageFetcher):
+            try:
+                cleaned_order_id = validate_amazon_order_id(cleaned_order_id)
+            except BrowserFetchError as exc:
+                raise QueryArgumentError("invalid_order_id", exc.message) from None
         records = get_order_snapshots(fetcher, cleaned_order_id)
     except (QueryError, PageSourceError, HtmlParseError) as exc:
         _handle_query_exception(exc)

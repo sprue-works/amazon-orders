@@ -445,9 +445,12 @@ def extract_query_order_ids(url: str) -> tuple[str, ...]:
     )
 
 
-def build_order_history_url(marketplace: str) -> str:
+def build_order_history_url(marketplace: str, *, time_filter: str | None = None) -> str:
     """Build the canonical HTTPS starting URL for Amazon order history."""
     host = validate_marketplace(marketplace)
+    if time_filter is not None:
+        query = urlencode({"timeFilter": time_filter})
+        return f"https://{host}/your-orders/orders?{query}"
     return f"https://{host}/your-orders/orders"
 
 

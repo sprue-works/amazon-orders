@@ -816,6 +816,8 @@ def test_cli_get_from_multiple_paths_env_var_and_validator_pipeline(tmp_path: Pa
         ["list", "--cdp-url", "http://user:pass@127.0.0.1:9222"],
         ["list", "--source", "browser", "--marketplace", "evil.example"],
         ["list", "--marketplace", "www.amazon.co.uk"],
+        ["get", "not-an-amazon-order", "--source", "browser"],
+        ["get", "111-0000001-0000001&evil=1", "--cdp-url", "http://127.0.0.1:9222"],
     ],
 )
 def test_cli_usage_and_argument_validation_errors_exit_2(argv: list[str]) -> None:

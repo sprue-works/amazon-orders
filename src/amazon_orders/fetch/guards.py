@@ -6,7 +6,9 @@ import re
 import warnings
 from urllib.parse import unquote, urlsplit
 
-from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, XMLParsedAsHTMLWarning
+from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, Tag, XMLParsedAsHTMLWarning
+
+from amazon_orders.html.detectors import _is_hidden_element
 
 from .errors import BrowserFetchError
 from .transport import FetchedPage
@@ -20,14 +22,14 @@ _CAPTCHA_PATH_MARKERS: tuple[str, ...] = (
     "/captcha",
 )
 
-_AUTH_PATH_MARKERS: tuple[str, ...] = (
-    "/ap/signin",
-    "/ap/cvf",
-    "/ap/mfa",
-    "/ap/challenge",
-    "/ap/forgotpassword",
-    "/ap/register",
-    "/ax/claim",
+_AUTH_PATH_PREFIXES: tuple[str, ...] = (
+    "/ap/",
+    "/ax/",
+)
+
+_AUTH_FORM_ACTION_RE = re.compile(
+    r"(?:^|/)(?:ap/|ax/|signin\b|cvf\b|mfa\b|verify\b|challenge\b)",
+    re.IGNORECASE,
 )
 
 _CAPTCHA_TEXT_PHRASES: tuple[str, ...] = (
@@ -52,6 +54,18 @@ _AUTH_TITLE_PHRASES: tuple[str, ...] = (
     "authentication required",
     "sign-in",
     "sign in",
+)
+
+_INLINE_AUTH_DIALOG_PHRASES: tuple[str, ...] = (
+    "two-step verification",
+    "enter otp",
+    "one-time password",
+    "one-time passcode",
+    "verification code",
+    "re-enter your password",
+    "enter your password",
+    "approve the notification",
+    "verify your identity",
 )
 
 _AUTH_INPUT_IDS: frozenset[str] = frozenset(
@@ -85,6 +99,15 @@ def _norm(text: str) -> str:
     return _WS_RE.sub(" ", text).strip().lower()
 
 
+def _is_in_hidden_subtree(tag: Tag) -> bool:
+    cur: Tag | None = tag
+    while isinstance(cur, Tag):
+        if _is_hidden_element(cur):
+            return True
+        cur = cur.parent if isinstance(cur.parent, Tag) else None
+    return False
+
+
 def _check_final_url(url: str, *, expected_marketplace: str) -> None:
     try:
         parts = urlsplit(url)
@@ -108,13 +131,17 @@ def _check_final_url(url: str, *, expected_marketplace: str) -> None:
         ) from None
 
     decoded_path = unquote(parts.path or "").lower()
+    # Check CAPTCHA paths before general /ap/ prefix so /ap/captcha reports captcha_detected.
     if any(marker in decoded_path for marker in _CAPTCHA_PATH_MARKERS):
         raise BrowserFetchError(
             "captcha_detected",
             "Amazon presented a CAPTCHA or anti-bot challenge; resolve it manually in your local browser and retry.",
         ) from None
 
-    if any(marker in decoded_path for marker in _AUTH_PATH_MARKERS):
+    if any(
+        decoded_path.startswith(prefix) or decoded_path == prefix.rstrip("/")
+        for prefix in _AUTH_PATH_PREFIXES
+    ):
         raise BrowserFetchError(
             "auth_required",
             "Amazon browser session is signed out or requires sign-in/MFA; sign in manually in your local browser and retry.",
@@ -139,11 +166,20 @@ def _check_dom_gates(html: str) -> None:
             "Browser returned unreadable HTML markup.",
         ) from None
 
-    # Strip active/non-rendered tags before inspecting DOM text so inline scripts cannot false-positive.
+    # Strip active/non-rendered tags before inspecting DOM so inline scripts cannot false-positive.
     for tag in soup.find_all(["script", "style", "noscript", "template"]):
         tag.decompose()
 
     title_text = _norm(soup.title.get_text(" ", strip=True)) if soup.title is not None else ""
+
+    # Remove hidden elements before extracting visible challenge/auth text so hidden help
+    # tooltips or preloaded templates cannot false-positive on legitimate order pages.
+    for tag in list(soup.find_all(True)):
+        if tag.decomposed:
+            continue
+        if _is_hidden_element(tag):
+            tag.decompose()
+
     visible_text = _norm(soup.get_text(" ", strip=True))
 
     # 1. CAPTCHA / anti-bot gates (checked before sign-in; never bypass or solve).
@@ -176,7 +212,7 @@ def _check_dom_gates(html: str) -> None:
             "Amazon presented a CAPTCHA or anti-bot challenge; resolve it manually in your local browser and retry.",
         ) from None
 
-    # 2. Sign-in / MFA / CVF gates.
+    # 2. Sign-in / MFA / CVF gates (including visible inline verification dialogs/modals).
     for form in soup.find_all("form"):
         form_name = str(form.get("name", "")).strip().lower()
         form_id = str(form.get("id", "")).strip().lower()
@@ -184,12 +220,24 @@ def _check_dom_gates(html: str) -> None:
         if (
             form_name == "signin"
             or form_id in {"ap_signin_form", "auth-mfa-form"}
-            or any(marker in action for marker in _AUTH_PATH_MARKERS)
+            or _AUTH_FORM_ACTION_RE.search(action) is not None
         ):
             raise BrowserFetchError(
                 "auth_required",
                 "Amazon browser session is signed out or requires sign-in/MFA; sign in manually in your local browser and retry.",
             ) from None
+
+    for dialog in soup.select("[role='dialog'], [role='alertdialog'], .a-modal-scroller, .auth-workflow, form"):
+        if _is_in_hidden_subtree(dialog):
+            continue
+        dialog_text = _norm(dialog.get_text(" ", strip=True))
+        if any(phrase in dialog_text for phrase in _INLINE_AUTH_DIALOG_PHRASES):
+            has_auth_control = dialog.find("input") is not None or dialog.find("button") is not None
+            if has_auth_control:
+                raise BrowserFetchError(
+                    "auth_required",
+                    "Amazon browser session is signed out or requires sign-in/MFA; sign in manually in your local browser and retry.",
+                ) from None
 
     has_order_container = soup.select_one(_KNOWN_ORDER_PAGE_SELECTOR) is not None
 
@@ -197,7 +245,8 @@ def _check_dom_gates(html: str) -> None:
         inp_type = str(inp.get("type", "")).strip().lower()
         inp_id = str(inp.get("id", "")).strip().lower()
         inp_name = str(inp.get("name", "")).strip().lower()
-        if inp_id in _AUTH_INPUT_IDS:
+        inp_auto = str(inp.get("autocomplete", "")).strip().lower()
+        if inp_id in _AUTH_INPUT_IDS or inp_auto == "one-time-code":
             raise BrowserFetchError(
                 "auth_required",
                 "Amazon browser session is signed out or requires sign-in/MFA; sign in manually in your local browser and retry.",
@@ -209,18 +258,16 @@ def _check_dom_gates(html: str) -> None:
                     "Amazon browser session is signed out or requires sign-in/MFA; sign in manually in your local browser and retry.",
                 ) from None
         if inp_name in _AUTH_INPUT_NAMES and inp_type in {"", "text", "email", "tel", "number"}:
-            # Guard against false-positive search inputs: require an enclosing form targeting auth/cvf/signin
             parent_form = inp.find_parent("form")
             if parent_form is not None:
                 form_action = str(parent_form.get("action", "")).strip().lower()
-                if any(tok in form_action for tok in ("signin", "ap/", "cvf", "mfa", "verify")):
+                if _AUTH_FORM_ACTION_RE.search(form_action) is not None:
                     raise BrowserFetchError(
                         "auth_required",
                         "Amazon browser session is signed out or requires sign-in/MFA; sign in manually in your local browser and retry.",
                     ) from None
 
     if any(phrase in title_text for phrase in _AUTH_TITLE_PHRASES):
-        # Match title strictly when it looks like a dedicated auth/sign-in page (not an order title)
         if "order" not in title_text and "invoice" not in title_text and "transaction" not in title_text:
             raise BrowserFetchError(
                 "auth_required",
