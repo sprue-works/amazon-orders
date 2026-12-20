@@ -1,0 +1,1014 @@
+"""Executable unit and subprocess tests for the stateless `amazon-orders` CLI and query layer."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import datetime as _dt
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tomllib
+from typing import Any
+
+import pytest
+
+from amazon_orders.contract import (
+    ChargeData,
+    ChargeLink,
+    ChargeLinks,
+    CoverageEntry,
+    MoneyCredit,
+    MoneyDebit,
+    OrderCoverage,
+    OrderData,
+    OrderLink,
+    RefundData,
+    RefundLinks,
+    SnapshotRecord,
+    create_contract_validator,
+    serialize_jsonl,
+)
+from amazon_orders.html import HtmlParseError
+from amazon_orders.query import (
+    OrderNotFoundError,
+    QueryArgumentError,
+    QueryError,
+    get_order_snapshots,
+    list_snapshots,
+    parse_query_date,
+    validate_date_range,
+    validate_order_id,
+)
+from amazon_orders.sources import LocalHtmlSource, PageDocument, PageFetcher, PageSourceError
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures" / "html"
+OBS_T1 = "2026-01-10T14:00:00Z"
+
+UNDATED_ORDER_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Order Details</title></head>
+<body>
+  <main id="orderDetails" class="order-details">
+    <h1>Order Details</h1>
+    <div class="order-header">
+      <span class="order-id">Order # 111-0000098-0000098</span>
+      <span class="order-status">Delivered</span>
+    </div>
+    <div id="od-subtotals" class="order-summary">
+      <div class="summary-row"><span class="summary-label">Grand Total:</span><span class="summary-value">$5.00</span></div>
+    </div>
+    <div class="order-item">
+      <a class="item-title" href="/dp/B000UND098">Undated Replacement Part</a>
+      <span class="item-qty">Qty: 1</span>
+      <span class="unit-price">$5.00</span>
+    </div>
+  </main>
+</body>
+</html>
+"""
+
+POST_WINDOW_TX_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Your Payments - Transactions</title></head>
+<body>
+  <main class="transactions-container">
+    <h1>Related Transactions</h1>
+    <section data-status="completed">
+      <h2>Completed</h2>
+      <table class="transactions">
+        <tbody>
+          <tr class="transaction-row">
+            <td class="tx-date">March 25, 2026</td>
+            <td class="tx-tender">Visa ending in 8222</td>
+            <td class="tx-orders">Order #111-0000012-0000001</td>
+            <td class="tx-amount">+$12.00</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>
+"""
+
+
+def _cli_cmd() -> list[str]:
+    script_path = Path(sys.executable).parent / "amazon-orders"
+    if script_path.is_file():
+        return [str(script_path)]
+    return [sys.executable, "-m", "amazon_orders.cli"]
+
+
+def _validate_cmd() -> list[str]:
+    script_path = Path(sys.executable).parent / "amazon-orders-validate"
+    if script_path.is_file():
+        return [str(script_path)]
+    return [sys.executable, "-m", "amazon_orders.contract.cli"]
+
+
+def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k != "AMAZON_ORDERS_HTML_DIR"}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _run_cli(
+    *args: str,
+    env: dict[str, str] | None = None,
+    use_module: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
+    cmd = ([sys.executable, "-m", "amazon_orders.cli"] if use_module else _cli_cmd()) + list(args)
+    return subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=_clean_env(env),
+        check=False,
+    )
+
+
+def _parse_jsonl_bytes(raw: bytes) -> list[dict[str, Any]]:
+    assert not raw.startswith(b"\xef\xbb\xbf"), "stdout must not contain a UTF-8 BOM"
+    assert b"\r\n" not in raw, "stdout must use LF line endings only"
+    text = raw.decode("utf-8", errors="strict")
+    if not text:
+        return []
+    assert text.endswith("\n"), "non-empty JSONL output must be LF-terminated"
+    return [json.loads(line) for line in text.splitlines()]
+
+
+def _doc(filename: str, *, observed_at: str = OBS_T1) -> PageDocument:
+    return PageDocument(
+        html=(FIXTURES_DIR / filename).read_text(encoding="utf-8"),
+        observed_at=observed_at,
+        source_label=f"fixture:{filename}",
+    )
+
+
+def _populate_full_capture_dir(target_dir: Path) -> Path:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    fixtures = [
+        "order_details_standard.html",
+        "printable_invoice_standard.html",
+        "related_transactions_multi_group.html",
+        "order_details_refunded.html",
+        "related_transactions_replacement_vs_refund.html",
+        "order_details_shared_a.html",
+        "order_details_shared_b.html",
+        "related_transactions_shared_charge.html",
+        "order_details_twin_debits.html",
+        "related_transactions_twin_debits.html",
+        "order_details_digital.html",
+        "grocery_order_fresh.html",
+    ]
+    for name in fixtures:
+        shutil.copy2(FIXTURES_DIR / name, target_dir / name)
+    (target_dir / "order_details_undated.html").write_text(UNDATED_ORDER_HTML, encoding="utf-8")
+    return target_dir
+
+
+# ---------------------------------------------------------------------------
+# 1. Pure Library Query Layer Tests (No Cyclopts Dependency)
+# ---------------------------------------------------------------------------
+
+
+def test_query_module_does_not_import_cyclopts() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; import amazon_orders.query as q; "
+                "assert 'cyclopts' not in sys.modules; "
+                "assert hasattr(q, 'get_order_snapshots') and hasattr(q, 'list_snapshots')"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_query_date_and_order_id_validation_redacted() -> None:
+    assert validate_order_id(" 111-0000001-0000001 ") == "111-0000001-0000001"
+    assert parse_query_date("2026-02-28") == _dt.date(2026, 2, 28)
+    assert parse_query_date(_dt.date(2024, 2, 29)) == _dt.date(2024, 2, 29)
+    assert validate_date_range("2026-01-01", "2026-01-02") == (
+        _dt.date(2026, 1, 1),
+        _dt.date(2026, 1, 2),
+    )
+
+    for bad_oid in ("", "   ", "111\x00222", "111\n222", "111\x7f222", "\ud800", 123):  # type: ignore[arg-type]
+        with pytest.raises(QueryArgumentError) as exc_info:
+            validate_order_id(bad_oid)  # type: ignore[arg-type]
+        assert exc_info.value.code == "invalid_order_id"
+
+    for bad_date in (
+        "2026-02-29",
+        "2026-13-01",
+        "2026-1-5",
+        "2026-01-01T00:00:00Z",
+        "CANARY_BAD_DATE_777",
+        " 2026-01-01 ",
+        "2026-01-01\n",
+        "2026-01-01\x00",
+        "\ud800",
+        _dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc),
+        True,
+        12345,
+    ):
+        with pytest.raises(QueryArgumentError) as exc_info:
+            parse_query_date(bad_date, flag_name="--since")  # type: ignore[arg-type]
+        assert exc_info.value.code == "invalid_date"
+        assert "CANARY_BAD_DATE_777" not in str(exc_info.value)
+
+    # Empty (since == before) and reversed (since > before) ranges rejected
+    for since, before in (
+        ("2026-03-10", "2026-03-10"),
+        ("2026-03-11", "2026-03-10"),
+    ):
+        with pytest.raises(QueryArgumentError) as exc_info:
+            validate_date_range(since, before)
+        assert exc_info.value.code == "invalid_date_range"
+
+
+def test_query_layer_with_custom_browser_page_fetcher() -> None:
+    calls: list[tuple[str, Any]] = []
+
+    class FakeBrowserPageFetcher:
+        def fetch_pages(
+            self,
+            *,
+            order_ids: Sequence[str] | None = None,
+            since: _dt.date | None = None,
+            before: _dt.date | None = None,
+        ) -> tuple[PageDocument, ...]:
+            calls.append(("fetch_pages", (order_ids, since, before)))
+            return ()
+
+        def fetch_order_pages(self, order_id: str) -> tuple[PageDocument, ...]:
+            calls.append(("fetch_order_pages", order_id))
+            return (
+                _doc("order_details_shared_a.html"),
+                _doc("related_transactions_shared_charge.html"),
+            )
+
+        def fetch_list_pages(
+            self,
+            *,
+            since: _dt.date | None = None,
+            before: _dt.date | None = None,
+        ) -> tuple[PageDocument, ...]:
+            calls.append(("fetch_list_pages", (since, before)))
+            return (
+                _doc("order_history_multi.html"),
+                _doc("related_transactions_multi_group.html"),
+            )
+
+    fetcher = FakeBrowserPageFetcher()
+    assert isinstance(fetcher, PageFetcher)
+
+    # get_order_snapshots invokes fetch_order_pages
+    got = get_order_snapshots(fetcher, "111-0000012-0000001")
+    assert calls[-1] == ("fetch_order_pages", "111-0000012-0000001")
+    assert [r.kind for r in got] == ["order", "charge"]
+    assert got[0].id == "111-0000012-0000001"
+
+    # list_snapshots invokes fetch_list_pages with parsed dates and enforces [since, before)
+    listed = list_snapshots(fetcher, since="2026-01-10", before="2026-01-18")
+    assert calls[-1] == (
+        "fetch_list_pages",
+        (_dt.date(2026, 1, 10), _dt.date(2026, 1, 18)),
+    )
+    order_ids = [r.id for r in listed if r.kind == "order"]
+    assert order_ids == ["111-0000001-0000001"]
+    assert len([r for r in listed if r.kind == "charge"]) == 1
+
+    # Validation happens BEFORE calling fetcher
+    call_count_before = len(calls)
+    with pytest.raises(QueryArgumentError):
+        list_snapshots(fetcher, since="2026-05-01", before="2026-05-01")
+    assert len(calls) == call_count_before
+
+    # Non-PageFetcher rejected cleanly
+    with pytest.raises(QueryArgumentError) as exc_info:
+        list_snapshots(object())  # type: ignore[arg-type]
+    assert exc_info.value.code == "invalid_fetcher"
+
+
+def test_query_get_matches_source_id_and_refunds_linked_via_charge_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify source_id lookup and transitive refund->charge->order link selection."""
+    order_rec = SnapshotRecord(
+        v=1,
+        source="amazon",
+        kind="order",
+        id="ord_internal_1",
+        source_id="111-7777777-7777777",
+        observed_at=OBS_T1,
+        data=OrderData(
+            placed=_dt.date(2026, 1, 15),
+            status="delivered",
+            currency="USD",
+            lines=None,
+            delivery_groups=None,
+            adjustments=None,
+            planned_tenders=None,
+            totals=None,
+            coverage=OrderCoverage(
+                lines=CoverageEntry(state="unknown"),
+                payments=CoverageEntry(state="unknown"),
+                planned_tenders=CoverageEntry(state="unknown"),
+            ),
+        ),
+    )
+    charge_rec = SnapshotRecord(
+        v=1,
+        source="amazon",
+        kind="charge",
+        id="chg_linked_1",
+        source_id=None,
+        observed_at=OBS_T1,
+        data=ChargeData(
+            status="completed",
+            date=_dt.date(2026, 1, 16),
+            amount=MoneyDebit(amount=Decimal("-25.00"), currency="USD"),
+            tender=None,
+            view="related_transactions",
+            links=ChargeLinks(
+                orders=(
+                    OrderLink(
+                        order_id="ord_internal_1",
+                        state="confirmed",
+                        basis="related_transactions",
+                    ),
+                ),
+                lines=None,
+                delivery_groups=None,
+            ),
+        ),
+    )
+    refund_via_charge_only = SnapshotRecord(
+        v=1,
+        source="amazon",
+        kind="refund",
+        id="ref_via_chg_1",
+        source_id=None,
+        observed_at=OBS_T1,
+        data=RefundData(
+            status="completed",
+            date=_dt.date(2026, 1, 20),
+            amount=MoneyCredit(amount=Decimal("10.00"), currency="USD"),
+            tender=None,
+            view="related_transactions",
+            links=RefundLinks(
+                orders=None,
+                lines=None,
+                delivery_groups=None,
+                charges=(
+                    ChargeLink(
+                        charge_id="chg_linked_1",
+                        state="confirmed",
+                        basis="related_transactions",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    class StubFetcher:
+        def fetch_pages(self, *, order_ids=None, since=None, before=None):
+            return (_doc("order_details_digital.html"),)
+
+        def fetch_order_pages(self, order_id: str):
+            return (_doc("order_details_digital.html"),)
+
+        def fetch_list_pages(self, *, since=None, before=None):
+            return (_doc("order_details_digital.html"),)
+
+    monkeypatch.setattr(
+        "amazon_orders.query.parse_pages",
+        lambda docs, *, source="amazon": (order_rec, charge_rec, refund_via_charge_only),
+    )
+
+    got = get_order_snapshots(StubFetcher(), "111-7777777-7777777")
+    assert [r.id for r in got] == ["ord_internal_1", "chg_linked_1", "ref_via_chg_1"]
+
+    listed = list_snapshots(StubFetcher(), since="2026-01-15", before="2026-01-16")
+    assert [r.id for r in listed] == ["ord_internal_1", "chg_linked_1", "ref_via_chg_1"]
+
+
+def test_query_get_not_found_when_only_transaction_mentions_order() -> None:
+    src = LocalHtmlSource(FIXTURES_DIR / "related_transactions_shared_charge.html", observed_at=OBS_T1)
+    with pytest.raises(OrderNotFoundError) as exc_info:
+        get_order_snapshots(src, "111-0000012-0000001")
+    assert exc_info.value.code == "order_not_found"
+    assert "111-0000012-0000001" not in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# 2. Subprocess CLI Functional Tests (`get`, `list`, Boundaries, Deduplication)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_list_all_fixtures_dedup_shared_charge_twin_debits_digital_grocery_and_pipeline(
+    tmp_path: Path,
+) -> None:
+    capture_dir = _populate_full_capture_dir(tmp_path / "captures")
+
+    proc = _run_cli("list", "--html-dir", str(capture_dir))
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert proc.stderr == b""
+
+    records = _parse_jsonl_bytes(proc.stdout)
+    orders = [r for r in records if r["kind"] == "order"]
+    charges = [r for r in records if r["kind"] == "charge"]
+    refunds = [r for r in records if r["kind"] == "refund"]
+
+    order_ids = [r["id"] for r in orders]
+    # Deterministic order: undated first (""), then chronological by placed date & id
+    assert order_ids == [
+        "111-0000098-0000098",  # placed: null
+        "111-0000001-0000001",  # 2026-01-10 (standard + invoice merged)
+        "111-0000003-0000002",  # 2026-01-22 (refunded)
+        "111-0000004-0000004",  # 2026-02-01 (twin debits)
+        "D01-0000005-0000004",  # 2026-02-08 (digital)
+        "111-0000007-0000007",  # 2026-02-15 (grocery)
+        "111-0000012-0000001",  # 2026-03-10 (shared A)
+        "111-0000012-0000002",  # 2026-03-10 (shared B)
+    ]
+
+    # Shared charge linking both 111-0000012-0000001 and 111-0000012-0000002 emitted ONCE
+    shared_charges = [
+        c
+        for c in charges
+        if c["data"]["amount"]["amount"] == "-30.00"
+        and {ol["order_id"] for ol in (c["data"]["links"]["orders"] or [])}
+        == {"111-0000012-0000001", "111-0000012-0000002"}
+    ]
+    assert len(shared_charges) == 1
+
+    # Twin -$10.00 debits on 111-0000004-0000004 BOTH preserved with distinct IDs
+    twin_charges = [
+        c
+        for c in charges
+        if any(ol["order_id"] == "111-0000004-0000004" for ol in (c["data"]["links"]["orders"] or []))
+    ]
+    assert len(twin_charges) == 2
+    assert twin_charges[0]["id"] != twin_charges[1]["id"]
+
+    # Digital and grocery orders present with expected contract fields
+    digital = next(o for o in orders if o["id"] == "D01-0000005-0000004")
+    assert digital["data"]["delivery_groups"] == []
+    grocery = next(o for o in orders if o["id"] == "111-0000007-0000007")
+    assert grocery["data"]["lines"] is None
+    assert grocery["extensions"]["amazon"]["unsupported_layout"] == "grocery"
+
+    # Real Unix pipeline: amazon-orders list ... | amazon-orders-validate --stream - --expect-source amazon
+    val_proc = subprocess.run(
+        _validate_cmd() + ["--stream", "-", "--expect-source", "amazon"],
+        input=proc.stdout,
+        capture_output=True,
+        check=False,
+    )
+    assert val_proc.returncode == 0, val_proc.stderr.decode("utf-8", errors="replace")
+    val_summary = json.loads(val_proc.stdout.decode("utf-8"))
+    assert val_summary["ok"] is True
+    assert val_summary["records_validated"] == len(records)
+    assert len(refunds) >= 2
+
+
+def test_cli_list_date_range_boundaries_post_window_payments_and_null_placed_exclusion(
+    tmp_path: Path,
+) -> None:
+    capture_dir = _populate_full_capture_dir(tmp_path / "captures")
+    # Add a refund dated March 25 for order 111-0000012-0000001 (placed March 10)
+    (capture_dir / "post_window_tx.html").write_text(POST_WINDOW_TX_HTML, encoding="utf-8")
+
+    # Half-open [2026-02-01, 2026-02-15):
+    # - 2026-02-01 (twin debits) INCLUDED (inclusive since)
+    # - 2026-02-08 (digital) INCLUDED
+    # - 2026-02-15 (grocery) EXCLUDED (exclusive before)
+    # - placed: null (undated) EXCLUDED when date filter is active
+    proc = _run_cli(
+        "list",
+        "--since",
+        "2026-02-01",
+        "--before",
+        "2026-02-15",
+        "--html-dir",
+        str(capture_dir),
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert proc.stderr == b""
+    recs = _parse_jsonl_bytes(proc.stdout)
+    assert [r["id"] for r in recs if r["kind"] == "order"] == [
+        "111-0000004-0000004",
+        "D01-0000005-0000004",
+    ]
+    # Connected twin debits (Feb 2) and pending refund (Feb 14) included; unrelated tx excluded
+    tx_order_ids = {
+        ol["order_id"]
+        for r in recs
+        if r["kind"] in {"charge", "refund"}
+        for ol in (r["data"]["links"]["orders"] or [])
+    }
+    assert tx_order_ids == {"111-0000004-0000004"}
+    assert len([r for r in recs if r["kind"] == "charge"]) == 2
+    assert len([r for r in recs if r["kind"] == "refund"]) == 1
+
+    # Single-day window [2026-03-10, 2026-03-11):
+    # Both shared orders placed 2026-03-10 included, PLUS shared charge dated 2026-03-11
+    # (emitted ONCE) AND post-window refund dated 2026-03-25!
+    proc_shared = _run_cli(
+        "list",
+        "--since",
+        "2026-03-10",
+        "--before",
+        "2026-03-11",
+        "--html-dir",
+        str(capture_dir),
+    )
+    assert proc_shared.returncode == 0, proc_shared.stderr.decode("utf-8", errors="replace")
+    shared_recs = _parse_jsonl_bytes(proc_shared.stdout)
+    assert [r["id"] for r in shared_recs if r["kind"] == "order"] == [
+        "111-0000012-0000001",
+        "111-0000012-0000002",
+    ]
+    assert len([r for r in shared_recs if r["kind"] == "charge"]) == 1
+    assert len([r for r in shared_recs if r["kind"] == "refund"]) == 1
+
+    # --since only (no --before) excludes undated and earlier orders
+    proc_since = _run_cli("list", "--since", "2026-02-15", "--html-dir", str(capture_dir))
+    assert proc_since.returncode == 0
+    assert [r["id"] for r in _parse_jsonl_bytes(proc_since.stdout) if r["kind"] == "order"] == [
+        "111-0000007-0000007",
+        "111-0000012-0000001",
+        "111-0000012-0000002",
+    ]
+
+    # --before only (no --since) excludes undated and >= before orders
+    proc_before = _run_cli("list", "--before", "2026-02-01", "--html-dir", str(capture_dir))
+    assert proc_before.returncode == 0
+    assert [r["id"] for r in _parse_jsonl_bytes(proc_before.stdout) if r["kind"] == "order"] == [
+        "111-0000001-0000001",
+        "111-0000003-0000002",
+    ]
+
+    # Empty date window match exits 0 with 0 bytes on stdout and validates cleanly via pipe
+    proc_empty = _run_cli("list", "--since", "2030-01-01", "--html-dir", str(capture_dir))
+    assert proc_empty.returncode == 0
+    assert proc_empty.stdout == b""
+    assert proc_empty.stderr == b""
+    val_empty = subprocess.run(
+        _validate_cmd() + ["--stream", "-", "--expect-source", "amazon"],
+        input=proc_empty.stdout,
+        capture_output=True,
+        check=False,
+    )
+    assert val_empty.returncode == 0
+    assert json.loads(val_empty.stdout.decode("utf-8"))["records_validated"] == 0
+
+
+def test_cli_get_from_multiple_paths_env_var_and_validator_pipeline(tmp_path: Path) -> None:
+    capture_dir = _populate_full_capture_dir(tmp_path / "captures")
+
+    # 1. `get` with space-separated `--from PATH PATH ...`
+    proc = _run_cli(
+        "get",
+        "111-0000001-0000001",
+        "--from",
+        str(FIXTURES_DIR / "order_history_multi.html"),
+        str(FIXTURES_DIR / "order_details_standard.html"),
+        str(FIXTURES_DIR / "related_transactions_multi_group.html"),
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert proc.stderr == b""
+    recs = _parse_jsonl_bytes(proc.stdout)
+    # Must exclude sibling order 111-0000099-0000099 from order_history_multi.html
+    assert [r["id"] for r in recs if r["kind"] == "order"] == ["111-0000001-0000001"]
+    assert len([r for r in recs if r["kind"] == "charge"]) == 1
+
+    # Also verify `get` emits both connected charges AND refunds for a refunded order
+    proc_refunded = _run_cli(
+        "get",
+        "111-0000003-0000002",
+        "--from",
+        str(FIXTURES_DIR / "order_details_refunded.html"),
+        str(FIXTURES_DIR / "related_transactions_replacement_vs_refund.html"),
+    )
+    assert proc_refunded.returncode == 0
+    recs_refunded = _parse_jsonl_bytes(proc_refunded.stdout)
+    assert [r["kind"] for r in recs_refunded] == ["order", "charge", "refund"]
+    assert recs_refunded[0]["id"] == "111-0000003-0000002"
+
+    # Pipe `get` output directly into `amazon-orders-validate --stream -`
+    val = subprocess.run(
+        _validate_cmd() + ["--stream", "-", "--expect-source", "amazon"],
+        input=proc.stdout,
+        capture_output=True,
+        check=False,
+    )
+    assert val.returncode == 0, val.stderr.decode("utf-8", errors="replace")
+    assert json.loads(val.stdout.decode("utf-8"))["ok"] is True
+
+    # 2. Repeated `--from` flags produce identical records
+    proc_rep = _run_cli(
+        "get",
+        "111-0000012-0000001",
+        "--from",
+        str(FIXTURES_DIR / "order_details_shared_a.html"),
+        "--from",
+        str(FIXTURES_DIR / "order_details_shared_b.html"),
+        "--from",
+        str(FIXTURES_DIR / "related_transactions_shared_charge.html"),
+    )
+    assert proc_rep.returncode == 0
+    recs_rep = _parse_jsonl_bytes(proc_rep.stdout)
+    assert [r["kind"] for r in recs_rep] == ["order", "charge"]
+    assert recs_rep[0]["id"] == "111-0000012-0000001"
+
+    # 3. `AMAZON_ORDERS_HTML_DIR` environment variable works when neither --from nor --html-dir is passed
+    proc_env = _run_cli(
+        "get",
+        "D01-0000005-0000004",
+        env={"AMAZON_ORDERS_HTML_DIR": str(capture_dir)},
+    )
+    assert proc_env.returncode == 0
+    recs_env = _parse_jsonl_bytes(proc_env.stdout)
+    assert [r["id"] for r in recs_env] == ["D01-0000005-0000004"]
+
+    # 4. Explicit `--from` overrides even a bad `AMAZON_ORDERS_HTML_DIR`
+    proc_override = _run_cli(
+        "get",
+        "111-0000098-0000098",
+        "--from",
+        str(capture_dir / "order_details_undated.html"),
+        env={"AMAZON_ORDERS_HTML_DIR": str(tmp_path / "does_not_exist")},
+    )
+    assert proc_override.returncode == 0
+    recs_override = _parse_jsonl_bytes(proc_override.stdout)
+    assert [r["id"] for r in recs_override] == ["111-0000098-0000098"]
+    assert recs_override[0]["data"]["placed"] is None
+
+    # 5. Explicit `--html-dir` overrides bad `AMAZON_ORDERS_HTML_DIR`
+    proc_dir_override = _run_cli(
+        "list",
+        "--html-dir",
+        str(capture_dir),
+        env={"AMAZON_ORDERS_HTML_DIR": str(tmp_path / "does_not_exist")},
+    )
+    assert proc_dir_override.returncode == 0
+    assert len(_parse_jsonl_bytes(proc_dir_override.stdout)) >= 7
+
+    # 6. `python -m amazon_orders.cli` invocation also works identically
+    proc_mod = _run_cli(
+        "get",
+        "D01-0000005-0000004",
+        "--from",
+        str(FIXTURES_DIR / "order_details_digital.html"),
+        use_module=True,
+    )
+    assert proc_mod.returncode == 0
+    assert [r["id"] for r in _parse_jsonl_bytes(proc_mod.stdout)] == ["D01-0000005-0000004"]
+
+
+# ---------------------------------------------------------------------------
+# 3. Exit Codes (0 / 1 / 2), Upfront Validation, & Zero Partial Stdout
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["unknown-cmd"],
+        ["get"],
+        ["get", "111-0000001-0000001"],
+        ["get", "   ", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+        ["get", "111-0000001-0000001", "--from"],
+        [
+            "get",
+            "111-0000001-0000001",
+            "--from",
+            str(FIXTURES_DIR / "order_details_standard.html"),
+            "--html-dir",
+            str(FIXTURES_DIR),
+        ],
+        ["list"],
+        ["list", "--from"],
+        ["list", "--from", ""],
+        ["list", "--html-dir", ""],
+        ["list", "--since", "2026-02-29", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+        ["list", "--before", "not-a-date", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+        [
+            "list",
+            "--since",
+            "2026-01-01T00:00:00Z",
+            "--from",
+            str(FIXTURES_DIR / "order_details_standard.html"),
+        ],
+        [
+            "list",
+            "--since",
+            "2026-03-10",
+            "--before",
+            "2026-03-10",
+            "--from",
+            str(FIXTURES_DIR / "order_details_standard.html"),
+        ],
+        [
+            "list",
+            "--since",
+            "2026-03-15",
+            "--before",
+            "2026-03-10",
+            "--from",
+            str(FIXTURES_DIR / "order_details_standard.html"),
+        ],
+        # Invalid date fails with exit 2 BEFORE touching a nonexistent path
+        ["list", "--since", "2026-99-99", "--from", "/nonexistent/path/order.html"],
+        ["list", "--unknown-flag", "value"],
+    ],
+)
+def test_cli_usage_and_argument_validation_errors_exit_2(argv: list[str]) -> None:
+    proc = _run_cli(*argv)
+    assert proc.returncode == 2, f"argv={argv} stderr={proc.stderr!r}"
+    assert proc.stdout == b"", "must write zero bytes to stdout on usage error"
+    stderr_text = proc.stderr.decode("utf-8")
+    assert stderr_text.startswith("error [")
+    assert "Traceback" not in stderr_text
+
+
+def test_cli_whitespace_only_env_var_exits_2() -> None:
+    proc = _run_cli("list", env={"AMAZON_ORDERS_HTML_DIR": "   "})
+    assert proc.returncode == 2
+    assert proc.stdout == b""
+    assert "error [missing_input]" in proc.stderr.decode("utf-8")
+
+
+def test_cli_runtime_errors_exit_1_with_zero_stdout(tmp_path: Path) -> None:
+    # 1. Missing order ID
+    proc_missing_order = _run_cli(
+        "get",
+        "111-9999999-9999999",
+        "--from",
+        str(FIXTURES_DIR / "order_details_standard.html"),
+    )
+    assert proc_missing_order.returncode == 1
+    assert proc_missing_order.stdout == b""
+    assert "error [order_not_found]" in proc_missing_order.stderr.decode("utf-8")
+
+    # 2. Non-existent --from path
+    proc_no_file = _run_cli("list", "--from", str(tmp_path / "missing.html"))
+    assert proc_no_file.returncode == 1
+    assert proc_no_file.stdout == b""
+    assert "error [path_not_found]" in proc_no_file.stderr.decode("utf-8")
+
+    # 3. Non-existent --html-dir and AMAZON_ORDERS_HTML_DIR
+    proc_no_dir = _run_cli("list", "--html-dir", str(tmp_path / "missing_dir"))
+    assert proc_no_dir.returncode == 1
+    assert proc_no_dir.stdout == b""
+    assert "error [path_not_found]" in proc_no_dir.stderr.decode("utf-8")
+
+    proc_no_env_dir = _run_cli("list", env={"AMAZON_ORDERS_HTML_DIR": str(tmp_path / "missing_env")})
+    assert proc_no_env_dir.returncode == 1
+    assert proc_no_env_dir.stdout == b""
+    assert "error [path_not_found]" in proc_no_env_dir.stderr.decode("utf-8")
+
+    # 4. --html-dir pointing to a regular file (must reject as not_directory)
+    regular_file = tmp_path / "single.html"
+    shutil.copy2(FIXTURES_DIR / "order_details_standard.html", regular_file)
+    proc_file_as_dir = _run_cli("list", "--html-dir", str(regular_file))
+    assert proc_file_as_dir.returncode == 1
+    assert proc_file_as_dir.stdout == b""
+    assert "error [not_directory]" in proc_file_as_dir.stderr.decode("utf-8")
+
+    # 5. Symlinked --html-dir rejected by default
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    shutil.copy2(FIXTURES_DIR / "order_details_standard.html", real_dir / "a.html")
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+    proc_sym_dir = _run_cli("list", "--html-dir", str(sym_dir))
+    assert proc_sym_dir.returncode == 1
+    assert proc_sym_dir.stdout == b""
+    assert "error [symlink_not_allowed]" in proc_sym_dir.stderr.decode("utf-8")
+
+    # 6. Mixed valid + drifted HTML fails closed with ZERO partial bytes on stdout
+    proc_drift_list = _run_cli(
+        "list",
+        "--from",
+        str(FIXTURES_DIR / "order_details_standard.html"),
+        str(FIXTURES_DIR / "layout_drift_unrecognized.html"),
+    )
+    assert proc_drift_list.returncode == 1
+    assert proc_drift_list.stdout == b""
+    assert "error [" in proc_drift_list.stderr.decode("utf-8")
+
+    # 7. Broken details drift on `get` fails closed with ZERO stdout
+    proc_drift_get = _run_cli(
+        "get",
+        "111-0000088-0000088",
+        "--from",
+        str(FIXTURES_DIR / "layout_drift_broken_details.html"),
+    )
+    assert proc_drift_get.returncode == 1
+    assert proc_drift_get.stdout == b""
+    assert "error [" in proc_drift_get.stderr.decode("utf-8")
+
+    # 8. Unreadable HTML file fails closed (skip if running as root where chmod 000 is readable)
+    if os.geteuid() != 0:
+        unreadable = tmp_path / "unreadable.html"
+        unreadable.write_text("<html></html>", encoding="utf-8")
+        unreadable.chmod(0)
+        try:
+            proc_perm = _run_cli("list", "--from", str(unreadable))
+            assert proc_perm.returncode == 1
+            assert proc_perm.stdout == b""
+            assert "error [read_failed]" in proc_perm.stderr.decode("utf-8")
+        finally:
+            unreadable.chmod(stat.S_IRUSR | stat.S_IWUSR)
+
+
+def test_cli_help_and_version_exit_0() -> None:
+    for argv in (["--help"], ["get", "--help"], ["list", "--help"], ["--version"]):
+        proc = _run_cli(*argv)
+        assert proc.returncode == 0, f"argv={argv} stderr={proc.stderr!r}"
+        assert proc.stderr == b""
+        assert len(proc.stdout) > 0
+
+
+# ---------------------------------------------------------------------------
+# 4. Privacy Canary Redaction (HTML, Filenames, Env Vars, CLI Flags/Values)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_privacy_canaries_never_leak_on_stdout_or_stderr(tmp_path: Path) -> None:
+    # 1. HTML canaries on valid order details never leak to stdout or stderr
+    html_canaries = [
+        "CANARY_STYLE_SECRET_111",
+        "CANARY_CSS_URL_222",
+        "CANARY_SCRIPT_SESSION_333",
+        "CANARY_COOKIE_444",
+        "CANARY_TOKEN_555",
+        "CANARY_HTML_COMMENT_666",
+        "CANARY_HIDDEN_INPUT_777",
+        "CANARY_PASSWORD_INPUT_888",
+        "CANARY_RECIPIENT_NAME_999",
+        "CANARY_STREET_ADDR_101",
+        "CANARY_SHIP_NAME_202",
+        "CANARY_AVENUE_303",
+        "CANARY_BILLING_LANE_404",
+        "CANARY_GIFT_MSG_505",
+        "CANARY_GATE_CODE_606",
+        "4111-2222-3333-4444",
+        "TBA-CANARY-TRACKING-707",
+        "CANARY_HREF_QUERY_808",
+        "CANARY_HREF_TOK_909",
+    ]
+    proc_priv = _run_cli(
+        "get",
+        "111-0000008-0000008",
+        "--from",
+        str(FIXTURES_DIR / "privacy_canaries_order_details.html"),
+    )
+    assert proc_priv.returncode == 0
+    combined_priv = proc_priv.stdout.decode("utf-8") + proc_priv.stderr.decode("utf-8")
+    for canary in html_canaries:
+        assert canary not in combined_priv
+
+    # 2. Layout drift HTML canaries never leak to stdout or stderr
+    for args, canary in (
+        (
+            ["list", "--from", str(FIXTURES_DIR / "layout_drift_unrecognized.html")],
+            "CANARY_DRIFT_SECRET_TOKEN_998877",
+        ),
+        (
+            ["get", "111-0000088-0000088", "--from", str(FIXTURES_DIR / "layout_drift_broken_details.html")],
+            "CANARY_BROKEN_DETAILS_SECRET_554433",
+        ),
+    ):
+        proc = _run_cli(*args)
+        assert proc.returncode == 1
+        assert proc.stdout == b""
+        stderr = proc.stderr.decode("utf-8")
+        assert canary not in stderr
+        assert "Traceback" not in stderr
+
+    # 3. Canaries in filenames, directories, env vars, order IDs, date flags, unknown flags/commands
+    canary_cases: list[tuple[list[str], dict[str, str] | None, str, int]] = [
+        (
+            ["list", "--from", str(tmp_path / "CANARY_PATH_111" / "CANARY_FILE_222.html")],
+            None,
+            "CANARY_PATH_111",
+            1,
+        ),
+        (
+            ["list", "--html-dir", str(tmp_path / "CANARY_HTML_DIR_333")],
+            None,
+            "CANARY_HTML_DIR_333",
+            1,
+        ),
+        (
+            ["list"],
+            {"AMAZON_ORDERS_HTML_DIR": str(tmp_path / "CANARY_ENV_DIR_444")},
+            "CANARY_ENV_DIR_444",
+            1,
+        ),
+        (
+            ["get", "CANARY_ORDER_ID_555", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+            None,
+            "CANARY_ORDER_ID_555",
+            1,
+        ),
+        (
+            ["list", "--since", "CANARY_DATE_666", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+            None,
+            "CANARY_DATE_666",
+            2,
+        ),
+        (
+            ["list", "--before", "CANARY_BEFORE_777", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+            None,
+            "CANARY_BEFORE_777",
+            2,
+        ),
+        (
+            ["--CANARY_UNKNOWN_FLAG_888"],
+            None,
+            "CANARY_UNKNOWN_FLAG_888",
+            2,
+        ),
+        (
+            ["CANARY_UNKNOWN_SUBCMD_999"],
+            None,
+            "CANARY_UNKNOWN_SUBCMD_999",
+            2,
+        ),
+        (
+            ["list", "--from", "-CANARY_HYPHEN_PATH_000.html"],
+            None,
+            "CANARY_HYPHEN_PATH_000",
+            2,
+        ),
+    ]
+    for argv, env, canary, expected_rc in canary_cases:
+        proc = _run_cli(*argv, env=env)
+        assert proc.returncode == expected_rc, f"argv={argv} rc={proc.returncode} stderr={proc.stderr!r}"
+        assert proc.stdout == b""
+        stderr = proc.stderr.decode("utf-8")
+        assert canary not in stderr, f"Canary {canary} leaked in stderr: {stderr!r}"
+        assert "Traceback" not in stderr
+
+
+# ---------------------------------------------------------------------------
+# 5. Packaging & Entry-Point Hygiene (Zero Node/npm, Zero SQLite)
+# ---------------------------------------------------------------------------
+
+
+def test_pyproject_script_entrypoint_and_zero_node_execution(tmp_path: Path) -> None:
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    scripts = pyproject["project"]["scripts"]
+    assert scripts["amazon-orders"] == "amazon_orders.cli:main"
+
+    # Verify installed entry point runs cleanly with a minimal PATH (no node/npm) and pipes cleanly
+    bin_dir = Path(sys.executable).parent
+    cli_bin = bin_dir / "amazon-orders"
+    val_bin = bin_dir / "amazon-orders-validate"
+    if cli_bin.is_file() and val_bin.is_file():
+        minimal_env = {"PATH": str(bin_dir)}
+        prod = subprocess.run(
+            [
+                str(cli_bin),
+                "list",
+                "--from",
+                str(FIXTURES_DIR / "order_details_standard.html"),
+                str(FIXTURES_DIR / "related_transactions_multi_group.html"),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=minimal_env,
+            check=False,
+        )
+        assert prod.returncode == 0, prod.stderr.decode("utf-8", errors="replace")
+        cons = subprocess.run(
+            [str(val_bin), "--stream", "-", "--expect-source", "amazon"],
+            input=prod.stdout,
+            capture_output=True,
+            env=minimal_env,
+            check=False,
+        )
+        assert cons.returncode == 0, cons.stderr.decode("utf-8", errors="replace")
+        summary = json.loads(cons.stdout.decode("utf-8"))
+        assert summary["ok"] is True
+        assert summary["records_validated"] == 2

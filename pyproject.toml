@@ -17,6 +17,7 @@ dependencies = [
 ]
 
 [project.scripts]
+amazon-orders = "amazon_orders.cli:main"
 amazon-orders-validate = "amazon_orders.contract.cli:main"
 amazon-orders-sanitize = "amazon_orders.sanitize.cli:main"
 
