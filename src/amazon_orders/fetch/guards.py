@@ -1,0 +1,238 @@
+"""Fail-closed auth, CAPTCHA/anti-bot, and marketplace redirect guards for fetched pages."""
+
+from __future__ import annotations
+
+import re
+import warnings
+from urllib.parse import unquote, urlsplit
+
+from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, XMLParsedAsHTMLWarning
+
+from .errors import BrowserFetchError
+from .transport import FetchedPage
+from .urls import validate_marketplace
+
+_WS_RE = re.compile(r"\s+")
+
+_CAPTCHA_PATH_MARKERS: tuple[str, ...] = (
+    "/errors/validatecaptcha",
+    "/ap/captcha",
+    "/captcha",
+)
+
+_AUTH_PATH_MARKERS: tuple[str, ...] = (
+    "/ap/signin",
+    "/ap/cvf",
+    "/ap/mfa",
+    "/ap/challenge",
+    "/ap/forgotpassword",
+    "/ap/register",
+    "/ax/claim",
+)
+
+_CAPTCHA_TEXT_PHRASES: tuple[str, ...] = (
+    "type the characters you see",
+    "enter the characters you see below",
+    "sorry, we just need to make sure you're not a robot",
+    "sorry, we just need to make sure you’re not a robot",
+    "to discuss automated access to amazon data",
+    "click the button below to continue shopping",
+)
+
+_CAPTCHA_TITLE_PHRASES: tuple[str, ...] = (
+    "robot check",
+    "bot check",
+    "amazon captcha",
+)
+
+_AUTH_TITLE_PHRASES: tuple[str, ...] = (
+    "amazon sign-in",
+    "amazon sign in",
+    "two-step verification",
+    "authentication required",
+    "sign-in",
+    "sign in",
+)
+
+_AUTH_INPUT_IDS: frozenset[str] = frozenset(
+    {
+        "ap_email",
+        "ap_email_login",
+        "ap_password",
+        "auth-mfa-otpcode",
+        "cvf-input-code",
+    }
+)
+
+_AUTH_INPUT_NAMES: frozenset[str] = frozenset(
+    {
+        "otpcode",
+        "email",
+        "password",
+    }
+)
+
+_KNOWN_ORDER_PAGE_SELECTOR = (
+    "#orderDetails, .order-details, #od-subtotals, .od-order-summary, "
+    "#ordersContainer, .order-history, .orders-list, "
+    "#printable-invoice, .printable-invoice, "
+    "#transactions-table, .transactions-container, .related-transactions, "
+    "#grocery-order, .grocery-order"
+)
+
+
+def _norm(text: str) -> str:
+    return _WS_RE.sub(" ", text).strip().lower()
+
+
+def _check_final_url(url: str, *, expected_marketplace: str) -> None:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise BrowserFetchError(
+            "off_marketplace_redirect",
+            "Browser navigated to a malformed final URL.",
+        ) from None
+
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = -1
+
+    if scheme != "https" or host != expected_marketplace or (port is not None and port != 443):
+        raise BrowserFetchError(
+            "off_marketplace_redirect",
+            "Browser navigated away from the configured Amazon marketplace.",
+        ) from None
+
+    decoded_path = unquote(parts.path or "").lower()
+    if any(marker in decoded_path for marker in _CAPTCHA_PATH_MARKERS):
+        raise BrowserFetchError(
+            "captcha_detected",
+            "Amazon presented a CAPTCHA or anti-bot challenge; resolve it manually in your local browser and retry.",
+        ) from None
+
+    if any(marker in decoded_path for marker in _AUTH_PATH_MARKERS):
+        raise BrowserFetchError(
+            "auth_required",
+            "Amazon browser session is signed out or requires sign-in/MFA; sign in manually in your local browser and retry.",
+        ) from None
+
+
+def _check_dom_gates(html: str) -> None:
+    if not html.strip():
+        raise BrowserFetchError(
+            "empty_page",
+            "Browser returned an empty HTML document.",
+        ) from None
+
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+            warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
+            soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        raise BrowserFetchError(
+            "malformed_html",
+            "Browser returned unreadable HTML markup.",
+        ) from None
+
+    # Strip active/non-rendered tags before inspecting DOM text so inline scripts cannot false-positive.
+    for tag in soup.find_all(["script", "style", "noscript", "template"]):
+        tag.decompose()
+
+    title_text = _norm(soup.title.get_text(" ", strip=True)) if soup.title is not None else ""
+    visible_text = _norm(soup.get_text(" ", strip=True))
+
+    # 1. CAPTCHA / anti-bot gates (checked before sign-in; never bypass or solve).
+    if any(phrase in title_text for phrase in _CAPTCHA_TITLE_PHRASES):
+        raise BrowserFetchError(
+            "captcha_detected",
+            "Amazon presented a CAPTCHA or anti-bot challenge; resolve it manually in your local browser and retry.",
+        ) from None
+
+    for form in soup.find_all("form"):
+        action = str(form.get("action", "")).strip().lower()
+        if "validatecaptcha" in action or "/captcha" in action:
+            raise BrowserFetchError(
+                "captcha_detected",
+                "Amazon presented a CAPTCHA or anti-bot challenge; resolve it manually in your local browser and retry.",
+            ) from None
+
+    for inp in soup.find_all("input"):
+        inp_id = str(inp.get("id", "")).strip().lower()
+        inp_name = str(inp.get("name", "")).strip().lower()
+        if inp_id == "captchacharacters" or inp_name == "field-keywords-captcha":
+            raise BrowserFetchError(
+                "captcha_detected",
+                "Amazon presented a CAPTCHA or anti-bot challenge; resolve it manually in your local browser and retry.",
+            ) from None
+
+    if any(phrase in visible_text for phrase in _CAPTCHA_TEXT_PHRASES):
+        raise BrowserFetchError(
+            "captcha_detected",
+            "Amazon presented a CAPTCHA or anti-bot challenge; resolve it manually in your local browser and retry.",
+        ) from None
+
+    # 2. Sign-in / MFA / CVF gates.
+    for form in soup.find_all("form"):
+        form_name = str(form.get("name", "")).strip().lower()
+        form_id = str(form.get("id", "")).strip().lower()
+        action = str(form.get("action", "")).strip().lower()
+        if (
+            form_name == "signin"
+            or form_id in {"ap_signin_form", "auth-mfa-form"}
+            or any(marker in action for marker in _AUTH_PATH_MARKERS)
+        ):
+            raise BrowserFetchError(
+                "auth_required",
+                "Amazon browser session is signed out or requires sign-in/MFA; sign in manually in your local browser and retry.",
+            ) from None
+
+    has_order_container = soup.select_one(_KNOWN_ORDER_PAGE_SELECTOR) is not None
+
+    for inp in soup.find_all("input"):
+        inp_type = str(inp.get("type", "")).strip().lower()
+        inp_id = str(inp.get("id", "")).strip().lower()
+        inp_name = str(inp.get("name", "")).strip().lower()
+        if inp_id in _AUTH_INPUT_IDS:
+            raise BrowserFetchError(
+                "auth_required",
+                "Amazon browser session is signed out or requires sign-in/MFA; sign in manually in your local browser and retry.",
+            ) from None
+        if inp_type == "password":
+            if not has_order_container or inp_name in {"password", "passwd", "pwd"}:
+                raise BrowserFetchError(
+                    "auth_required",
+                    "Amazon browser session is signed out or requires sign-in/MFA; sign in manually in your local browser and retry.",
+                ) from None
+        if inp_name in _AUTH_INPUT_NAMES and inp_type in {"", "text", "email", "tel", "number"}:
+            # Guard against false-positive search inputs: require an enclosing form targeting auth/cvf/signin
+            parent_form = inp.find_parent("form")
+            if parent_form is not None:
+                form_action = str(parent_form.get("action", "")).strip().lower()
+                if any(tok in form_action for tok in ("signin", "ap/", "cvf", "mfa", "verify")):
+                    raise BrowserFetchError(
+                        "auth_required",
+                        "Amazon browser session is signed out or requires sign-in/MFA; sign in manually in your local browser and retry.",
+                    ) from None
+
+    if any(phrase in title_text for phrase in _AUTH_TITLE_PHRASES):
+        # Match title strictly when it looks like a dedicated auth/sign-in page (not an order title)
+        if "order" not in title_text and "invoice" not in title_text and "transaction" not in title_text:
+            raise BrowserFetchError(
+                "auth_required",
+                "Amazon browser session is signed out or requires sign-in/MFA; sign in manually in your local browser and retry.",
+            ) from None
+
+
+def check_fetched_page(page: FetchedPage, *, marketplace: str) -> None:
+    """Inspect a fetched page's final URL and DOM, failing closed on redirects, auth, or CAPTCHA."""
+    expected_marketplace = validate_marketplace(marketplace)
+    _check_final_url(page.url, expected_marketplace=expected_marketplace)
+    _check_dom_gates(page.html)
+
+
+__all__ = ["check_fetched_page"]

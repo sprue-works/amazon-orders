@@ -113,7 +113,11 @@ def _validate_cmd() -> list[str]:
 
 
 def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k != "AMAZON_ORDERS_HTML_DIR"}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"AMAZON_ORDERS_HTML_DIR", "AMAZON_ORDERS_CDP_URL"}
+    }
     if extra:
         env.update(extra)
     return env
@@ -797,6 +801,21 @@ def test_cli_get_from_multiple_paths_env_var_and_validator_pipeline(tmp_path: Pa
         # Invalid date fails with exit 2 BEFORE touching a nonexistent path
         ["list", "--since", "2026-99-99", "--from", "/nonexistent/path/order.html"],
         ["list", "--unknown-flag", "value"],
+        # Browser source flag & conflict validation (always exit 2 with zero stdout)
+        ["list", "--source", "invalid"],
+        ["get", "111-0000001-0000001", "--source", "invalid"],
+        ["list", "--source", "browser", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+        ["list", "--source", "browser", "--html-dir", str(FIXTURES_DIR)],
+        ["list", "--from", str(FIXTURES_DIR / "order_details_standard.html"), "--cdp-url", "http://127.0.0.1:9222"],
+        ["list", "--html-dir", str(FIXTURES_DIR), "--cdp-url", "http://127.0.0.1:9222"],
+        ["list", "--source", "local", "--cdp-url", "http://127.0.0.1:9222"],
+        ["list", "--source", "local", "--marketplace", "www.amazon.co.uk"],
+        ["list", "--from", str(FIXTURES_DIR / "order_details_standard.html"), "--marketplace", "www.amazon.co.uk"],
+        ["list", "--cdp-url", "http://example.com:9222"],
+        ["list", "--cdp-url", "https://127.0.0.1:9222"],
+        ["list", "--cdp-url", "http://user:pass@127.0.0.1:9222"],
+        ["list", "--source", "browser", "--marketplace", "evil.example"],
+        ["list", "--marketplace", "www.amazon.co.uk"],
     ],
 )
 def test_cli_usage_and_argument_validation_errors_exit_2(argv: list[str]) -> None:
@@ -813,6 +832,43 @@ def test_cli_whitespace_only_env_var_exits_2() -> None:
     assert proc.returncode == 2
     assert proc.stdout == b""
     assert "error [missing_input]" in proc.stderr.decode("utf-8")
+
+    # Conflicting env vars without --source fail with exit 2
+    proc_both = _run_cli(
+        "list",
+        env={
+            "AMAZON_ORDERS_HTML_DIR": str(FIXTURES_DIR),
+            "AMAZON_ORDERS_CDP_URL": "http://127.0.0.1:9222",
+        },
+    )
+    assert proc_both.returncode == 2
+    assert proc_both.stdout == b""
+    assert "error [conflicting_sources]" in proc_both.stderr.decode("utf-8")
+
+    # Non-loopback AMAZON_ORDERS_CDP_URL fails with exit 2 without echoing canary
+    proc_bad_env = _run_cli(
+        "list",
+        env={"AMAZON_ORDERS_CDP_URL": "http://CANARY_REMOTE_CDP_999.example:9222"},
+    )
+    assert proc_bad_env.returncode == 2
+    assert proc_bad_env.stdout == b""
+    stderr_bad = proc_bad_env.stderr.decode("utf-8")
+    assert "error [invalid_cdp_url]" in stderr_bad
+    assert "CANARY_REMOTE_CDP_999" not in stderr_bad
+
+    # Explicit --source local overrides conflicting AMAZON_ORDERS_CDP_URL
+    proc_local_override = _run_cli(
+        "list",
+        "--source",
+        "local",
+        env={
+            "AMAZON_ORDERS_HTML_DIR": str(FIXTURES_DIR / "order_details_digital.html"),
+            "AMAZON_ORDERS_CDP_URL": "http://bad.example:9222",
+        },
+    )
+    # LocalHtmlSource directories_only rejects a regular file -> exit 1 (proves local path was chosen, not CDP error 2!)
+    assert proc_local_override.returncode == 1
+    assert "error [not_directory]" in proc_local_override.stderr.decode("utf-8")
 
 
 def test_cli_runtime_errors_exit_1_with_zero_stdout(tmp_path: Path) -> None:

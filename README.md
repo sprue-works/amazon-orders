@@ -30,6 +30,56 @@ uv run --frozen amazon-orders get 111-0000001-0000001 \
 AMAZON_ORDERS_HTML_DIR=/path/to/saved-html uv run --frozen amazon-orders list
 ```
 
+### Live Local Browser Fetching (macOS Loopback CDP)
+
+`amazon-orders` can fetch live Amazon order history directly from an **owner-signed-in local browser** over a loopback-only Chrome DevTools Protocol (CDP) port — with **zero** Node/npm dependencies, zero Playwright downloads, zero stored credentials, zero cookie export, and zero raw HTML written to disk.
+
+1. Launch a local Chromium-based browser on macOS with remote debugging bound strictly to loopback (`127.0.0.1:9222`), and sign in to Amazon manually in that browser profile:
+
+```sh
+# Google Chrome (dedicated profile directory so your daily browser stays separate)
+/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome \
+  --remote-debugging-port=9222 \
+  --remote-debugging-address=127.0.0.1 \
+  --user-data-dir="$HOME/.cache/amazon-orders-chrome-profile"
+
+# Chromium
+/Applications/Chromium.app/Contents/MacOS/Chromium \
+  --remote-debugging-port=9222 \
+  --remote-debugging-address=127.0.0.1 \
+  --user-data-dir="$HOME/.cache/amazon-orders-chrome-profile"
+
+# Arc
+/Applications/Arc.app/Contents/MacOS/Arc \
+  --remote-debugging-port=9222 \
+  --remote-debugging-address=127.0.0.1
+```
+
+2. Run `amazon-orders list` or `amazon-orders get` against the local browser:
+
+```sh
+# Fetch orders placed in [2026-02-01, 2026-03-01) plus connected transactions (defaults to http://127.0.0.1:9222)
+uv run --frozen amazon-orders list \
+  --source browser \
+  --since 2026-02-01 \
+  --before 2026-03-01
+
+# Specify a custom loopback CDP URL or allowlisted Amazon marketplace
+uv run --frozen amazon-orders get 111-0000001-0000001 \
+  --cdp-url http://127.0.0.1:9222 \
+  --marketplace www.amazon.co.uk
+
+# Or set AMAZON_ORDERS_CDP_URL when --from / --html-dir are omitted
+AMAZON_ORDERS_CDP_URL=http://127.0.0.1:9222 uv run --frozen amazon-orders list \
+  --since 2026-02-01 \
+  | uv run --frozen amazon-orders-validate --stream - --expect-source amazon
+```
+
+**Security & fail-closed guarantees:**
+- **Loopback-only CDP:** `--cdp-url` / `AMAZON_ORDERS_CDP_URL` accept only loopback HTTP endpoints (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), bypass `HTTP_PROXY`/`ALL_PROXY`, reject redirects, and verify resolved IPs are loopback.
+- **No credential or cookie handling:** Sign-in and MFA stay strictly inside your local browser; `amazon-orders` never prompts for passwords/MFA codes, never calls `Network.getCookies`, and never writes raw HTML to disk.
+- **Ephemeral tabs & fail-closed gates:** Each page fetch opens a temporary tab, extracts rendered DOM HTML, and always closes the tab in a `finally` block. Sign-in redirects, MFA prompts, CAPTCHA/anti-bot challenges, or off-marketplace redirects immediately fail closed with exit code `1` and a redacted `stderr` message (never attempting to bypass or solve CAPTCHAs).
+
 ### Installed Tool Usage (`uv tool install`) & Unix Pipeline Validation
 
 ```sh
@@ -51,17 +101,22 @@ amazon-orders list --html-dir /path/to/saved-html \
   - `2` — CLI usage or argument validation error
   - `130` — interrupted by `SIGINT` (`Ctrl-C`)
 
-### Pluggable `PageFetcher` Interface (for Future Live Fetching `#21`)
+### Pluggable `PageFetcher` Interface
 
-All querying, date-range filtering, transaction linking, and contract validation live in [`src/amazon_orders/query.py`](src/amazon_orders/query.py) (independent of Cyclopts) over the [`PageFetcher`](src/amazon_orders/sources.py) protocol (`fetch_pages`, `fetch_order_pages`, `fetch_list_pages`). Today the CLI reads offline local captures via `LocalHtmlSource` (loading the full local capture set via `fetch_pages()` so saved details, invoices, digital/grocery pages, layout-drift checks, and post-window connected transactions combine identically across `get` and `list`). A future live browser fetcher (`BrowserPageFetcher`, `#21`) implements `PageFetcher`—serving scoped fetches via `fetch_order_pages(order_id)` and `fetch_list_pages(since=..., before=...)` (returning pages covering `[since, before)` orders plus their connected transaction pages)—and plugs directly into `get_order_snapshots` and `list_snapshots`, which enforce authoritative `[since, before)` filtering, deduplication, and `ContractValidator` verification:
+All querying, date-range filtering, transaction linking, and contract validation live in [`src/amazon_orders/query.py`](src/amazon_orders/query.py) (independent of Cyclopts) over the [`PageFetcher`](src/amazon_orders/sources.py) protocol (`fetch_pages`, `fetch_order_pages`, `fetch_list_pages`). Both offline local captures (`LocalHtmlSource`) and the live loopback CDP browser fetcher (`BrowserPageFetcher` under [`src/amazon_orders/fetch/`](src/amazon_orders/fetch/)) implement `PageFetcher` and plug directly into `get_order_snapshots` and `list_snapshots`, which enforce authoritative `[since, before)` filtering, deduplication, and `ContractValidator` verification:
 
 ```python
+from amazon_orders.fetch import BrowserPageFetcher
 from amazon_orders.query import get_order_snapshots, list_snapshots
 from amazon_orders.sources import LocalHtmlSource
 
+# Offline local HTML captures
 source = LocalHtmlSource("/path/to/saved-html")
 records = list_snapshots(source, since="2026-01-01", before="2026-02-01")
-one_order = get_order_snapshots(source, "111-0000001-0000001")
+
+# Live owner-signed-in local browser over loopback CDP
+with BrowserPageFetcher(cdp_url="http://127.0.0.1:9222") as browser:
+    one_order = get_order_snapshots(browser, "111-0000001-0000001")
 ```
 
 ## Local Offline Validation
@@ -156,6 +211,7 @@ result = sanitize_files(
 - [`docs/fixtures-v1.md`](docs/fixtures-v1.md) — Offline synthetic snapshot fixture suite layout, evidence classification, and per-case assertions.
 - [`src/amazon_orders/contract/`](src/amazon_orders/contract/) — Reusable Python contract library (`models.py`, `validator.py`, `currencies.py`) and Cyclopts offline validation CLI (`cli.py`).
 - [`src/amazon_orders/sources.py`](src/amazon_orders/sources.py) — Pluggable `PageFetcher` protocol, `PageDocument`, and offline `LocalHtmlSource`.
+- [`src/amazon_orders/fetch/`](src/amazon_orders/fetch/) — Zero-dependency stdlib loopback CDP transport (`CdpBrowserTransport`), `BrowserTransport` protocol, fail-closed auth/CAPTCHA guards, and `BrowserPageFetcher`.
 - [`src/amazon_orders/html/`](src/amazon_orders/html/) — Stateless offline Amazon HTML view detectors, parsers, and single-invocation view combiner (`combiner.py`, `parsers.py`, `detectors.py`, `errors.py`, `types.py`).
 - [`src/amazon_orders/query.py`](src/amazon_orders/query.py) — Pure Python stateless snapshot query layer (`get_order_snapshots`, `list_snapshots`) over any `PageFetcher`.
 - [`src/amazon_orders/cli.py`](src/amazon_orders/cli.py) — Stateless Cyclopts `amazon-orders` CLI (`get`, `list`).
@@ -166,4 +222,5 @@ result = sanitize_files(
 - [`tests/test_sanitize.py`](tests/test_sanitize.py) — Executable offline pytest suite covering HTML DOM preservation, multi-file deterministic pseudonymization, planted privacy canary redaction, fail-closed auditing, non-in-place path safety, and subprocess CLI behavior.
 - [`tests/test_html.py`](tests/test_html.py) — Executable offline pytest suite covering `PageFetcher`/`LocalHtmlSource`, HTML view detection/parsing, multi-view combining, transaction deduplication, layout drift, and privacy canary redaction.
 - [`tests/test_cli.py`](tests/test_cli.py) — Executable unit and subprocess pytest suite covering `query.py`, `amazon-orders get`/`list`, `[since, before)` boundary semantics, shared-payment deduplication, Unix piping into `amazon-orders-validate`, exit codes `0`/`1`/`2`, and privacy canary redaction on `stderr`.
+- [`tests/test_fetch.py`](tests/test_fetch.py) — Strictly offline unit and localhost loopback fake-CDP HTTP/WebSocket integration tests covering `CdpBrowserTransport`, `BrowserPageFetcher`, pagination, date-window early stopping, link allowlisting, sign-in/CAPTCHA fail-closed guards, tab cleanup, and end-to-end CLI piping.
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Minimal GitHub Actions CI running `uv run --frozen pytest` on pull requests and pushes to `main`.
