@@ -158,6 +158,10 @@ class FakeLoopbackCdpServer:
         send_ping_before_eval: bytes | None = None,
         nav_error_urls: set[str] | None = None,
         eval_exception_urls: set[str] | None = None,
+        close_target_returns_false: bool = False,
+        corrupt_eval_frame_urls: set[str] | None = None,
+        crash_urls: set[str] | None = None,
+        stale_about_blank_urls: set[str] | None = None,
     ) -> None:
         self._pages = dict(pages)
         self._version_redirect_to = version_redirect_to
@@ -166,12 +170,18 @@ class FakeLoopbackCdpServer:
         self._send_ping_before_eval = send_ping_before_eval
         self._nav_error_urls = set(nav_error_urls or ())
         self._eval_exception_urls = set(eval_exception_urls or ())
+        self._close_target_returns_false = close_target_returns_false
+        self._corrupt_eval_frame_urls = set(corrupt_eval_frame_urls or ())
+        self._crash_urls = set(crash_urls or ())
+        self._stale_about_blank_urls = set(stale_about_blank_urls or ())
 
         self.methods_seen: list[str] = []
         self.created_targets: list[str] = []
         self.closed_targets: list[str] = []
         self.pongs_received: list[bytes] = []
         self.all_client_frames_masked: bool = True
+        self.server_errors: list[str] = []
+        self._target_counter = 0
         self._lock = threading.Lock()
 
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -258,8 +268,11 @@ class FakeLoopbackCdpServer:
                 return
 
             conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        except Exception:
+        except (EOFError, OSError, TimeoutError):
             pass
+        except Exception as exc:
+            with self._lock:
+                self.server_errors.append(f"{type(exc).__name__}: {exc}")
         finally:
             try:
                 conn.close()
@@ -311,9 +324,9 @@ class FakeLoopbackCdpServer:
             _ws_send_server_frame(conn, 0x1, raw, fin=True)
 
     def _serve_ws(self, conn: socket.socket, buf: bytearray) -> None:
-        target_counter = 0
         sessions_to_target: dict[str, str] = {}
         target_urls: dict[str, str] = {}
+        stale_emitted: set[str] = set()
 
         while not self._stop.is_set():
             try:
@@ -343,11 +356,11 @@ class FakeLoopbackCdpServer:
                 self.methods_seen.append(method)
 
             if method == "Target.createTarget":
-                target_counter += 1
-                tid = f"target-{target_counter}"
-                target_urls[tid] = params.get("url", "about:blank")
                 with self._lock:
+                    self._target_counter += 1
+                    tid = f"target-{self._target_counter}"
                     self.created_targets.append(tid)
+                target_urls[tid] = params.get("url", "about:blank")
                 self._send_json_text(conn, {"id": cmd_id, "result": {"targetId": tid}})
 
             elif method == "Target.attachToTarget":
@@ -372,12 +385,20 @@ class FakeLoopbackCdpServer:
                             "result": {"frameId": "F1", "errorText": "net::ERR_CONNECTION_REFUSED"},
                         },
                     )
+                elif req_url in self._crash_urls:
+                    self._send_json_text(
+                        conn,
+                        {"id": cmd_id, "sessionId": session_id, "result": {"frameId": "F1"}},
+                    )
+                    self._send_json_text(
+                        conn,
+                        {"method": "Inspector.targetCrashed", "sessionId": session_id, "params": {}},
+                    )
                 else:
                     self._send_json_text(
                         conn,
                         {"id": cmd_id, "sessionId": session_id, "result": {"frameId": "F1"}},
                     )
-                    # Emit an unrelated event first, then Page.loadEventFired
                     self._send_json_text(
                         conn,
                         {"method": "Page.domContentEventFired", "sessionId": session_id, "params": {"timestamp": 1.0}},
@@ -390,6 +411,10 @@ class FakeLoopbackCdpServer:
             elif method == "Runtime.evaluate":
                 tid = sessions_to_target[session_id]
                 req_url = target_urls[tid]
+                if req_url in self._corrupt_eval_frame_urls:
+                    # Send a protocol-violating RSV1 frame and drop socket to test reconnect cleanup
+                    conn.sendall(bytes([0xC1, 0x02]) + b"hi")
+                    break
                 if req_url in self._eval_exception_urls:
                     self._send_json_text(
                         conn,
@@ -398,6 +423,22 @@ class FakeLoopbackCdpServer:
                             "sessionId": session_id,
                             "result": {"exceptionDetails": {"text": "CANARY_EVAL_SECRET_ERR"}},
                         },
+                    )
+                    continue
+                if req_url in self._stale_about_blank_urls and tid not in stale_emitted:
+                    stale_emitted.add(tid)
+                    self._send_json_text(
+                        conn,
+                        {
+                            "id": cmd_id,
+                            "sessionId": session_id,
+                            "result": {"result": {"type": "object", "value": {"url": "about:blank", "html": "<html></html>"}}},
+                        },
+                    )
+                    # Follow up with the real page load event
+                    self._send_json_text(
+                        conn,
+                        {"method": "Page.loadEventFired", "sessionId": session_id, "params": {"timestamp": 1.5}},
                     )
                     continue
                 if self._send_ping_before_eval is not None and self._fragment_eval_bytes == 0:
@@ -420,7 +461,10 @@ class FakeLoopbackCdpServer:
                 tid = params["targetId"]
                 with self._lock:
                     self.closed_targets.append(tid)
-                self._send_json_text(conn, {"id": cmd_id, "result": {"success": True}})
+                self._send_json_text(
+                    conn,
+                    {"id": cmd_id, "result": {"success": not self._close_target_returns_false}},
+                )
 
             else:
                 self._send_json_text(
@@ -877,18 +921,17 @@ def test_browser_fetcher_bounded_max_pages_and_byte_limits() -> None:
     empty_tx = """<!DOCTYPE html><html><head><title>Your Payments - Transactions</title></head>
     <body><main class="transactions-container"><h1>Related Transactions</h1><p>0 transactions</p></main></body></html>"""
 
-    # 1. max_pages=1 stops after first history page without requesting startIndex=10
+    # 1. max_pages=1 fails closed with page_limit_exceeded when next link remains (never silently truncates!)
     t_pages = MockBrowserTransport(
         {
             u_hist1: FetchedPage(url=u_hist1, html=p1, observed_at=OBS_T1),
-            u_dig: FetchedPage(url=u_dig, html=_fixture_html("order_details_digital.html"), observed_at=OBS_T1),
-            u_tx: FetchedPage(url=u_tx, html=empty_tx, observed_at=OBS_T1),
         }
     )
     with BrowserPageFetcher(t_pages, max_pages=1) as fetcher:
-        docs = fetcher.fetch_pages()
-    assert t_pages.visited_urls == [u_hist1, u_dig, u_tx]
-    assert len(docs) == 3
+        with pytest.raises(BrowserFetchError) as page_lim_exc:
+            fetcher.fetch_pages()
+    assert page_lim_exc.value.code == "page_limit_exceeded"
+    assert t_pages.visited_urls == [u_hist1]
 
     # 2. max_html_bytes exceeded fails closed
     t_big = MockBrowserTransport(
@@ -914,13 +957,21 @@ def test_browser_fetcher_bounded_max_pages_and_byte_limits() -> None:
             fetcher.fetch_order_pages("D01-0000005-0000004")
     assert total_exc.value.code == "total_size_exceeded"
 
-    # 4. Empty half-open window [d, d) makes zero browser calls
+    # 4. Empty half-open window [d, d) makes zero browser calls (even when order_ids supplied)
     t_empty = MockBrowserTransport({})
     with BrowserPageFetcher(t_empty) as fetcher:
         assert fetcher.fetch_list_pages(since=_dt.date(2026, 2, 1), before=_dt.date(2026, 2, 1)) == ()
+        assert (
+            fetcher.fetch_pages(
+                order_ids=["D01-0000005-0000004"],
+                since=_dt.date(2026, 2, 1),
+                before=_dt.date(2026, 2, 1),
+            )
+            == ()
+        )
     assert t_empty.visited_urls == []
 
-    # 5. Pagination cycle terminates cleanly without infinite loop
+    # 5. Pagination cycle fails closed with pagination_cycle (never silently truncates!)
     p_cycle = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
     <main id="ordersContainer" class="order-history">
       <article class="order-card"><div class="order-header">
@@ -933,14 +984,12 @@ def test_browser_fetcher_bounded_max_pages_and_byte_limits() -> None:
     t_cycle = MockBrowserTransport(
         {
             u_hist1: FetchedPage(url=u_hist1, html=p_cycle, observed_at=OBS_T1),
-            u_dig: FetchedPage(url=u_dig, html=_fixture_html("order_details_digital.html"), observed_at=OBS_T1),
-            u_tx: FetchedPage(url=u_tx, html=empty_tx, observed_at=OBS_T1),
         }
     )
     with BrowserPageFetcher(t_cycle, max_pages=5) as fetcher:
-        docs_cycle = fetcher.fetch_pages()
-    assert t_cycle.visited_urls == [u_hist1, u_dig, u_tx]
-    assert len(docs_cycle) == 3
+        with pytest.raises(BrowserFetchError) as cyc_exc:
+            fetcher.fetch_pages()
+    assert cyc_exc.value.code == "pagination_cycle"
 
     # 6. max_orders exceeded fails closed
     t_max_ord = MockBrowserTransport(
@@ -953,19 +1002,28 @@ def test_browser_fetcher_bounded_max_pages_and_byte_limits() -> None:
             fetcher.fetch_list_pages()
     assert ord_exc.value.code == "order_limit_exceeded"
 
-    # 7. fetch_pages(order_ids=...) rejects bare string and supports bounded sequence
+    # 7. fetch_pages(order_ids=...) rejects bare string, deduplicates BEFORE max_orders, and enforces date bounds
     t_oids = MockBrowserTransport(
         {
             u_dig: FetchedPage(url=u_dig, html=_fixture_html("order_details_digital.html"), observed_at=OBS_T1),
             u_tx: FetchedPage(url=u_tx, html=empty_tx, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_oids) as fetcher:
+    with BrowserPageFetcher(t_oids, max_orders=1) as fetcher:
         with pytest.raises(BrowserFetchError) as bare_exc:
             fetcher.fetch_pages(order_ids="D01-0000005-0000004")  # type: ignore[arg-type]
         assert bare_exc.value.code == "invalid_filter"
-        oid_docs = fetcher.fetch_pages(order_ids=["D01-0000005-0000004"])
-    assert len(oid_docs) == 2
+        # Duplicate IDs deduplicated before max_orders=1 check
+        oid_docs = fetcher.fetch_pages(order_ids=["D01-0000005-0000004", "D01-0000005-0000004"])
+        assert len(oid_docs) == 2
+        # Combined order_ids + out-of-window date filter returns ()
+        assert (
+            fetcher.fetch_pages(
+                order_ids=["D01-0000005-0000004"],
+                since=_dt.date(2026, 3, 1),
+            )
+            == ()
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1210,7 +1268,7 @@ def test_subprocess_cli_auth_captcha_and_unreachable_fail_closed_redacted() -> N
         assert "CANARY_CAP_999" not in err
         assert srv_cap.closed_targets == srv_cap.created_targets
 
-    # 3. Unreachable local CDP port exits 1 cleanly
+    # 3. Unreachable local CDP port exits 1 cleanly with instant ECONNREFUSED
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         unused_port = s.getsockname()[1]
@@ -1219,8 +1277,303 @@ def test_subprocess_cli_auth_captcha_and_unreachable_fail_closed_redacted() -> N
         stdin=subprocess.DEVNULL,
         capture_output=True,
         env=_clean_env(),
+        timeout=15,
         check=False,
     )
     assert proc_down.returncode == 1
     assert proc_down.stdout == b""
     assert "error [browser_unreachable]:" in proc_down.stderr.decode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 5. Round 1 Cross-Model Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_r1_related_transactions_pagination_and_unsupported_next_control() -> None:
+    u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
+    u_tx1 = "https://www.amazon.com/cpe/yourpayments/transactions"
+    u_tx2 = "https://www.amazon.com/cpe/yourpayments/transactions?page=2"
+
+    tx_page1 = """<!DOCTYPE html><html lang="en"><head><title>Your Payments - Transactions</title></head><body>
+    <main class="transactions-container"><h1>Related Transactions</h1>
+      <section data-status="completed"><table class="transactions"><tbody>
+        <tr class="transaction-row">
+          <td class="tx-date">March 10, 2026</td>
+          <td class="tx-tender">Visa ending in 9999</td>
+          <td class="tx-orders">Order #111-9999999-9999999</td>
+          <td class="tx-amount">-$9.00</td>
+        </tr>
+      </tbody></table></section>
+      <div class="a-pagination"><ul><li class="a-last"><a rel="next" href="/cpe/yourpayments/transactions?page=2">Next</a></li></ul></div>
+    </main></body></html>"""
+    tx_page2 = _fixture_html("related_transactions_multi_group.html")
+
+    transport = MockBrowserTransport(
+        {
+            u_det: FetchedPage(url=u_det, html=_fixture_html("order_details_standard.html"), observed_at=OBS_T1),
+            u_tx1: FetchedPage(url=u_tx1, html=tx_page1, observed_at=OBS_T1),
+            u_tx2: FetchedPage(url=u_tx2, html=tx_page2, observed_at=OBS_T1),
+        }
+    )
+    with BrowserPageFetcher(transport) as fetcher:
+        recs = get_order_snapshots(fetcher, "111-0000001-0000001")
+    assert transport.visited_urls == [u_det, u_tx1, u_tx2]
+    assert [r.kind for r in recs] == ["order", "charge"]
+
+    # Non-link form/button Next control fails closed instead of silently dropping page 2
+    tx_form_next = tx_page1.replace(
+        '<a rel="next" href="/cpe/yourpayments/transactions?page=2">Next</a>',
+        '<form method="post"><input type="submit" value="Next Page"></form>',
+    )
+    t_unsup = MockBrowserTransport(
+        {
+            u_det: FetchedPage(url=u_det, html=_fixture_html("order_details_standard.html"), observed_at=OBS_T1),
+            u_tx1: FetchedPage(url=u_tx1, html=tx_form_next, observed_at=OBS_T1),
+        }
+    )
+    with BrowserPageFetcher(t_unsup) as fetcher:
+        with pytest.raises(BrowserFetchError) as exc_info:
+            fetcher.fetch_order_pages("111-0000001-0000001")
+    assert exc_info.value.code == "unsupported_pagination"
+
+
+def test_r1_time_filter_year_expansion_undated_cards_empty_pages_and_ascending_dates() -> None:
+    u_hist = "https://www.amazon.com/your-orders/orders"
+    u_y2026 = "https://www.amazon.com/your-orders/orders?timeFilter=year-2026"
+    u_y2025 = "https://www.amazon.com/your-orders/orders?timeFilter=year-2025"
+    u_y2025_p2 = "https://www.amazon.com/your-orders/orders?timeFilter=year-2025&startIndex=10"
+    u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
+    u_tx = "https://www.amazon.com/cpe/yourpayments/transactions"
+
+    # Initial page is rolling months-3 (observed 2026-03-15) with year-2026, year-2025, year-2024 options
+    hist_months3 = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <select name="timeFilter">
+        <option value="months-3" selected>past 3 months</option>
+        <option value="year-2026">2026</option>
+        <option value="year-2025">2025</option>
+        <option value="year-2024">2024</option>
+      </select>
+      <p>0 orders placed in past 3 months</p>
+    </main></body></html>"""
+
+    # year-2026 page has an UNDATED card whose details page carries January 10, 2026!
+    hist_2026 = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <article class="order-card"><div class="order-header">
+        <span class="order-total">Total: $43.20</span>
+        <span class="order-id">Order # 111-0000001-0000001</span>
+      </div></article>
+    </main></body></html>"""
+
+    # year-2025 page 1 is empty WITH a valid next link -> must continue to page 2!
+    hist_2025_empty = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <p>0 orders</p>
+      <a rel="next" href="/your-orders/orders?timeFilter=year-2025&amp;startIndex=10">Next</a>
+    </main></body></html>"""
+    hist_2025_p2 = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history"><p>0 orders</p></main></body></html>"""
+
+    t = MockBrowserTransport(
+        {
+            u_hist: FetchedPage(url=u_hist, html=hist_months3, observed_at=OBS_T1),
+            u_y2026: FetchedPage(url=u_y2026, html=hist_2026, observed_at=OBS_T1),
+            u_y2025: FetchedPage(url=u_y2025, html=hist_2025_empty, observed_at=OBS_T1),
+            u_y2025_p2: FetchedPage(url=u_y2025_p2, html=hist_2025_p2, observed_at=OBS_T1),
+            u_det: FetchedPage(url=u_det, html=_fixture_html("order_details_standard.html"), observed_at=OBS_T1),
+            u_tx: FetchedPage(url=u_tx, html=_fixture_html("related_transactions_multi_group.html"), observed_at=OBS_T1),
+        }
+    )
+    with BrowserPageFetcher(t) as fetcher:
+        recs = list_snapshots(fetcher, since="2025-06-01", before="2026-02-01")
+    # Crawled months-3 -> year-2026 -> year-2025 -> year-2025 p2 (and skipped year-2024!),
+    # recovered undated card's date from details page!
+    assert t.visited_urls == [u_hist, u_y2026, u_y2025, u_y2025_p2, u_det, u_tx]
+    assert [r.id for r in recs if r.kind == "order"] == ["111-0000001-0000001"]
+
+    # Ascending dates on page 1 must NOT early-stop before page 2!
+    asc_p1 = _fixture_html("order_history_multi.html").replace(
+        "</main>",
+        '<a rel="next" href="/your-orders/orders?startIndex=10">Next</a></main>',
+    )
+    asc_p2 = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <article class="order-card"><div class="order-header">
+        <span class="order-date">Order Placed: February 8, 2026</span>
+        <span class="order-total">Total: $14.99</span>
+        <span class="order-id">Order # D01-0000005-0000004</span>
+      </div></article>
+    </main></body></html>"""
+    u_p2 = "https://www.amazon.com/your-orders/orders?startIndex=10"
+    u_dig = "https://www.amazon.com/gp/your-account/order-details?orderID=D01-0000005-0000004"
+    t_asc = MockBrowserTransport(
+        {
+            u_hist: FetchedPage(url=u_hist, html=asc_p1, observed_at=OBS_T1),
+            u_p2: FetchedPage(url=u_p2, html=asc_p2, observed_at=OBS_T1),
+            u_dig: FetchedPage(url=u_dig, html=_fixture_html("order_details_digital.html"), observed_at=OBS_T1),
+            u_tx: FetchedPage(
+                url=u_tx,
+                html='<!DOCTYPE html><html lang="en"><head><title>Your Payments - Transactions</title></head><body><main class="transactions-container"><h1>Related Transactions</h1><p>0 transactions</p></main></body></html>',
+                observed_at=OBS_T1,
+            ),
+        }
+    )
+    with BrowserPageFetcher(t_asc) as fetcher:
+        asc_recs = list_snapshots(fetcher, since="2026-01-19", before="2026-03-01")
+    assert u_p2 in t_asc.visited_urls
+    assert [r.id for r in asc_recs if r.kind == "order"] == ["D01-0000005-0000004"]
+
+
+def test_r1_view_and_order_mismatch_and_popover_invoice_and_scoped_tx_preference() -> None:
+    u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
+    u_inv = "https://www.amazon.com/gp/css/summary/print.html?orderID=111-0000001-0000001"
+    u_tx_scoped = "https://www.amazon.com/cpe/yourpayments/transactions?orderId=111-0000001-0000001"
+
+    # 1. Invoice inside `.a-popover-preload` IS discovered, and order-scoped tx link beats earlier generic link!
+    det_popover = _fixture_html("order_details_standard.html").replace(
+        "</main>",
+        """
+        <div class="a-popover-preload" id="a-popover-invoice">
+          <a href="/gp/css/summary/print.html?orderID=111-0000001-0000001">Printable Order Summary</a>
+        </div>
+        <a href="/cpe/yourpayments/transactions">Your payments</a>
+        <a href="/cpe/yourpayments/transactions?orderId=111-0000001-0000001">Related transactions</a>
+        </main>
+        """,
+    )
+    t_ok = MockBrowserTransport(
+        {
+            u_det: FetchedPage(url=u_det, html=det_popover, observed_at=OBS_T1),
+            u_inv: FetchedPage(url=u_inv, html=_fixture_html("printable_invoice_standard.html"), observed_at=OBS_T1),
+            u_tx_scoped: FetchedPage(
+                url=u_tx_scoped,
+                html=_fixture_html("related_transactions_multi_group.html"),
+                observed_at=OBS_T1,
+            ),
+        }
+    )
+    with BrowserPageFetcher(t_ok) as fetcher:
+        recs = get_order_snapshots(fetcher, "111-0000001-0000001")
+    assert t_ok.visited_urls == [u_det, u_inv, u_tx_scoped]
+    assert [r.kind for r in recs] == ["order", "charge"]
+
+    # 2. Details returning a DIFFERENT order fails closed with order_mismatch!
+    t_wrong_ord = MockBrowserTransport(
+        {
+            u_det: FetchedPage(url=u_det, html=_fixture_html("order_details_digital.html"), observed_at=OBS_T1),
+        }
+    )
+    with BrowserPageFetcher(t_wrong_ord) as fetcher:
+        with pytest.raises(BrowserFetchError) as mismatch_exc:
+            fetcher.fetch_order_pages("111-0000001-0000001")
+    assert mismatch_exc.value.code == "order_mismatch"
+
+    # 3. Transactions redirecting to order history fails closed with unexpected_redirect!
+    t_bad_redir = MockBrowserTransport(
+        {
+            u_det: FetchedPage(url=u_det, html=_fixture_html("order_details_standard.html"), observed_at=OBS_T1),
+            "https://www.amazon.com/cpe/yourpayments/transactions": FetchedPage(
+                url="https://www.amazon.com/your-orders/orders",
+                html=_fixture_html("order_history_multi.html"),
+                observed_at=OBS_T1,
+            ),
+        }
+    )
+    with BrowserPageFetcher(t_bad_redir) as fetcher:
+        with pytest.raises(BrowserFetchError) as redir_exc:
+            fetcher.fetch_order_pages("111-0000001-0000001")
+    assert redir_exc.value.code == "unexpected_redirect"
+
+
+def test_r1_visibility_aware_guards_inline_mfa_dialog_and_broader_auth_paths() -> None:
+    # 1. Hidden challenge help text does NOT false-positive on a legitimate order page
+    html_hidden_help = _fixture_html("order_details_standard.html").replace(
+        "</main>",
+        '<div class="a-hidden">If you see Enter the characters you see below, refresh your browser.</div></main>',
+    )
+    check_fetched_page(
+        FetchedPage(
+            url="https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001",
+            html=html_hidden_help,
+            observed_at=OBS_T1,
+        ),
+        marketplace="www.amazon.com",
+    )
+
+    # 2. Visible inline two-step verification dialog on an order page DOES fail closed
+    html_inline_mfa = _fixture_html("order_details_standard.html").replace(
+        "</main>",
+        '<div role="dialog"><h2>Two-Step Verification</h2><p>Enter your verification code</p><input type="text"><button>Continue</button></div></main>',
+    )
+    with pytest.raises(BrowserFetchError) as mfa_exc:
+        check_fetched_page(
+            FetchedPage(
+                url="https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001",
+                html=html_inline_mfa,
+                observed_at=OBS_T1,
+            ),
+            marketplace="www.amazon.com",
+        )
+    assert mfa_exc.value.code == "auth_required"
+
+    # 3. Broader /ap/* and /ax/* paths fail closed
+    for auth_url in (
+        "https://www.amazon.com/ap/accountfixup/step",
+        "https://www.amazon.com/ax/account/verify",
+    ):
+        with pytest.raises(BrowserFetchError) as path_exc:
+            check_fetched_page(
+                FetchedPage(url=auth_url, html="<html><body>Step</body></html>", observed_at=OBS_T1),
+                marketplace="www.amazon.com",
+            )
+        assert path_exc.value.code == "auth_required"
+
+
+def test_r1_cdp_cleanup_verification_reconnect_after_desync_crash_and_stale_blank() -> None:
+    u_ok = "https://www.amazon.com/gp/your-account/order-details?orderID=D01-0000005-0000004"
+
+    # 1. Target.closeTarget returning success=False fails closed with tab_cleanup_failed!
+    with FakeLoopbackCdpServer(
+        {u_ok: (u_ok, _fixture_html("order_details_digital.html"))},
+        close_target_returns_false=True,
+    ) as srv_bad_close:
+        with CdpBrowserTransport(srv_bad_close.cdp_url) as t:
+            with pytest.raises(BrowserFetchError) as close_exc:
+                t.fetch_url(u_ok)
+        assert close_exc.value.code == "tab_cleanup_failed"
+        assert srv_bad_close.server_errors == []
+
+    # 2. Protocol error mid-eval closes WS, then best-effort reconnect STILL closes the ephemeral tab!
+    with FakeLoopbackCdpServer(
+        {u_ok: (u_ok, _fixture_html("order_details_digital.html"))},
+        corrupt_eval_frame_urls={u_ok},
+    ) as srv_desync:
+        with CdpBrowserTransport(srv_desync.cdp_url) as t:
+            with pytest.raises(BrowserFetchError) as proto_exc:
+                t.fetch_url(u_ok)
+        assert proto_exc.value.code == "cdp_protocol_error"
+        assert len(srv_desync.created_targets) == 1
+        assert srv_desync.closed_targets == srv_desync.created_targets
+        assert srv_desync.server_errors == []
+
+    # 3. Inspector.targetCrashed fails fast with target_crashed and closes tab
+    with FakeLoopbackCdpServer({}, crash_urls={u_ok}) as srv_crash:
+        with CdpBrowserTransport(srv_crash.cdp_url) as t:
+            with pytest.raises(BrowserFetchError) as crash_exc:
+                t.fetch_url(u_ok)
+        assert crash_exc.value.code == "target_crashed"
+        assert srv_crash.closed_targets == srv_crash.created_targets
+        assert srv_crash.server_errors == []
+
+    # 4. Stale about:blank load event followed by real load event succeeds cleanly
+    with FakeLoopbackCdpServer(
+        {u_ok: (u_ok, _fixture_html("order_details_digital.html"))},
+        stale_about_blank_urls={u_ok},
+    ) as srv_stale:
+        with CdpBrowserTransport(srv_stale.cdp_url) as t:
+            page = t.fetch_url(u_ok)
+        assert page.url == u_ok
+        assert srv_stale.closed_targets == srv_stale.created_targets
+        assert srv_stale.server_errors == []

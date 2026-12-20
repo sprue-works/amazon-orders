@@ -2,8 +2,9 @@
 
 Connects strictly to loopback HTTP/WebSocket CDP endpoints (127.0.0.1, localhost, [::1]),
 bypasses proxy environment variables, rejects HTTP redirects, implements minimal RFC 6455
-WebSocket framing over stdlib sockets, creates an ephemeral tab per fetch, extracts final
-URL + `document.documentElement.outerHTML`, and always closes the ephemeral tab in `finally`.
+WebSocket framing over stdlib sockets, creates an ephemeral background tab per fetch,
+extracts final URL + `document.documentElement.outerHTML`, and closes the ephemeral tab
+in `finally` (including best-effort reconnect if the WebSocket dropped).
 
 Never calls `Network.getCookies`, never reads/exports/logs cookies, credentials, MFA codes,
 or session tokens, and never writes fetched HTML to disk.
@@ -42,6 +43,7 @@ DEFAULT_CONNECT_TIMEOUT_SECONDS = 5.0
 DEFAULT_NAVIGATION_TIMEOUT_SECONDS = 30.0
 _CLOSE_TARGET_TIMEOUT_SECONDS = 5.0
 _MAX_VERSION_BODY_BYTES = 1_048_576  # 1 MiB cap for /json/version
+_VERSION_READ_CHUNK_BYTES = 16_384
 _MAX_WS_HEADER_BYTES = 65_536  # 64 KiB cap for HTTP 101 handshake headers
 _MAX_CONTROL_FRAME_BYTES = 125
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -156,13 +158,20 @@ def _connect_loopback(endpoint: LoopbackEndpoint, *, timeout: float) -> socket.s
 class _LoopbackHTTPConnection(http.client.HTTPConnection):
     """HTTPConnection subclass that connects strictly via `_connect_loopback` (never uses proxies)."""
 
-    def __init__(self, endpoint: LoopbackEndpoint, *, timeout: float) -> None:
-        super().__init__(host=endpoint.host, port=endpoint.port, timeout=timeout)
+    def __init__(self, endpoint: LoopbackEndpoint, *, deadline: float) -> None:
+        remaining = max(deadline - time.monotonic(), 0.001)
+        super().__init__(host=endpoint.host, port=endpoint.port, timeout=remaining)
         self._endpoint = endpoint
-        self._connect_timeout = timeout
+        self._deadline = deadline
 
     def connect(self) -> None:
-        self.sock = _connect_loopback(self._endpoint, timeout=self._connect_timeout)
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise BrowserFetchError(
+                "browser_timeout",
+                "Timed out connecting to the local browser CDP endpoint.",
+            ) from None
+        self.sock = _connect_loopback(self._endpoint, timeout=remaining)
 
 
 def _discover_browser_ws_endpoint(
@@ -170,8 +179,9 @@ def _discover_browser_ws_endpoint(
     *,
     timeout: float,
 ) -> LoopbackEndpoint:
-    """Query loopback `/json/version` without redirects/proxies and validate `webSocketDebuggerUrl`."""
-    conn = _LoopbackHTTPConnection(cdp_endpoint, timeout=timeout)
+    """Query loopback `/json/version` under a strict total deadline without redirects or proxies."""
+    deadline = time.monotonic() + timeout
+    conn = _LoopbackHTTPConnection(cdp_endpoint, deadline=deadline)
     try:
         conn.request(
             "GET",
@@ -182,6 +192,11 @@ def _discover_browser_ws_endpoint(
                 "Connection": "close",
             },
         )
+        if conn.sock is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("overall /json/version deadline expired")
+            conn.sock.settimeout(remaining)
         resp = conn.getresponse()
         status = resp.status
         if 300 <= status < 400:
@@ -194,12 +209,26 @@ def _discover_browser_ws_endpoint(
                 "cdp_http_error",
                 "Local browser CDP endpoint returned an unexpected HTTP status.",
             ) from None
-        raw = resp.read(_MAX_VERSION_BODY_BYTES + 1)
-        if len(raw) > _MAX_VERSION_BODY_BYTES:
-            raise BrowserFetchError(
-                "cdp_response_too_large",
-                "Local browser CDP /json/version response exceeded maximum allowed size.",
-            ) from None
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("overall /json/version read deadline expired")
+            if conn.sock is not None:
+                conn.sock.settimeout(remaining)
+            chunk = resp.read(_VERSION_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_VERSION_BODY_BYTES:
+                raise BrowserFetchError(
+                    "cdp_response_too_large",
+                    "Local browser CDP /json/version response exceeded maximum allowed size.",
+                ) from None
+            chunks.append(chunk)
+        raw = b"".join(chunks)
     except BrowserFetchError:
         raise
     except TimeoutError:
@@ -247,7 +276,6 @@ def _mask_bytes(data: bytes, mask: bytes) -> bytes:
         return b""
     m0, m1, m2, m3 = mask
     out = bytearray(data)
-    # Fast slice-wise XOR via Python byte loops (4-byte stride avoids modulo overhead)
     out[0::4] = bytes(b ^ m0 for b in out[0::4])
     out[1::4] = bytes(b ^ m1 for b in out[1::4])
     out[2::4] = bytes(b ^ m2 for b in out[2::4])
@@ -270,9 +298,10 @@ class _LoopbackWebSocket:
         self._buf = bytearray()
         self._closed = False
         self._in_frame = False
+        deadline = time.monotonic() + connect_timeout
         self._sock: socket.socket = _connect_loopback(endpoint, timeout=connect_timeout)
         try:
-            self._perform_handshake(deadline=time.monotonic() + connect_timeout)
+            self._perform_handshake(deadline=deadline)
         except Exception:
             self.close()
             raise
@@ -551,7 +580,7 @@ class _LoopbackWebSocket:
                         "CDP WebSocket received a malformed control frame.",
                     ) from None
                 ctrl_payload = self._read_exact(payload_len, deadline=deadline)
-                self._in_frame = False
+                self._in_frame = in_fragmented
                 if opcode == 0x9:  # Ping
                     self._send_pong(ctrl_payload, deadline=deadline)
                     continue
@@ -659,8 +688,8 @@ class CdpBrowserTransport:
                 "max_html_bytes must be a positive integer.",
             ) from None
         self._max_html_bytes = max_html_bytes
-        # Allow JSON envelope + escaping overhead while keeping frames strictly bounded
-        self._max_ws_message_bytes = max(max_html_bytes * 2 + 1_048_576, 4 * 1024 * 1024)
+        # Allow worst-case JSON \uXXXX escaping (6x) + CDP envelope while keeping frames strictly bounded
+        self._max_ws_message_bytes = max(max_html_bytes * 6 + 1_048_576, 4 * 1024 * 1024)
         self._ws: _LoopbackWebSocket | None = None
         self._next_cmd_id = 1
         self._closed = False
@@ -691,7 +720,7 @@ class CdpBrowserTransport:
         if ws is not None:
             ws.close()
 
-    def _ensure_connected(self) -> _LoopbackWebSocket:
+    def _ensure_connected(self, *, timeout_override: float | None = None) -> _LoopbackWebSocket:
         if self._closed:
             raise BrowserFetchError(
                 "transport_closed",
@@ -699,13 +728,14 @@ class CdpBrowserTransport:
             ) from None
         if self._ws is not None and not self._ws.closed:
             return self._ws
+        timeout = self._connect_timeout if timeout_override is None else timeout_override
         ws_endpoint = _discover_browser_ws_endpoint(
             self._cdp_endpoint,
-            timeout=self._connect_timeout,
+            timeout=timeout,
         )
         self._ws = _LoopbackWebSocket(
             ws_endpoint,
-            connect_timeout=self._connect_timeout,
+            connect_timeout=timeout,
             max_message_bytes=self._max_ws_message_bytes,
         )
         return self._ws
@@ -776,6 +806,11 @@ class CdpBrowserTransport:
             ev_params = ev.get("params") if isinstance(ev.get("params"), dict) else {}
             if method == "Page.loadEventFired" and ev_session == session_id:
                 return True
+            if method == "Inspector.targetCrashed" and ev_session == session_id:
+                raise BrowserFetchError(
+                    "target_crashed",
+                    "Ephemeral browser tab crashed while loading page.",
+                ) from None
             if method == "Target.targetCrashed" and ev_params.get("targetId") == target_id:
                 raise BrowserFetchError(
                     "target_crashed",
@@ -788,7 +823,8 @@ class CdpBrowserTransport:
                 ) from None
             return False
 
-        for ev in pending_events:
+        while pending_events:
+            ev = pending_events.pop(0)
             if _inspect_event(ev):
                 return
 
@@ -797,8 +833,66 @@ class CdpBrowserTransport:
             if "method" in msg and _inspect_event(msg):
                 return
 
+    def _close_target_verified(self, target_id: str) -> None:
+        """Close an ephemeral tab, reconnecting best-effort if the WebSocket dropped."""
+        cleanup_timeout = min(self._connect_timeout, _CLOSE_TARGET_TIMEOUT_SECONDS)
+        close_deadline = time.monotonic() + _CLOSE_TARGET_TIMEOUT_SECONDS
+        ws = self._ws
+        if ws is None or ws.closed:
+            ws = self._ensure_connected(timeout_override=cleanup_timeout)
+        res = self._send_command(
+            ws,
+            "Target.closeTarget",
+            {"targetId": target_id},
+            deadline=close_deadline,
+        )
+        if res.get("success") is False:
+            raise BrowserFetchError(
+                "tab_cleanup_failed",
+                "Local browser refused to close the ephemeral tab.",
+            ) from None
+
+    def _extract_dom(
+        self,
+        ws: _LoopbackWebSocket,
+        *,
+        session_id: str,
+        deadline: float,
+        event_sink: list[dict[str, Any]],
+    ) -> tuple[str, str]:
+        eval_res = self._send_command(
+            ws,
+            "Runtime.evaluate",
+            {
+                "expression": _EXTRACT_DOM_JS,
+                "returnByValue": True,
+                "awaitPromise": False,
+            },
+            session_id=session_id,
+            deadline=deadline,
+            event_sink=event_sink,
+        )
+        if "exceptionDetails" in eval_res:
+            raise BrowserFetchError(
+                "dom_extract_failed",
+                "Local browser failed to extract rendered DOM content.",
+            ) from None
+
+        remote_obj = eval_res.get("result")
+        value = remote_obj.get("value") if isinstance(remote_obj, dict) else None
+        if (
+            not isinstance(value, dict)
+            or not isinstance(value.get("url"), str)
+            or not isinstance(value.get("html"), str)
+        ):
+            raise BrowserFetchError(
+                "dom_extract_failed",
+                "Local browser returned an unexpected DOM extraction payload.",
+            ) from None
+        return value["url"], value["html"]
+
     def fetch_url(self, url: str) -> FetchedPage:
-        """Open an ephemeral tab, navigate to `url`, extract final URL + DOM HTML, and close the tab."""
+        """Open an ephemeral background tab, navigate to `url`, extract DOM HTML, and close the tab."""
         safe_url = _validate_navigation_target_url(url)
         ws = self._ensure_connected()
         deadline = time.monotonic() + self._navigation_timeout
@@ -806,7 +900,7 @@ class CdpBrowserTransport:
         create_res = self._send_command(
             ws,
             "Target.createTarget",
-            {"url": "about:blank"},
+            {"url": "about:blank", "background": True},
             deadline=deadline,
         )
         target_id = create_res.get("targetId")
@@ -816,6 +910,7 @@ class CdpBrowserTransport:
                 "Local browser failed to create an ephemeral tab.",
             ) from None
 
+        primary_error: BaseException | None = None
         try:
             attach_res = self._send_command(
                 ws,
@@ -853,45 +948,33 @@ class CdpBrowserTransport:
                     "Local browser failed to navigate to the requested Amazon page.",
                 ) from None
 
-            self._wait_for_load_event(
-                ws,
-                session_id=session_id,
-                target_id=target_id,
-                pending_events=pending_events,
-                deadline=deadline,
-            )
+            # Wait for navigation load completion; if a stale about:blank load event raced
+            # ahead of the real navigation, wait for the subsequent load event within deadline.
+            final_url = ""
+            html_text = ""
+            for _attempt in range(3):
+                self._wait_for_load_event(
+                    ws,
+                    session_id=session_id,
+                    target_id=target_id,
+                    pending_events=pending_events,
+                    deadline=deadline,
+                )
+                final_url, html_text = self._extract_dom(
+                    ws,
+                    session_id=session_id,
+                    deadline=deadline,
+                    event_sink=pending_events,
+                )
+                if final_url.strip().lower() != "about:blank":
+                    break
 
-            eval_res = self._send_command(
-                ws,
-                "Runtime.evaluate",
-                {
-                    "expression": _EXTRACT_DOM_JS,
-                    "returnByValue": True,
-                    "awaitPromise": False,
-                },
-                session_id=session_id,
-                deadline=deadline,
-            )
-            if "exceptionDetails" in eval_res:
+            if final_url.strip().lower() == "about:blank":
                 raise BrowserFetchError(
-                    "dom_extract_failed",
-                    "Local browser failed to extract rendered DOM content.",
+                    "navigation_failed",
+                    "Ephemeral browser tab did not leave about:blank after navigation.",
                 ) from None
 
-            remote_obj = eval_res.get("result")
-            value = remote_obj.get("value") if isinstance(remote_obj, dict) else None
-            if (
-                not isinstance(value, dict)
-                or not isinstance(value.get("url"), str)
-                or not isinstance(value.get("html"), str)
-            ):
-                raise BrowserFetchError(
-                    "dom_extract_failed",
-                    "Local browser returned an unexpected DOM extraction payload.",
-                ) from None
-
-            final_url = value["url"]
-            html_text = value["html"]
             try:
                 html_byte_len = len(html_text.encode("utf-8", errors="strict"))
             except UnicodeEncodeError:
@@ -911,18 +994,21 @@ class CdpBrowserTransport:
                 html=html_text,
                 observed_at=_utc_now_rfc3339(),
             )
+        except BaseException as exc:
+            primary_error = exc
+            raise
         finally:
-            if not ws.closed:
-                try:
-                    self._send_command(
-                        ws,
-                        "Target.closeTarget",
-                        {"targetId": target_id},
-                        deadline=time.monotonic() + _CLOSE_TARGET_TIMEOUT_SECONDS,
-                    )
-                except Exception:
-                    # Drop potentially desynchronized socket without masking the primary error
-                    self._reset_ws()
+            try:
+                self._close_target_verified(target_id)
+            except Exception as cleanup_exc:
+                self._reset_ws()
+                if primary_error is None:
+                    if isinstance(cleanup_exc, BrowserFetchError):
+                        raise
+                    raise BrowserFetchError(
+                        "tab_cleanup_failed",
+                        "Local browser failed to close the ephemeral tab.",
+                    ) from None
 
 
 __all__ = [

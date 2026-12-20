@@ -34,26 +34,26 @@ AMAZON_ORDERS_HTML_DIR=/path/to/saved-html uv run --frozen amazon-orders list
 
 `amazon-orders` can fetch live Amazon order history directly from an **owner-signed-in local browser** over a loopback-only Chrome DevTools Protocol (CDP) port — with **zero** Node/npm dependencies, zero Playwright downloads, zero stored credentials, zero cookie export, and zero raw HTML written to disk.
 
-1. Launch a local Chromium-based browser on macOS with remote debugging bound strictly to loopback (`127.0.0.1:9222`), and sign in to Amazon manually in that browser profile:
+1. Launch a local Chromium-based browser on macOS with a **dedicated** `--user-data-dir` (required by Chrome 136+ to enable `--remote-debugging-port`) and remote debugging on `127.0.0.1:9222`, then sign in to Amazon manually in that profile:
 
 ```sh
-# Google Chrome (dedicated profile directory so your daily browser stays separate)
+# Google Chrome (dedicated profile directory — quit the browser when done)
 /Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome \
   --remote-debugging-port=9222 \
-  --remote-debugging-address=127.0.0.1 \
   --user-data-dir="$HOME/.cache/amazon-orders-chrome-profile"
 
 # Chromium
 /Applications/Chromium.app/Contents/MacOS/Chromium \
   --remote-debugging-port=9222 \
-  --remote-debugging-address=127.0.0.1 \
-  --user-data-dir="$HOME/.cache/amazon-orders-chrome-profile"
+  --user-data-dir="$HOME/.cache/amazon-orders-chromium-profile"
 
 # Arc
 /Applications/Arc.app/Contents/MacOS/Arc \
   --remote-debugging-port=9222 \
-  --remote-debugging-address=127.0.0.1
+  --user-data-dir="$HOME/.cache/amazon-orders-arc-profile"
 ```
+
+> **Security note:** While `--remote-debugging-port=9222` is open, any local process running as your macOS user can control that browser profile and read its cookies. Always use a dedicated `--user-data-dir` solely for order fetching and quit that browser instance when finished.
 
 2. Run `amazon-orders list` or `amazon-orders get` against the local browser:
 
@@ -78,7 +78,7 @@ AMAZON_ORDERS_CDP_URL=http://127.0.0.1:9222 uv run --frozen amazon-orders list \
 **Security & fail-closed guarantees:**
 - **Loopback-only CDP:** `--cdp-url` / `AMAZON_ORDERS_CDP_URL` accept only loopback HTTP endpoints (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), bypass `HTTP_PROXY`/`ALL_PROXY`, reject redirects, and verify resolved IPs are loopback.
 - **No credential or cookie handling:** Sign-in and MFA stay strictly inside your local browser; `amazon-orders` never prompts for passwords/MFA codes, never calls `Network.getCookies`, and never writes raw HTML to disk.
-- **Ephemeral tabs & fail-closed gates:** Each page fetch opens a temporary tab, extracts rendered DOM HTML, and always closes the tab in a `finally` block. Sign-in redirects, MFA prompts, CAPTCHA/anti-bot challenges, or off-marketplace redirects immediately fail closed with exit code `1` and a redacted `stderr` message (never attempting to bypass or solve CAPTCHAs).
+- **Ephemeral tabs & fail-closed gates:** Each page fetch opens a temporary background tab, extracts rendered DOM HTML, and closes the tab in a `finally` block (including best-effort reconnect if the WebSocket dropped, failing closed if the browser refuses tab cleanup). Sign-in redirects, MFA prompts, CAPTCHA/anti-bot challenges, off-marketplace redirects, pagination caps/cycles, and unexpected page views immediately fail closed with exit code `1` and a redacted `stderr` message (never attempting to bypass or solve CAPTCHAs).
 
 ### Installed Tool Usage (`uv tool install`) & Unix Pipeline Validation
 
