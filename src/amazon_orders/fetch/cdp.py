@@ -16,7 +16,6 @@ import base64
 import datetime as _dt
 import hashlib
 import hmac
-import http.client
 import json
 import math
 import os
@@ -155,23 +154,129 @@ def _connect_loopback(endpoint: LoopbackEndpoint, *, timeout: float) -> socket.s
     ) from None
 
 
-class _LoopbackHTTPConnection(http.client.HTTPConnection):
-    """HTTPConnection subclass that connects strictly via `_connect_loopback` (never uses proxies)."""
+def _recv_http_chunk(sock: socket.socket, *, deadline: float, max_bytes: int) -> bytes:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BrowserFetchError(
+            "browser_timeout",
+            "Timed out querying the local browser CDP endpoint.",
+        ) from None
+    sock.settimeout(remaining)
+    try:
+        return sock.recv(max_bytes)
+    except TimeoutError:
+        raise BrowserFetchError(
+            "browser_timeout",
+            "Timed out querying the local browser CDP endpoint.",
+        ) from None
+    except OSError:
+        raise BrowserFetchError(
+            "browser_unreachable",
+            "Unable to communicate with the local browser CDP endpoint.",
+        ) from None
 
-    def __init__(self, endpoint: LoopbackEndpoint, *, deadline: float) -> None:
-        remaining = max(deadline - time.monotonic(), 0.001)
-        super().__init__(host=endpoint.host, port=endpoint.port, timeout=remaining)
-        self._endpoint = endpoint
-        self._deadline = deadline
 
-    def connect(self) -> None:
-        remaining = self._deadline - time.monotonic()
+def _send_http_all(sock: socket.socket, data: bytes, *, deadline: float) -> None:
+    view = memoryview(data)
+    sent = 0
+    while sent < len(view):
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise BrowserFetchError(
                 "browser_timeout",
-                "Timed out connecting to the local browser CDP endpoint.",
+                "Timed out querying the local browser CDP endpoint.",
             ) from None
-        self.sock = _connect_loopback(self._endpoint, timeout=remaining)
+        sock.settimeout(remaining)
+        try:
+            n = sock.send(view[sent:])
+        except TimeoutError:
+            raise BrowserFetchError(
+                "browser_timeout",
+                "Timed out querying the local browser CDP endpoint.",
+            ) from None
+        except OSError:
+            raise BrowserFetchError(
+                "browser_unreachable",
+                "Unable to communicate with the local browser CDP endpoint.",
+            ) from None
+        if n <= 0:
+            raise BrowserFetchError(
+                "browser_unreachable",
+                "Local browser CDP endpoint closed connection while sending request.",
+            ) from None
+        sent += n
+
+
+def _decode_chunked_body(
+    sock: socket.socket,
+    buf: bytearray,
+    *,
+    deadline: float,
+    max_body_bytes: int,
+) -> bytes:
+    out = bytearray()
+
+    def _read_line() -> bytes:
+        while True:
+            idx = buf.find(b"\r\n")
+            if idx != -1:
+                line = bytes(buf[:idx])
+                del buf[: idx + 2]
+                return line
+            if len(buf) > 4096:
+                raise BrowserFetchError(
+                    "invalid_cdp_response",
+                    "Local browser CDP /json/version returned a malformed chunked response.",
+                ) from None
+            chunk = _recv_http_chunk(sock, deadline=deadline, max_bytes=_VERSION_READ_CHUNK_BYTES)
+            if not chunk:
+                raise BrowserFetchError(
+                    "invalid_cdp_response",
+                    "Local browser CDP /json/version chunked response ended prematurely.",
+                ) from None
+            buf.extend(chunk)
+
+    def _read_exact_body(n: int) -> bytes:
+        while len(buf) < n:
+            chunk = _recv_http_chunk(sock, deadline=deadline, max_bytes=_VERSION_READ_CHUNK_BYTES)
+            if not chunk:
+                raise BrowserFetchError(
+                    "invalid_cdp_response",
+                    "Local browser CDP /json/version chunked response ended prematurely.",
+                ) from None
+            buf.extend(chunk)
+        data = bytes(buf[:n])
+        del buf[:n]
+        return data
+
+    while True:
+        size_line = _read_line().split(b";", 1)[0].strip()
+        try:
+            chunk_size = int(size_line, 16)
+        except ValueError:
+            raise BrowserFetchError(
+                "invalid_cdp_response",
+                "Local browser CDP /json/version returned an invalid chunk size.",
+            ) from None
+        if chunk_size < 0:
+            raise BrowserFetchError(
+                "invalid_cdp_response",
+                "Local browser CDP /json/version returned an invalid chunk size.",
+            ) from None
+        if chunk_size == 0:
+            return bytes(out)
+        if len(out) + chunk_size > max_body_bytes:
+            raise BrowserFetchError(
+                "cdp_response_too_large",
+                "Local browser CDP /json/version response exceeded maximum allowed size.",
+            ) from None
+        out.extend(_read_exact_body(chunk_size))
+        crlf = _read_exact_body(2)
+        if crlf != b"\r\n":
+            raise BrowserFetchError(
+                "invalid_cdp_response",
+                "Local browser CDP /json/version returned malformed chunk framing.",
+            ) from None
 
 
 def _discover_browser_ws_endpoint(
@@ -179,26 +284,69 @@ def _discover_browser_ws_endpoint(
     *,
     timeout: float,
 ) -> LoopbackEndpoint:
-    """Query loopback `/json/version` under a strict total deadline without redirects or proxies."""
+    """Query loopback `/json/version` under a strict per-recv monotonic deadline (no proxies/redirects)."""
     deadline = time.monotonic() + timeout
-    conn = _LoopbackHTTPConnection(cdp_endpoint, deadline=deadline)
+    sock = _connect_loopback(cdp_endpoint, timeout=timeout)
     try:
-        conn.request(
-            "GET",
-            "/json/version",
-            headers={
-                "Host": cdp_endpoint.host_header,
-                "Accept": "application/json",
-                "Connection": "close",
-            },
-        )
-        if conn.sock is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("overall /json/version deadline expired")
-            conn.sock.settimeout(remaining)
-        resp = conn.getresponse()
-        status = resp.status
+        req = (
+            f"GET /json/version HTTP/1.1\r\n"
+            f"Host: {cdp_endpoint.host_header}\r\n"
+            f"Accept: application/json\r\n"
+            f"Connection: close\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        _send_http_all(sock, req, deadline=deadline)
+
+        buf = bytearray()
+        header_end = -1
+        while True:
+            header_end = buf.find(b"\r\n\r\n")
+            if header_end != -1:
+                break
+            if len(buf) > _MAX_WS_HEADER_BYTES:
+                raise BrowserFetchError(
+                    "cdp_response_too_large",
+                    "Local browser CDP /json/version headers exceeded maximum allowed size.",
+                ) from None
+            chunk = _recv_http_chunk(sock, deadline=deadline, max_bytes=4096)
+            if not chunk:
+                raise BrowserFetchError(
+                    "invalid_cdp_response",
+                    "Local browser CDP /json/version closed before sending headers.",
+                ) from None
+            buf.extend(chunk)
+
+        if header_end > _MAX_WS_HEADER_BYTES:
+            raise BrowserFetchError(
+                "cdp_response_too_large",
+                "Local browser CDP /json/version headers exceeded maximum allowed size.",
+            ) from None
+
+        header_bytes = bytes(buf[:header_end])
+        del buf[: header_end + 4]
+        try:
+            header_text = header_bytes.decode("iso-8859-1")
+        except UnicodeDecodeError:
+            raise BrowserFetchError(
+                "invalid_cdp_response",
+                "Local browser CDP /json/version returned unreadable headers.",
+            ) from None
+
+        lines = header_text.split("\r\n")
+        status_parts = lines[0].split(" ", 2) if lines else []
+        if len(status_parts) < 2 or not status_parts[0].upper().startswith("HTTP/1."):
+            raise BrowserFetchError(
+                "invalid_cdp_response",
+                "Local browser CDP /json/version returned a malformed HTTP status line.",
+            ) from None
+        try:
+            status = int(status_parts[1])
+        except ValueError:
+            raise BrowserFetchError(
+                "invalid_cdp_response",
+                "Local browser CDP /json/version returned an invalid HTTP status code.",
+            ) from None
+
         if 300 <= status < 400:
             raise BrowserFetchError(
                 "cdp_redirect_rejected",
@@ -210,40 +358,65 @@ def _discover_browser_ws_endpoint(
                 "Local browser CDP endpoint returned an unexpected HTTP status.",
             ) from None
 
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("overall /json/version read deadline expired")
-            if conn.sock is not None:
-                conn.sock.settimeout(remaining)
-            chunk = resp.read(_VERSION_READ_CHUNK_BYTES)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > _MAX_VERSION_BODY_BYTES:
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            k_low = k.strip().lower()
+            v_clean = v.strip()
+            headers[k_low] = f"{headers[k_low]}, {v_clean}" if k_low in headers else v_clean
+
+        te = headers.get("transfer-encoding", "").lower()
+        if "chunked" in te:
+            raw = _decode_chunked_body(
+                sock,
+                buf,
+                deadline=deadline,
+                max_body_bytes=_MAX_VERSION_BODY_BYTES,
+            )
+        elif "content-length" in headers:
+            try:
+                content_length = int(headers["content-length"].strip())
+            except ValueError:
+                raise BrowserFetchError(
+                    "invalid_cdp_response",
+                    "Local browser CDP /json/version returned an invalid Content-Length.",
+                ) from None
+            if content_length < 0 or content_length > _MAX_VERSION_BODY_BYTES:
                 raise BrowserFetchError(
                     "cdp_response_too_large",
                     "Local browser CDP /json/version response exceeded maximum allowed size.",
                 ) from None
-            chunks.append(chunk)
-        raw = b"".join(chunks)
-    except BrowserFetchError:
-        raise
-    except TimeoutError:
-        raise BrowserFetchError(
-            "browser_timeout",
-            "Timed out querying the local browser CDP endpoint.",
-        ) from None
-    except (http.client.HTTPException, OSError):
-        raise BrowserFetchError(
-            "browser_unreachable",
-            "Unable to communicate with the local browser CDP endpoint.",
-        ) from None
+            while len(buf) < content_length:
+                chunk = _recv_http_chunk(sock, deadline=deadline, max_bytes=_VERSION_READ_CHUNK_BYTES)
+                if not chunk:
+                    raise BrowserFetchError(
+                        "invalid_cdp_response",
+                        "Local browser CDP /json/version response ended prematurely.",
+                    ) from None
+                buf.extend(chunk)
+            raw = bytes(buf[:content_length])
+        else:
+            if len(buf) > _MAX_VERSION_BODY_BYTES:
+                raise BrowserFetchError(
+                    "cdp_response_too_large",
+                    "Local browser CDP /json/version response exceeded maximum allowed size.",
+                ) from None
+            while True:
+                chunk = _recv_http_chunk(sock, deadline=deadline, max_bytes=_VERSION_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > _MAX_VERSION_BODY_BYTES:
+                    raise BrowserFetchError(
+                        "cdp_response_too_large",
+                        "Local browser CDP /json/version response exceeded maximum allowed size.",
+                    ) from None
+            raw = bytes(buf)
     finally:
         try:
-            conn.close()
+            sock.close()
         except OSError:
             pass
 
@@ -313,6 +486,8 @@ class _LoopbackWebSocket:
     def _set_remaining_timeout(self, deadline: float) -> None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if self._in_frame or len(self._buf) > 0:
+                self._mark_closed()
             raise BrowserFetchError(
                 "browser_timeout",
                 "Timed out waiting for response from the local browser CDP WebSocket.",
@@ -787,7 +962,12 @@ class CdpBrowserTransport:
                         f"Local browser CDP command {method} failed.",
                     ) from None
                 result = msg.get("result")
-                return result if isinstance(result, dict) else {}
+                if not isinstance(result, dict):
+                    raise BrowserFetchError(
+                        "cdp_protocol_error",
+                        f"Local browser CDP command {method} returned a non-object result.",
+                    ) from None
+                return result
             if "method" in msg and event_sink is not None:
                 event_sink.append(msg)
 
@@ -846,10 +1026,10 @@ class CdpBrowserTransport:
             {"targetId": target_id},
             deadline=close_deadline,
         )
-        if res.get("success") is False:
+        if res.get("success") is not True:
             raise BrowserFetchError(
                 "tab_cleanup_failed",
-                "Local browser refused to close the ephemeral tab.",
+                "Local browser did not confirm closing the ephemeral tab.",
             ) from None
 
     def _extract_dom(

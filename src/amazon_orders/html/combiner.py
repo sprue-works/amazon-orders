@@ -63,6 +63,7 @@ _UTC_TS_RE = re.compile(
     r"\A(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z\Z",
     re.ASCII,
 )
+_PAGINATED_TX_STREAM_LABEL_RE = re.compile(r"\Abrowser-tx(\d+)-p\d+\Z", re.ASCII)
 
 _VALIDATOR: ContractValidator | None = None
 
@@ -892,9 +893,30 @@ def _combine_transactions(
     Returns `(transaction_records, debit_tender_types_by_order)`.
     """
     observations: list[_TxObservation] = []
-    for page_idx, page in enumerate(pages):
+    tx_stream_page_idx: dict[str, int] = {}
+    next_logical_page_idx = 0
+    for page in pages:
         if not page.transactions:
             continue
+        # Pages from the same paginated browser transaction stream (`browser-tx<N>-p<M>`)
+        # represent disjoint slices of one continuous ledger, so they share one logical
+        # page index to preserve twin debits split across consecutive pages while still
+        # deduplicating overlapping observations from distinct streams or local captures.
+        label_match = (
+            _PAGINATED_TX_STREAM_LABEL_RE.fullmatch(page.source_label)
+            if page.source_label is not None
+            else None
+        )
+        if label_match is not None:
+            stream_key = label_match.group(1)
+            if stream_key not in tx_stream_page_idx:
+                tx_stream_page_idx[stream_key] = next_logical_page_idx
+                next_logical_page_idx += 1
+            page_idx = tx_stream_page_idx[stream_key]
+        else:
+            page_idx = next_logical_page_idx
+            next_logical_page_idx += 1
+
         page_rows_desc = sorted(
             f"{r.kind}|{r.source_id or ''}|{r.status}|{r.date.isoformat() if r.date else ''}|"
             f"{format(r.amount.amount, 'f')}|{r.amount.currency}|"
