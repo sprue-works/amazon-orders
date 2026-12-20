@@ -45,7 +45,6 @@ class ParsedTransactionRow:
     source_id: str | None = None
     view: str = "related_transactions"
     row_index: int = 0
-    page_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -80,6 +79,14 @@ class ParsedPage:
     transactions: tuple[ParsedTransactionRow, ...] = ()
     payments_partial_coverage: bool = False
     payments_covered_order_ids: frozenset[str] = frozenset()
+    payments_scoped_order_ids: frozenset[str] = frozenset()
+
+    def __repr__(self) -> str:
+        return (
+            f"ParsedPage(view={self.view!r}, observed_at={self.observed_at!r}, "
+            f"order_count={len(self.orders)}, transaction_count={len(self.transactions)}, "
+            f"payments_partial_coverage={self.payments_partial_coverage!r})"
+        )
 
 
 __all__ = [
