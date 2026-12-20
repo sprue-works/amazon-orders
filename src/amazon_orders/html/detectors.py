@@ -1,0 +1,361 @@
+"""HTML preprocessing, privacy stripping, and Amazon view detection."""
+
+from __future__ import annotations
+
+import re
+
+from bs4 import (
+    BeautifulSoup,
+    CData,
+    Comment,
+    Declaration,
+    ProcessingInstruction,
+    Tag,
+)
+
+from amazon_orders.sources import KNOWN_PAGE_VIEWS, PageView
+
+from .errors import HtmlParseError
+
+_STRIP_TAGS: frozenset[str] = frozenset(
+    {
+        "script",
+        "style",
+        "iframe",
+        "frame",
+        "frameset",
+        "object",
+        "embed",
+        "applet",
+        "base",
+        "link",
+        "noscript",
+        "template",
+        "meta",
+        "svg",
+        "math",
+        "canvas",
+        "audio",
+        "video",
+        "source",
+        "track",
+        "portal",
+        "param",
+        "xmp",
+        "listing",
+        "plaintext",
+        "noembed",
+        "noframes",
+        "address",
+    }
+)
+
+# Lowercase substrings/tokens on id/class/data-testid/data-component that mark private PII blocks.
+_PRIVATE_BLOCK_TOKENS: tuple[str, ...] = (
+    "shipping-address",
+    "shippingaddress",
+    "billing-address",
+    "billingaddress",
+    "delivery-address",
+    "deliveryaddress",
+    "displayaddress",
+    "ship-to-address",
+    "shiptoaddress",
+    "recipient-address",
+    "address-block",
+    "gift-message",
+    "giftmessage",
+    "delivery-instructions",
+    "deliveryinstructions",
+    "session-token",
+    "sessiontoken",
+    "cookie-consent",
+    "cookie-data",
+    "tracking-number",
+    "tracking-id",
+    "customer-phone",
+    "phone-number",
+)
+
+_PRIVATE_HEADING_LABELS: frozenset[str] = frozenset(
+    {
+        "shipping address",
+        "billing address",
+        "delivery address",
+        "gift message",
+        "delivery instructions",
+        "ship to",
+        "shipped to",
+    }
+)
+
+_DIGITAL_ORDER_ID_RE = re.compile(r"\bD\d{2}-\d{7}-\d{7}\b", re.ASCII)
+_WS_RE = re.compile(r"\s+")
+
+
+def _norm_space(text: str) -> str:
+    return _WS_RE.sub(" ", text).strip()
+
+
+def _tag_markers(tag: Tag) -> str:
+    parts: list[str] = []
+    for attr in ("id", "data-testid", "data-component", "data-view"):
+        val = tag.get(attr)
+        if isinstance(val, str) and val:
+            parts.append(val.lower())
+    cls = tag.get("class")
+    if isinstance(cls, list):
+        parts.extend(str(c).lower() for c in cls if c)
+    elif isinstance(cls, str) and cls:
+        parts.append(cls.lower())
+    return " ".join(parts)
+
+
+def _is_private_container(tag: Tag) -> bool:
+    if tag.name in {"html", "body", "main"}:
+        return False
+    markers = _tag_markers(tag)
+    if markers:
+        for tok in _PRIVATE_BLOCK_TOKENS:
+            if tok in markers:
+                return True
+    # Also strip small self-contained section boxes whose direct heading is strictly a private label
+    if tag.name in {"div", "section", "aside", "td"}:
+        direct_heading = tag.find(["h2", "h3", "h4", "h5", "strong", "dt"], recursive=False)
+        if direct_heading is not None:
+            heading_text = _norm_space(direct_heading.get_text(" ", strip=True)).rstrip(":").lower()
+            if heading_text in _PRIVATE_HEADING_LABELS:
+                # Guard: never strip a parent wrapper that also contains order summary / items / totals
+                if tag.find(class_=re.compile(r"order-summary|items|shipment|totals|payment", re.I)) is None:
+                    return True
+    return False
+
+
+def strip_private_and_active_nodes(soup: BeautifulSoup) -> BeautifulSoup:
+    """Remove scripts, styles, comments, hidden inputs, addresses, and gift messages in-place."""
+    for node in list(soup.descendants):
+        if isinstance(node, (Comment, CData, ProcessingInstruction, Declaration)):
+            node.extract()
+
+    for tag in list(soup.find_all(True)):
+        if tag.decomposed:
+            continue
+        if tag.name in _STRIP_TAGS:
+            tag.decompose()
+            continue
+        if tag.name == "input":
+            input_type = str(tag.get("type", "")).strip().lower()
+            if input_type in {"hidden", "password"}:
+                tag.decompose()
+                continue
+        if tag.name == "dt":
+            dt_label = _norm_space(tag.get_text(" ", strip=True)).rstrip(":").lower()
+            if dt_label in _PRIVATE_HEADING_LABELS:
+                nxt = tag.find_next_sibling()
+                while nxt is not None and nxt.name == "dd":
+                    following = nxt.find_next_sibling()
+                    nxt.decompose()
+                    nxt = following
+                tag.decompose()
+                continue
+        if _is_private_container(tag):
+            tag.decompose()
+            continue
+
+    return soup
+
+
+def parse_safe_soup(html: str, *, source_label: str | None = None) -> BeautifulSoup:
+    """Parse HTML safely into a stripped BeautifulSoup tree, failing closed on empty/non-HTML."""
+    if not isinstance(html, str):
+        raise HtmlParseError(
+            "malformed_html",
+            "HTML input must be a string.",
+            source_label=source_label,
+        ) from None
+    if "\x00" in html:
+        raise HtmlParseError(
+            "malformed_html",
+            "HTML input contains NUL bytes.",
+            source_label=source_label,
+        ) from None
+    try:
+        html.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise HtmlParseError(
+            "malformed_html",
+            "HTML input contains unpaired UTF-16 surrogates.",
+            source_label=source_label,
+        ) from None
+
+    if not html.strip() or "<" not in html:
+        raise HtmlParseError(
+            "malformed_html",
+            "Input does not contain recognizable HTML markup.",
+            source_label=source_label,
+        ) from None
+
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        raise HtmlParseError(
+            "malformed_html",
+            "Unable to parse HTML document.",
+            source_label=source_label,
+        ) from None
+
+    if soup.find(True) is None:
+        raise HtmlParseError(
+            "malformed_html",
+            "Input does not contain any HTML elements.",
+            source_label=source_label,
+        ) from None
+
+    return strip_private_and_active_nodes(soup)
+
+
+def _header_and_title_text(soup: BeautifulSoup) -> str:
+    parts: list[str] = []
+    if soup.title is not None:
+        parts.append(_norm_space(soup.title.get_text(" ", strip=True)))
+    for tag in soup.find_all(["h1", "h2", "h3"]):
+        parts.append(_norm_space(tag.get_text(" ", strip=True)))
+    return " | ".join(p for p in parts if p).lower()
+
+
+def _data_view_attr(soup: BeautifulSoup) -> PageView | None:
+    tag = soup.find(attrs={"data-view": True})
+    if tag is not None:
+        val = str(tag.get("data-view", "")).strip()
+        if val in KNOWN_PAGE_VIEWS:
+            return val  # type: ignore[return-value]
+    return None
+
+
+def detect_view_from_soup(
+    soup: BeautifulSoup,
+    *,
+    view_hint: PageView | None = None,
+    source_label: str | None = None,
+) -> PageView:
+    """Detect the Amazon page view from a preprocessed BeautifulSoup tree."""
+    if view_hint is not None:
+        if view_hint not in KNOWN_PAGE_VIEWS:
+            raise HtmlParseError(
+                "invalid_view_hint",
+                "Unrecognized view_hint provided.",
+                source_label=source_label,
+            ) from None
+        return view_hint
+
+    explicit_view = _data_view_attr(soup)
+    if explicit_view is not None:
+        return explicit_view
+
+    headers = _header_and_title_text(soup)
+    body_text = _norm_space(soup.get_text(" ", strip=True))
+    body_lower = body_text.lower()
+
+    # 1. Unsupported grocery layouts (Amazon Fresh / Whole Foods Market / Grocery)
+    if (
+        soup.select_one(
+            "#grocery-order, .grocery-order, .fresh-order, .wfm-order, .ufg-order, "
+            "[data-component='grocery-order'], [data-testid='grocery-order']"
+        )
+        is not None
+        or "amazon fresh" in headers
+        or "whole foods" in headers
+        or "grocery order" in headers
+        or "fresh order" in headers
+        or "amazon fresh order" in body_lower
+        or "whole foods market order" in body_lower
+    ):
+        return "grocery_order_details"
+
+    # 2. Related transactions / Your Payments - Transactions
+    if (
+        soup.select_one(
+            "#transactions-table, .transactions-container, .related-transactions, "
+            "table.transactions, .apx-transactions-line-item-component-container, "
+            ".pmts-portal-component, [data-component='transactions'], [data-component='transaction-row']"
+        )
+        is not None
+        or "related transactions" in headers
+        or "your payments - transactions" in headers
+        or "payment transactions" in headers
+        or "credit card transactions" in headers
+    ):
+        return "related_transactions"
+
+    # 3. Printable invoice / Final Details
+    if (
+        soup.select_one(
+            "#printable-invoice, .printable-invoice, body.printable-invoice, "
+            "[data-component='printable-invoice'], table.invoice-summary"
+        )
+        is not None
+        or "printable order summary" in headers
+        or "final details for order" in headers
+        or ("invoice" in headers and "order" in body_lower)
+        or "final details for order #" in body_lower
+        or "amazon.com order number:" in body_lower
+    ):
+        return "printable_invoice"
+
+    # 4. Digital order details vs standard order details
+    has_order_details_marker = (
+        soup.select_one(
+            "#orderDetails, .order-details, #od-subtotals, .od-order-summary, "
+            "[data-component='order-details'], .digital-order-details"
+        )
+        is not None
+        or "order details" in headers
+        or "digital order" in headers
+    )
+    if has_order_details_marker:
+        if (
+            soup.select_one(".digital-order-details, [data-order-type='digital']") is not None
+            or "digital order" in headers
+            or "digital order summary" in body_lower
+            or "no shipping required" in body_lower
+            or _DIGITAL_ORDER_ID_RE.search(body_text) is not None
+        ):
+            return "digital_order_details"
+        return "order_details"
+
+    # 5. Order history / Your Orders
+    if (
+        soup.select_one(
+            "#ordersContainer, .order-history, .orders-list, "
+            ".order-card, .js-order-card, [data-component='order-history']"
+        )
+        is not None
+        or "your orders" in headers
+        or "order history" in headers
+    ):
+        return "order_history"
+
+    raise HtmlParseError(
+        "unrecognized_layout",
+        "HTML page does not match any supported Amazon order or transaction view.",
+        source_label=source_label,
+    ) from None
+
+
+def detect_view(
+    html: str,
+    *,
+    view_hint: PageView | None = None,
+    source_label: str | None = None,
+) -> PageView:
+    """Detect the Amazon view type from raw HTML markup (fail closed on unrecognized markup)."""
+    soup = parse_safe_soup(html, source_label=source_label)
+    return detect_view_from_soup(soup, view_hint=view_hint, source_label=source_label)
+
+
+__all__ = [
+    "detect_view",
+    "detect_view_from_soup",
+    "parse_safe_soup",
+    "strip_private_and_active_nodes",
+]

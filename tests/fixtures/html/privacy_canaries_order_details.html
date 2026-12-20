@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Order Details - Privacy Test</title>
+  <style>
+    /* CANARY_STYLE_SECRET_111 */
+    body { background: url("https://example.invalid/CANARY_CSS_URL_222"); }
+  </style>
+  <script>
+    window.__SESSION = "CANARY_SCRIPT_SESSION_333";
+    document.cookie = "ubid-main=CANARY_COOKIE_444; at-main=CANARY_TOKEN_555";
+  </script>
+</head>
+<body>
+  <!-- CANARY_HTML_COMMENT_666 -->
+  <main id="orderDetails" class="order-details">
+    <h1>Order Details</h1>
+    <form>
+      <input type="hidden" name="csrf" value="CANARY_HIDDEN_INPUT_777">
+      <input type="password" value="CANARY_PASSWORD_INPUT_888">
+    </form>
+
+    <div class="order-header">
+      <span class="order-date">Ordered on February 20, 2026</span>
+      <span class="order-id">Order # 111-0000008-0000008</span>
+      <span class="order-status">Delivered</span>
+      <span class="merchant-name">Sold by: Example Marketplace</span>
+    </div>
+
+    <address>
+      CANARY_RECIPIENT_NAME_999
+      742 CANARY_STREET_ADDR_101, Apt 4B
+      Springfield, IL 62704
+    </address>
+
+    <div id="shippingAddress" class="displayAddressDiv">
+      <h3>Shipping Address</h3>
+      <ul>
+        <li>CANARY_SHIP_NAME_202</li>
+        <li>999 CANARY_AVENUE_303</li>
+      </ul>
+    </div>
+
+    <div class="billing-address">
+      <h3>Billing Address</h3>
+      <p>888 CANARY_BILLING_LANE_404</p>
+    </div>
+
+    <div class="gift-message">
+      <h3>Gift Message</h3>
+      <p>Happy Birthday CANARY_GIFT_MSG_505!</p>
+    </div>
+
+    <div class="delivery-instructions">
+      <p>Gate code CANARY_GATE_CODE_606</p>
+    </div>
+
+    <div id="paymentMethod" class="payment-method">
+      <h3>Payment Method</h3>
+      <p class="raw-pan-canary">4111-2222-3333-4444</p>
+      <p class="planned-tender">Visa ending in 4242</p>
+    </div>
+
+    <div id="od-subtotals" class="order-summary">
+      <div class="summary-row"><span class="summary-label">Item(s) Subtotal:</span><span class="summary-value">$19.95</span></div>
+      <div class="summary-row"><span class="summary-label">Grand Total:</span><span class="summary-value">$19.95</span></div>
+    </div>
+
+    <section class="shipment">
+      <h2 class="shipment-status">Delivered</h2>
+      <div class="tracking-number">TBA-CANARY-TRACKING-707</div>
+      <div class="order-item">
+        <a class="item-title" href="/dp/B000PRIV01?session-id=CANARY_HREF_QUERY_808&amp;token=CANARY_HREF_TOK_909">Stainless Steel Travel Mug</a>
+        <span class="item-qty">Qty: 1</span>
+        <span class="unit-price">$19.95</span>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
