@@ -1624,3 +1624,245 @@ def test_round2_money_limits_statuses_remapping_pagination_and_fd_leak(tmp_path:
     with pytest.raises(HtmlParseError):
         LocalHtmlSource(drift_dir, observed_at=OBS_T1).fetch_list_pages(since=_dt.date(2026, 1, 1))
 
+
+# ---------------------------------------------------------------------------
+# 6. Round 3 Cross-Model Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_round3_privacy_tx_rows_allocations_hostnames_and_combiner_fixes(tmp_path: Path) -> None:
+    from amazon_orders.html.parsers import _normalize_order_status, _parse_money
+
+    # GPT H1 / H2 / M1 / M6 / M9 / L2
+    assert _parse_money("Grand Total: €1 234") == (Decimal("1234"), "EUR")
+    assert _parse_money("$1 234.56") == (Decimal("1234.56"), "USD")
+    assert _parse_money("-+$10.00") is None
+    assert _normalize_order_status("Not yet available", is_digital=True) == "unknown"
+    assert _normalize_order_status("Replacement cancelled") == "cancelled"
+
+    # Session-id parent with nested span, amazon.example.org rejected, empty tx-id doesn't steal "Completed",
+    # allocation ancestor with .tx-amount skipped, tbody-less direct <tr> included, 4350-digit pagination safe
+    tx_r3 = PageDocument(
+        html=f"""<html><body><main class="transactions-container"><h1>Related Transactions</h1>
+        <p>Page 1 of {'9' * 4350}</p>
+        <table class="transactions">
+          <tr class="transaction-row">
+            <td class="tx-date">2026-03-11</td>
+            <td class="tx-id">Transaction ID:</td>
+            <td class="tx-status">Completed</td>
+            <td>session-id=<span>111-0000001-0000001</span>
+                <a href="https://amazon.example.org/gp/your-account/order-details?orderID=111-0000002-0000002">Bad</a>
+            </td>
+            <td class="order-allocation"><span class="tx-amount">+$3.00</span></td>
+            <td class="tx-amount">-$10.00</td>
+          </tr>
+          <tr>
+            <td class="tx-date">2026-03-12</td>
+            <td class="tx-status">Completed</td>
+            <td class="tx-orders">111-0000003-0000003</td>
+            <td>+$4.00</td>
+          </tr>
+        </table></main></body></html>""",
+        observed_at=OBS_T2,
+    )
+    recs_r3 = parse_pages([tx_r3])
+    stream_r3 = _assert_contract_valid(recs_r3)
+    assert "111-0000001-0000001" not in stream_r3
+    assert "111-0000002-0000002" not in stream_r3
+    assert len(recs_r3) == 2
+    chg = next(r for r in recs_r3 if r.kind == "charge")
+    ref = next(r for r in recs_r3 if r.kind == "refund")
+    assert chg.source_id is None
+    assert chg.data.amount.amount == Decimal("-10.00")
+    assert ref.data.amount.amount == Decimal("4.00")
+
+    # GPT H3: wrapper around 2 explicit transaction rows yields 2 charges; <tr> wrapping .transaction-row yields 1
+    wrapped_two = PageDocument(
+        html="""<html><body><main class="transactions-container"><h1>Related Transactions</h1>
+        <div class="apx-transactions-line-item-component-container">
+          <div class="transaction-row"><span class="tx-date">2026-03-11</span><span class="tx-status">Completed</span><span class="tx-amount">-$5.00</span></div>
+          <div class="transaction-row"><span class="tx-date">2026-03-11</span><span class="tx-status">Completed</span><span class="tx-amount">-$6.00</span></div>
+        </div></main></body></html>""",
+        observed_at=OBS_T2,
+    )
+    assert len(parse_pages([wrapped_two])) == 2
+
+    tr_wrapping_div = PageDocument(
+        html="""<html><body><main class="transactions-container"><h1>Related Transactions</h1>
+        <table class="transactions"><tbody><tr><td><div class="transaction-row">
+          <span class="tx-date">2026-03-11</span><span class="tx-status">Completed</span><span class="tx-amount">-$2.00</span>
+        </div></td></tr></tbody></table></main></body></html>""",
+        observed_at=OBS_T2,
+    )
+    assert len(parse_pages([tr_wrapping_div])) == 1
+
+    # GPT H5: separate Order Total label cell and amount cell fails closed
+    summary_tr = PageDocument(
+        html="""<html><body><main class="transactions-container"><h1>Related Transactions</h1>
+        <table class="transactions"><tbody><tr><td>Order Total</td><td>+$19.00</td></tr></tbody></table>
+        </main></body></html>""",
+        observed_at=OBS_T2,
+    )
+    with pytest.raises(HtmlParseError):
+        parse_pages([summary_tr])
+
+    # GPT H2 / H8 / M2 / M7 / M8: merchant Gift Message without colon, history card replacement ID,
+    # Gift Card Balance rejected, Refund issued to Gift Card -> refund_total, empty Tax: -> partial,
+    # Order placed: TBD doesn't steal Delivered date
+    det_misc = PageDocument(
+        html="""<html><body><main id="orderDetails" class="order-details"><h1>Order Details</h1>
+        <span class="order-id">111-0000095-0000095</span>
+        <span class="merchant-name">Seller <b>Gift Message</b> GIFT_CANARY_95</span>
+        <span>Order placed: TBD</span><span>Delivered January 7, 2026</span>
+        <div id="paymentMethod" class="payment-method">
+          <p class="planned-tender">Gift Card Balance: $250.00</p>
+          <p class="planned-tender">Gift Card: $10.00</p>
+          <p class="planned-tender">Gift Card: $10.00</p>
+        </div>
+        <div id="od-subtotals" class="order-summary">
+          <div class="summary-row"><span class="summary-label">Item(s) Subtotal:</span><span class="summary-value">$50.00</span></div>
+          <div class="summary-row"><span class="summary-label">Tax:</span><span class="summary-value"></span></div>
+          <div class="summary-row"><span class="summary-label">Refund issued to Gift Card:</span><span class="summary-value">$15.00</span></div>
+          <div class="summary-row"><span class="summary-label">Grand Total:</span><span class="summary-value">$50.00</span></div>
+        </div>
+        <div class="order-item"><a class="item-title" href="/dp/B000R30095">Kettle</a><span class="unit-price">$50.00</span></div>
+        </main></body></html>""",
+        observed_at=OBS_T1,
+    )
+    recs_misc = parse_pages([det_misc])
+    stream_misc = _assert_contract_valid(recs_misc)
+    assert "GIFT_CANARY_95" not in stream_misc
+    om = recs_misc[0].data
+    assert isinstance(om, OrderData)
+    assert om.merchant is None
+    assert om.placed is None
+    assert om.coverage.adjustments is not None and om.coverage.adjustments.state == "partial"
+    assert any(t.basis == "refund_total" and t.value.amount == Decimal("15.00") for t in (om.totals or ()))
+    # Two sibling Gift Card: $10.00 kept distinct; Gift Card Balance: $250.00 has amount=None (not $250!)
+    assert om.planned_tenders is not None
+    assert sum(1 for t in om.planned_tenders if t.amount is not None and t.amount.amount == Decimal("10.00")) == 2
+    assert not any(t.amount is not None and t.amount.amount == Decimal("250.00") for t in om.planned_tenders)
+
+    # GPT H8: history card picks labeled Order # over preceding "Replacement for ..."
+    hist_rep = PageDocument(
+        html="""<html><body><main id="ordersContainer" class="order-history"><h1>Your Orders</h1>
+        <article class="order-card">
+          <span>Replacement for 111-9999999-9999999</span>
+          <span>Order # 111-0000001-0000001</span>
+          <span class="order-total">$10.00</span>
+        </article></main></body></html>""",
+        observed_at=OBS_T1,
+    )
+    assert parse_pages([hist_rep])[0].id == "111-0000001-0000001"
+
+    # GPT H7: 3-view tender merge (older $5, middle $10, newest unpriced) keeps only $10 (does NOT resurrect $5!)
+    gc_5 = PageDocument(
+        html="""<html><body><main id="orderDetails" class="order-details"><h1>Order Details</h1>
+        <span class="order-id">111-0000096-0000096</span>
+        <div id="od-subtotals" class="order-summary">
+          <div class="summary-row"><span class="summary-label">Item(s) Subtotal:</span><span class="summary-value">$50.00</span></div>
+          <div class="summary-row"><span class="summary-label">Gift Card:</span><span class="summary-value">-$5.00</span></div>
+          <div class="summary-row"><span class="summary-label">Grand Total:</span><span class="summary-value">$45.00</span></div>
+        </div>
+        <div class="order-item"><a class="item-title" href="/dp/B000R30096">Item</a><span class="unit-price">$50.00</span></div>
+        </main></body></html>""",
+        observed_at=OBS_T1,
+    )
+    gc_10 = PageDocument(
+        html="""<html><body><main id="orderDetails" class="order-details"><h1>Order Details</h1>
+        <span class="order-id">111-0000096-0000096</span>
+        <div id="od-subtotals" class="order-summary">
+          <div class="summary-row"><span class="summary-label">Item(s) Subtotal:</span><span class="summary-value">$50.00</span></div>
+          <div class="summary-row"><span class="summary-label">Gift Card:</span><span class="summary-value">-$10.00</span></div>
+          <div class="summary-row"><span class="summary-label">Grand Total:</span><span class="summary-value">$40.00</span></div>
+        </div>
+        <div class="order-item"><a class="item-title" href="/dp/B000R30096">Item</a><span class="unit-price">$50.00</span></div>
+        </main></body></html>""",
+        observed_at=OBS_T2,
+    )
+    gc_unpriced = PageDocument(
+        html="""<html><body><main id="orderDetails" class="order-details"><h1>Order Details</h1>
+        <span class="order-id">111-0000096-0000096</span>
+        <div id="paymentMethod" class="payment-method"><p class="planned-tender">Gift Card</p></div>
+        <div class="order-item"><a class="item-title" href="/dp/B000R30096">Item</a><span class="unit-price">$50.00</span></div>
+        </main></body></html>""",
+        observed_at=OBS_T3,
+    )
+    recs_3v = parse_pages([gc_5, gc_10, gc_unpriced])
+    _assert_contract_valid(recs_3v)
+    o3v = recs_3v[0].data
+    assert isinstance(o3v, OrderData) and o3v.planned_tenders is not None
+    assert len(o3v.planned_tenders) == 1
+    assert o3v.planned_tenders[0].amount is not None and o3v.planned_tenders[0].amount.amount == Decimal("10.00")
+
+    # Claude M1: fallback delivery_groups does NOT cross-wire shipment totals via stale dg_winner
+    view_a = PageDocument(
+        html="""<html><body><main id="orderDetails" class="order-details"><h1>Order Details</h1>
+        <span class="order-id">111-0000097-0000097</span>
+        <div id="od-subtotals" class="order-summary">
+          <div class="summary-row"><span class="summary-label">Grand Total:</span><span class="summary-value">$47.00</span></div>
+        </div>
+        <section class="shipment"><h2 class="shipment-status">Delivered</h2>
+          <div class="order-item"><a class="item-title" href="/dp/B000MUG097">Mug</a><span class="unit-price">$12.00</span></div>
+        </section>
+        <section class="shipment"><h2 class="shipment-status">Delivered</h2>
+          <div class="order-item"><a class="item-title" href="/dp/B000TWL097">Towel</a><span class="unit-price">$15.00</span></div>
+        </section>
+        <div class="order-item"><a class="item-title" href="/dp/B000SPT097">Spatula</a><span class="unit-price">$20.00</span></div>
+        </main></body></html>""",
+        observed_at=OBS_T1,
+    )
+    view_b = PageDocument(
+        html="""<html><body><main id="orderDetails" class="order-details"><h1>Order Details</h1>
+        <span class="order-id">111-0000097-0000097</span>
+        <div id="od-subtotals" class="order-summary">
+          <div class="summary-row"><span class="summary-label">Item(s) Subtotal:</span><span class="summary-value">$47.00</span></div>
+          <div class="summary-row"><span class="summary-label">Grand Total:</span><span class="summary-value">$47.00</span></div>
+        </div>
+        <section class="shipment"><h2 class="shipment-status">Delivered</h2>
+          <span class="shipment-total">$15.00</span>
+          <div class="order-item"><a class="item-title" href="/dp/B000TWL097">Towel</a><span class="unit-price">$15.00</span></div>
+        </section>
+        <section class="shipment"><h2 class="shipment-status">Delivered</h2>
+          <span class="shipment-total">$32.00</span>
+          <div class="order-item"><a class="item-title" href="/dp/B000MUG097">Mug</a><span class="unit-price">$12.00</span></div>
+          <div class="order-item"><a class="item-title" href="/dp/B000KTL097">Kettle</a><span class="unit-price">$20.00</span></div>
+          <div class="order-item"><span class="empty-unparseable"></span></div>
+        </section>
+        </main></body></html>""",
+        observed_at=OBS_T2,
+    )
+    recs_m1 = parse_pages([view_a, view_b])
+    _assert_contract_valid(recs_m1)
+    om1 = recs_m1[0].data
+    assert isinstance(om1, OrderData)
+    lmap = {ln.id: ln.title for ln in (om1.lines or ())}
+    dg_titles = {dg.id: [lmap[gl.line_id] for gl in (dg.lines or ())] for dg in (om1.delivery_groups or ())}
+    for tot in om1.totals or ():
+        if tot.scope == "delivery_group" and tot.delivery_group_id is not None:
+            # $15.00 shipment total MUST map to Towel (never Mug!)
+            assert tot.value.amount == Decimal("15.00")
+            assert dg_titles[tot.delivery_group_id] == ["Towel"]
+
+    # Claude M3 & L5: undated page preserved in date filter; max_depth enforced cleanly
+    undated_dir = tmp_path / "undated"
+    undated_dir.mkdir()
+    (undated_dir / "u.html").write_text(
+        """<html><body><main id="orderDetails" class="order-details"><h1>Order Details</h1>
+        <span class="order-id">111-0000098-0000098</span>
+        <div class="order-item"><a class="item-title" href="/dp/B000UND098">Item</a><span class="unit-price">$5.00</span></div>
+        </main></body></html>""",
+        encoding="utf-8",
+    )
+    assert len(LocalHtmlSource(undated_dir, observed_at=OBS_T1).fetch_pages(since=_dt.date(2026, 1, 1))) == 1
+
+    deep = tmp_path / "deep"
+    cur = deep
+    for i in range(5):
+        cur = cur / f"d{i}"
+    cur.mkdir(parents=True)
+    (cur / "leaf.html").write_text("<html><body>hi</body></html>", encoding="utf-8")
+    with pytest.raises(PageSourceError) as exc_info:
+        LocalHtmlSource(deep, recursive=True, max_depth=2).fetch_pages()
+    assert exc_info.value.code == "max_depth_exceeded"
+
