@@ -249,7 +249,12 @@ class PageFetcher(Protocol):
         ...
 
     def fetch_order_pages(self, order_id: str) -> tuple[PageDocument, ...]:
-        """Fetch detail, invoice, or transaction pages associated with one order ID."""
+        """Fetch detail, invoice, and connected transaction pages for one order ID.
+
+        Implementations should return a superset including all connected transaction pages
+        (including multi-order shared charges/refunds) so `get_order_snapshots` combines the
+        same transaction links and states as `list_snapshots`.
+        """
         ...
 
     def fetch_list_pages(
@@ -649,7 +654,7 @@ class LocalHtmlSource:
             root_st = os.fstat(root_fd)
             if not stat.S_ISDIR(root_st.st_mode):
                 raise PageSourceError(
-                    "not_regular_file",
+                    "not_directory",
                     f"Input path is not a directory ({input_label}).",
                     source_label=input_label,
                 ) from None

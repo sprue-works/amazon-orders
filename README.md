@@ -47,8 +47,9 @@ amazon-orders list --html-dir /path/to/saved-html \
 - **Upfront validation:** Invalid RFC 3339 calendar dates, reversed/empty ranges (`--since >= --before`), missing input sources, unreadable paths, and layout drift fail before writing any bytes to `stdout`.
 - **Exit codes:**
   - `0` — success
-  - `1` — runtime, source I/O, HTML parse/layout drift, or order-not-found error
+  - `1` — runtime, source I/O, broken pipe, HTML parse/layout drift, or order-not-found error
   - `2` — CLI usage or argument validation error
+  - `130` — interrupted by `SIGINT` (`Ctrl-C`)
 
 ### Pluggable `PageFetcher` Interface (for Future Live Fetching `#21`)
 

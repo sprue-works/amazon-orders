@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 import datetime as _dt
 from typing import Any
+import unicodedata
 
 from amazon_orders.contract import (
     ChargeData,
@@ -71,18 +72,25 @@ def _ensure_utf8_no_nul(value: str, *, error_code: str, message: str) -> str:
     return value
 
 
+def _has_disallowed_control_char(value: str) -> bool:
+    for ch in value:
+        cat = unicodedata.category(ch)
+        if cat[0] == "C" or cat in {"Zl", "Zp"}:
+            return True
+    return False
+
+
 def validate_order_id(order_id: str) -> str:
     """Validate and normalize a requested order identifier without echoing raw input."""
     msg = "Invalid order ID: expected a non-empty string without control characters."
     if not isinstance(order_id, str):
         raise QueryArgumentError("invalid_order_id", msg) from None
     _ensure_utf8_no_nul(order_id, error_code="invalid_order_id", message=msg)
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in order_id):
+    if _has_disallowed_control_char(order_id):
         raise QueryArgumentError("invalid_order_id", msg) from None
-    cleaned = order_id.strip(" ")
-    if not cleaned:
+    if not order_id.strip():
         raise QueryArgumentError("invalid_order_id", msg) from None
-    return cleaned
+    return order_id.strip(" ")
 
 
 def parse_query_date(

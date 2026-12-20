@@ -1,14 +1,16 @@
 """Stateless `amazon-orders` CLI emitting strict v1 UTF-8 JSON Lines snapshots (Cyclopts).
 
 Exit codes:
-  0 — success
-  1 — runtime, source I/O, HTML parse/layout drift, or order-not-found error
-  2 — CLI usage or argument validation error
+  0   — success
+  1   — runtime, source I/O, broken pipe, HTML parse/layout drift, or order-not-found error
+  2   — CLI usage or argument validation error
+  130 — interrupted by SIGINT (Ctrl-C)
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+import errno
 from importlib.metadata import PackageNotFoundError, version as package_version
 import os
 from pathlib import Path
@@ -77,6 +79,18 @@ def _write_stderr_error(code: str, message: str) -> None:
     sys.stderr.write(f"error [{code}]: {message}\n")
 
 
+def _redirect_stdout_to_devnull() -> None:
+    """Redirect stdout fd to /dev/null so interpreter shutdown cannot re-fail flushing stdout."""
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull_fd, sys.stdout.fileno())
+        finally:
+            os.close(devnull_fd)
+    except OSError:
+        pass
+
+
 def _write_stdout_jsonl(records: Sequence[SnapshotRecord]) -> None:
     stream_text = serialize_jsonl(records)
     if not stream_text:
@@ -84,7 +98,16 @@ def _write_stdout_jsonl(records: Sequence[SnapshotRecord]) -> None:
     payload = stream_text.encode("utf-8", errors="strict")
     buffer = getattr(sys.stdout, "buffer", None)
     if buffer is not None:
-        buffer.write(payload)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            chunk_written = buffer.write(view[written:])
+            if chunk_written is None or chunk_written <= 0:
+                raise BlockingIOError(
+                    errno.EAGAIN,
+                    "stdout is non-blocking and cannot accept output",
+                )
+            written += chunk_written
         buffer.flush()
     else:  # pragma: no cover - fallback for StringIO-based unit tests
         sys.stdout.write(stream_text)
@@ -300,14 +323,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         raise SystemExit(EXIT_USAGE_ERROR) from None
     except BrokenPipeError:
-        try:
-            devnull_fd = os.open(os.devnull, os.O_WRONLY)
-            try:
-                os.dup2(devnull_fd, sys.stdout.fileno())
-            finally:
-                os.close(devnull_fd)
-        except OSError:
-            pass
+        _redirect_stdout_to_devnull()
+        raise SystemExit(EXIT_RUNTIME_ERROR) from None
+    except OSError:
+        _redirect_stdout_to_devnull()
+        _write_stderr_error(
+            "io_error",
+            "Unable to write complete output to stdout.",
+        )
         raise SystemExit(EXIT_RUNTIME_ERROR) from None
     except KeyboardInterrupt:
         raise SystemExit(EXIT_INTERRUPTED) from None
@@ -327,6 +350,7 @@ if __name__ == "__main__":
 
 __all__ = [
     "ENV_HTML_DIR",
+    "EXIT_INTERRUPTED",
     "EXIT_RUNTIME_ERROR",
     "EXIT_SUCCESS",
     "EXIT_USAGE_ERROR",

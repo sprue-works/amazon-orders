@@ -10,8 +10,10 @@ from bs4 import (
     CData,
     Comment,
     Declaration,
+    MarkupResemblesLocatorWarning,
     ProcessingInstruction,
     Tag,
+    XMLParsedAsHTMLWarning,
 )
 
 from amazon_orders.sources import KNOWN_PAGE_VIEWS, PageView
@@ -279,7 +281,8 @@ def parse_safe_soup(html: str, *, source_label: str | None = None) -> BeautifulS
 
     try:
         with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
+            warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+            warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
             soup = BeautifulSoup(html, "html.parser")
     except Exception:
         raise HtmlParseError(
