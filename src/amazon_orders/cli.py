@@ -67,7 +67,7 @@ app = cyclopts.App(
         "Stateless offline Amazon order history CLI emitting v1 UTF-8 JSON Lines "
         "snapshots exclusively on stdout. Reads local HTML captures via --from, "
         "--html-dir, or AMAZON_ORDERS_HTML_DIR (exit codes: 0 success, 1 runtime/parse/"
-        "not-found error, 2 usage/argument error)."
+        "not-found error, 2 usage/argument error, 130 interrupted)."
     ),
     print_error=False,
     exit_on_error=False,
@@ -91,27 +91,38 @@ def _redirect_stdout_to_devnull() -> None:
         pass
 
 
+class _StdoutWriteError(OSError):
+    """Internal marker for non-broken-pipe stdout write/flush failures."""
+
+
 def _write_stdout_jsonl(records: Sequence[SnapshotRecord]) -> None:
     stream_text = serialize_jsonl(records)
     if not stream_text:
         return
     payload = stream_text.encode("utf-8", errors="strict")
     buffer = getattr(sys.stdout, "buffer", None)
-    if buffer is not None:
-        view = memoryview(payload)
-        written = 0
-        while written < len(view):
-            chunk_written = buffer.write(view[written:])
-            if chunk_written is None or chunk_written <= 0:
-                raise BlockingIOError(
-                    errno.EAGAIN,
-                    "stdout is non-blocking and cannot accept output",
-                )
-            written += chunk_written
-        buffer.flush()
-    else:  # pragma: no cover - fallback for StringIO-based unit tests
-        sys.stdout.write(stream_text)
-        sys.stdout.flush()
+    try:
+        if buffer is not None:
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                chunk_written = buffer.write(view[written:])
+                if chunk_written is None or chunk_written <= 0:
+                    raise _StdoutWriteError(
+                        errno.EAGAIN,
+                        "stdout is non-blocking and cannot accept output",
+                    )
+                written += chunk_written
+            buffer.flush()
+        else:  # pragma: no cover - fallback for StringIO-based unit tests
+            sys.stdout.write(stream_text)
+            sys.stdout.flush()
+    except BrokenPipeError:
+        raise
+    except _StdoutWriteError:
+        raise
+    except OSError as exc:
+        raise _StdoutWriteError(exc.errno or errno.EIO, "stdout write failed") from None
 
 
 def _validate_and_resolve_source(
@@ -325,7 +336,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     except BrokenPipeError:
         _redirect_stdout_to_devnull()
         raise SystemExit(EXIT_RUNTIME_ERROR) from None
-    except OSError:
+    except _StdoutWriteError:
         _redirect_stdout_to_devnull()
         _write_stderr_error(
             "io_error",
@@ -333,8 +344,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         raise SystemExit(EXIT_RUNTIME_ERROR) from None
     except KeyboardInterrupt:
+        _redirect_stdout_to_devnull()
         raise SystemExit(EXIT_INTERRUPTED) from None
-    except SystemExit:
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            _redirect_stdout_to_devnull()
         raise
     except Exception:
         _write_stderr_error(
