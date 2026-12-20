@@ -2,7 +2,7 @@
 
 Exit codes:
   0   — success
-  1   — runtime, source I/O, broken pipe, HTML parse/layout drift, or order-not-found error
+  1   — runtime, source I/O, browser/auth/CAPTCHA, broken pipe, HTML parse/layout drift, or order-not-found error
   2   — CLI usage or argument validation error
   130 — interrupted by SIGINT (Ctrl-C)
 """
@@ -21,6 +21,14 @@ import warnings
 import cyclopts
 
 from amazon_orders.contract import SnapshotRecord, serialize_jsonl
+from amazon_orders.fetch import (
+    BrowserFetchError,
+    BrowserPageFetcher,
+    DEFAULT_CDP_URL,
+    DEFAULT_MARKETPLACE,
+    validate_cdp_url,
+    validate_marketplace,
+)
 from amazon_orders.html import HtmlParseError
 from amazon_orders.query import (
     QueryArgumentError,
@@ -30,9 +38,10 @@ from amazon_orders.query import (
     validate_date_range,
     validate_order_id,
 )
-from amazon_orders.sources import LocalHtmlSource, PageSourceError
+from amazon_orders.sources import LocalHtmlSource, PageFetcher, PageSourceError
 
 ENV_HTML_DIR = "AMAZON_ORDERS_HTML_DIR"
+ENV_CDP_URL = "AMAZON_ORDERS_CDP_URL"
 
 EXIT_SUCCESS = 0
 EXIT_RUNTIME_ERROR = 1
@@ -51,6 +60,7 @@ _STANDALONE_HELP_OR_VERSION_INVOCATIONS: frozenset[tuple[str, ...]] = frozenset(
     }
 )
 _SPECIAL_FLAGS: frozenset[str] = frozenset({"--help", "-h", "--version"})
+_VALID_SOURCES: frozenset[str] = frozenset({"local", "browser"})
 
 
 def _resolve_version() -> str:
@@ -64,10 +74,12 @@ app = cyclopts.App(
     name="amazon-orders",
     version=_resolve_version(),
     help=(
-        "Stateless offline Amazon order history CLI emitting v1 UTF-8 JSON Lines "
-        "snapshots exclusively on stdout. Reads local HTML captures via --from, "
-        "--html-dir, or AMAZON_ORDERS_HTML_DIR (exit codes: 0 success, 1 runtime/parse/"
-        "not-found error, 2 usage/argument error, 130 interrupted)."
+        "Stateless Amazon order history CLI emitting v1 UTF-8 JSON Lines snapshots "
+        "exclusively on stdout. Reads local HTML captures (--from, --html-dir, "
+        "AMAZON_ORDERS_HTML_DIR) or live pages from an owner-signed-in local browser "
+        "over loopback CDP (--source browser, --cdp-url, AMAZON_ORDERS_CDP_URL). "
+        "Exit codes: 0 success, 1 runtime/browser/parse/not-found error, 2 usage/argument "
+        "error, 130 interrupted."
     ),
     print_error=False,
     exit_on_error=False,
@@ -125,12 +137,20 @@ def _write_stdout_jsonl(records: Sequence[SnapshotRecord]) -> None:
         raise _StdoutWriteError(exc.errno or errno.EIO, "stdout write failed") from None
 
 
-def _validate_and_resolve_source(
+def _close_fetcher(fetcher: PageFetcher | None) -> None:
+    close_fn = getattr(fetcher, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _resolve_local_source(
     *,
     from_paths: tuple[str, ...] | None,
     html_dir: str | None,
 ) -> LocalHtmlSource:
-    """Validate CLI/env input source arguments upfront and build `LocalHtmlSource`."""
     if from_paths is not None and html_dir is not None:
         raise QueryArgumentError(
             "conflicting_sources",
@@ -173,7 +193,7 @@ def _validate_and_resolve_source(
         if env_raw is None or not env_raw.strip():
             raise QueryArgumentError(
                 "missing_input",
-                f"An HTML input source is required: pass --from PATH [...], --html-dir DIR, "
+                f"A local HTML input source is required: pass --from PATH [...], --html-dir DIR, "
                 f"or set {ENV_HTML_DIR}.",
             ) from None
         source_flag = ENV_HTML_DIR
@@ -195,6 +215,135 @@ def _validate_and_resolve_source(
     # Enforce directory-only open atomically inside LocalHtmlSource (O_DIRECTORY | O_NOFOLLOW)
     # so directory-to-file swaps between CLI validation and source open cannot bypass checks.
     return LocalHtmlSource(Path(dir_raw), directories_only=True)
+
+
+def _resolve_browser_source(
+    *,
+    cdp_url: str | None,
+    marketplace: str | None,
+) -> BrowserPageFetcher:
+    if cdp_url is not None:
+        effective_cdp_url = cdp_url
+    else:
+        env_cdp = os.environ.get(ENV_CDP_URL)
+        if env_cdp is not None and "\x00" in env_cdp:
+            raise QueryArgumentError(
+                "invalid_cdp_url",
+                f"{ENV_CDP_URL} must not contain NUL bytes.",
+            ) from None
+        if env_cdp is not None and env_cdp.strip():
+            effective_cdp_url = env_cdp
+        else:
+            effective_cdp_url = DEFAULT_CDP_URL
+
+    try:
+        validate_cdp_url(effective_cdp_url)
+    except BrowserFetchError as exc:
+        raise QueryArgumentError("invalid_cdp_url", exc.message) from None
+
+    effective_marketplace = DEFAULT_MARKETPLACE
+    if marketplace is not None:
+        try:
+            effective_marketplace = validate_marketplace(marketplace)
+        except BrowserFetchError as exc:
+            raise QueryArgumentError("invalid_marketplace", exc.message) from None
+
+    return BrowserPageFetcher(
+        cdp_url=effective_cdp_url,
+        marketplace=effective_marketplace,
+    )
+
+
+def _validate_and_resolve_source(
+    *,
+    source: str | None = None,
+    from_paths: tuple[str, ...] | None = None,
+    html_dir: str | None = None,
+    cdp_url: str | None = None,
+    marketplace: str | None = None,
+) -> PageFetcher:
+    """Validate CLI/env source arguments upfront and construct `LocalHtmlSource` or `BrowserPageFetcher`."""
+    if source is not None:
+        if not isinstance(source, str) or source not in _VALID_SOURCES:
+            raise QueryArgumentError(
+                "invalid_source",
+                "--source must be 'local' or 'browser'.",
+            ) from None
+
+    # Validate --marketplace upfront even before conflict/mode checks so bad hosts always exit 2.
+    if marketplace is not None:
+        try:
+            validate_marketplace(marketplace)
+        except BrowserFetchError as exc:
+            raise QueryArgumentError("invalid_marketplace", exc.message) from None
+
+    has_local_flag = from_paths is not None or html_dir is not None
+    has_cdp_flag = cdp_url is not None
+    has_marketplace_flag = marketplace is not None
+
+    if from_paths is not None and html_dir is not None:
+        raise QueryArgumentError(
+            "conflicting_sources",
+            "Cannot combine --from and --html-dir; specify only one HTML input source.",
+        ) from None
+
+    if has_local_flag and (source == "browser" or has_cdp_flag or has_marketplace_flag):
+        raise QueryArgumentError(
+            "conflicting_sources",
+            "Cannot combine local HTML options (--from, --html-dir) with browser options (--source browser, --cdp-url, --marketplace).",
+        ) from None
+
+    if source == "local" and (has_cdp_flag or has_marketplace_flag):
+        raise QueryArgumentError(
+            "conflicting_sources",
+            "Cannot combine --source local with browser options (--cdp-url, --marketplace).",
+        ) from None
+
+    # Explicit --source selection
+    if source == "local":
+        return _resolve_local_source(from_paths=from_paths, html_dir=html_dir)
+    if source == "browser":
+        return _resolve_browser_source(cdp_url=cdp_url, marketplace=marketplace)
+
+    # Implicit inference from explicit CLI flags
+    if has_local_flag:
+        return _resolve_local_source(from_paths=from_paths, html_dir=html_dir)
+    if has_cdp_flag:
+        return _resolve_browser_source(cdp_url=cdp_url, marketplace=marketplace)
+
+    # Implicit inference from environment variables
+    env_html = os.environ.get(ENV_HTML_DIR)
+    env_cdp = os.environ.get(ENV_CDP_URL)
+    if env_cdp is not None and "\x00" in env_cdp:
+        raise QueryArgumentError(
+            "invalid_cdp_url",
+            f"{ENV_CDP_URL} must not contain NUL bytes.",
+        ) from None
+    has_env_html = env_html is not None and bool(env_html.strip())
+    has_env_cdp = env_cdp is not None and bool(env_cdp.strip())
+
+    if has_env_html and has_env_cdp:
+        raise QueryArgumentError(
+            "conflicting_sources",
+            f"Both {ENV_HTML_DIR} and {ENV_CDP_URL} are set; pass --source local or --source browser.",
+        ) from None
+
+    if has_env_html:
+        if has_marketplace_flag:
+            raise QueryArgumentError(
+                "conflicting_sources",
+                "--marketplace can only be used with browser fetching (pass --source browser or --cdp-url).",
+            ) from None
+        return _resolve_local_source(from_paths=None, html_dir=None)
+
+    if has_env_cdp:
+        return _resolve_browser_source(cdp_url=None, marketplace=marketplace)
+
+    raise QueryArgumentError(
+        "missing_input",
+        f"An input source is required: pass --from PATH [...], --html-dir DIR, "
+        f"--source browser, --cdp-url URL, or set {ENV_HTML_DIR} / {ENV_CDP_URL}.",
+    ) from None
 
 
 def _handle_query_exception(exc: Exception) -> None:
@@ -224,6 +373,13 @@ def get_command(
     ],
     /,
     *,
+    source: Annotated[
+        str | None,
+        cyclopts.Parameter(
+            name="--source",
+            help="Page source mode: 'local' (saved HTML) or 'browser' (local loopback CDP).",
+        ),
+    ] = None,
     from_paths: Annotated[
         tuple[str, ...] | None,
         cyclopts.Parameter(
@@ -240,15 +396,38 @@ def get_command(
             help=f"Local directory of saved HTML pages (overrides {ENV_HTML_DIR}).",
         ),
     ] = None,
+    cdp_url: Annotated[
+        str | None,
+        cyclopts.Parameter(
+            name="--cdp-url",
+            help=f"Loopback HTTP Chrome DevTools Protocol URL (overrides {ENV_CDP_URL}, default {DEFAULT_CDP_URL}).",
+        ),
+    ] = None,
+    marketplace: Annotated[
+        str | None,
+        cyclopts.Parameter(
+            name="--marketplace",
+            help=f"Allowlisted Amazon retail hostname for browser fetching (default {DEFAULT_MARKETPLACE}).",
+        ),
+    ] = None,
 ) -> None:
     """Emit the matching order snapshot plus all connected charge and refund snapshots as JSONL."""
+    fetcher: PageFetcher | None = None
     try:
         cleaned_order_id = validate_order_id(order_id)
-        fetcher = _validate_and_resolve_source(from_paths=from_paths, html_dir=html_dir)
+        fetcher = _validate_and_resolve_source(
+            source=source,
+            from_paths=from_paths,
+            html_dir=html_dir,
+            cdp_url=cdp_url,
+            marketplace=marketplace,
+        )
         records = get_order_snapshots(fetcher, cleaned_order_id)
     except (QueryError, PageSourceError, HtmlParseError) as exc:
         _handle_query_exception(exc)
         return  # pragma: no cover - unreachable
+    finally:
+        _close_fetcher(fetcher)
 
     _write_stdout_jsonl(records)
 
@@ -270,6 +449,13 @@ def list_command(
             help="Exclusive upper bound RFC 3339 calendar date (YYYY-MM-DD) for order placement.",
         ),
     ] = None,
+    source: Annotated[
+        str | None,
+        cyclopts.Parameter(
+            name="--source",
+            help="Page source mode: 'local' (saved HTML) or 'browser' (local loopback CDP).",
+        ),
+    ] = None,
     from_paths: Annotated[
         tuple[str, ...] | None,
         cyclopts.Parameter(
@@ -286,15 +472,38 @@ def list_command(
             help=f"Local directory of saved HTML pages (overrides {ENV_HTML_DIR}).",
         ),
     ] = None,
+    cdp_url: Annotated[
+        str | None,
+        cyclopts.Parameter(
+            name="--cdp-url",
+            help=f"Loopback HTTP Chrome DevTools Protocol URL (overrides {ENV_CDP_URL}, default {DEFAULT_CDP_URL}).",
+        ),
+    ] = None,
+    marketplace: Annotated[
+        str | None,
+        cyclopts.Parameter(
+            name="--marketplace",
+            help=f"Allowlisted Amazon retail hostname for browser fetching (default {DEFAULT_MARKETPLACE}).",
+        ),
+    ] = None,
 ) -> None:
     """Emit current order, charge, and refund snapshots as JSONL (optionally filtered to [since, before))."""
+    fetcher: PageFetcher | None = None
     try:
         since_date, before_date = validate_date_range(since, before)
-        fetcher = _validate_and_resolve_source(from_paths=from_paths, html_dir=html_dir)
+        fetcher = _validate_and_resolve_source(
+            source=source,
+            from_paths=from_paths,
+            html_dir=html_dir,
+            cdp_url=cdp_url,
+            marketplace=marketplace,
+        )
         records = list_snapshots(fetcher, since=since_date, before=before_date)
     except (QueryError, PageSourceError, HtmlParseError) as exc:
         _handle_query_exception(exc)
         return  # pragma: no cover - unreachable
+    finally:
+        _close_fetcher(fetcher)
 
     _write_stdout_jsonl(records)
 
@@ -363,6 +572,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "ENV_CDP_URL",
     "ENV_HTML_DIR",
     "EXIT_INTERRUPTED",
     "EXIT_RUNTIME_ERROR",

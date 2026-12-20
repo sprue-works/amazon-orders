@@ -1,0 +1,932 @@
+"""Zero-dependency stdlib loopback-only Chrome DevTools Protocol (CDP) browser transport.
+
+Connects strictly to loopback HTTP/WebSocket CDP endpoints (127.0.0.1, localhost, [::1]),
+bypasses proxy environment variables, rejects HTTP redirects, implements minimal RFC 6455
+WebSocket framing over stdlib sockets, creates an ephemeral tab per fetch, extracts final
+URL + `document.documentElement.outerHTML`, and always closes the ephemeral tab in `finally`.
+
+Never calls `Network.getCookies`, never reads/exports/logs cookies, credentials, MFA codes,
+or session tokens, and never writes fetched HTML to disk.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as _dt
+import hashlib
+import hmac
+import http.client
+import json
+import math
+import os
+import socket
+import struct
+import time
+from typing import Any
+from urllib.parse import urlsplit
+
+from amazon_orders.sources import DEFAULT_MAX_HTML_BYTES
+
+from .errors import BrowserFetchError
+from .transport import FetchedPage
+from .urls import (
+    DEFAULT_CDP_URL,
+    LOOPBACK_HOSTS,
+    LoopbackEndpoint,
+    is_loopback_ip,
+    validate_cdp_url,
+    validate_cdp_ws_url,
+)
+
+DEFAULT_CONNECT_TIMEOUT_SECONDS = 5.0
+DEFAULT_NAVIGATION_TIMEOUT_SECONDS = 30.0
+_CLOSE_TARGET_TIMEOUT_SECONDS = 5.0
+_MAX_VERSION_BODY_BYTES = 1_048_576  # 1 MiB cap for /json/version
+_MAX_WS_HEADER_BYTES = 65_536  # 64 KiB cap for HTTP 101 handshake headers
+_MAX_CONTROL_FRAME_BYTES = 125
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+_EXTRACT_DOM_JS = (
+    "(() => ({"
+    "url: String(window.location ? window.location.href : ''),"
+    "html: document.documentElement ? String(document.documentElement.outerHTML) : ''"
+    "}))()"
+)
+
+
+def _utc_now_rfc3339() -> str:
+    return (
+        _dt.datetime.now(_dt.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _validate_positive_timeout(value: float, *, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise BrowserFetchError("invalid_config", f"{name} must be a positive number.") from None
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise BrowserFetchError("invalid_config", f"{name} must be a positive finite number.") from None
+    return fval
+
+
+def _validate_navigation_target_url(url: str) -> str:
+    """Defense-in-depth check: transport only navigates to clean `https://` URLs."""
+    if not isinstance(url, str) or not url:
+        raise BrowserFetchError("disallowed_url", "Navigation URL must be a non-empty HTTPS URL.") from None
+    try:
+        url.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise BrowserFetchError("disallowed_url", "Navigation URL contains invalid UTF-8.") from None
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in url):
+        raise BrowserFetchError("disallowed_url", "Navigation URL contains disallowed characters.") from None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise BrowserFetchError("disallowed_url", "Navigation URL is malformed.") from None
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        raise BrowserFetchError("disallowed_url", "Transport only supports HTTPS navigation URLs.") from None
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise BrowserFetchError("disallowed_url", "Navigation URL must not contain credentials.") from None
+    return url
+
+
+def _connect_loopback(endpoint: LoopbackEndpoint, *, timeout: float) -> socket.socket:
+    """Resolve `endpoint` and open a TCP socket strictly to a verified loopback IP."""
+    if endpoint.host not in LOOPBACK_HOSTS:
+        raise BrowserFetchError(
+            "non_loopback_cdp",
+            "Refused to connect to a non-loopback CDP host.",
+        ) from None
+
+    try:
+        infos = socket.getaddrinfo(endpoint.host, endpoint.port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise BrowserFetchError(
+            "browser_unreachable",
+            "Unable to resolve the local browser CDP loopback endpoint.",
+        ) from None
+
+    if not infos:
+        raise BrowserFetchError(
+            "browser_unreachable",
+            "Unable to resolve the local browser CDP loopback endpoint.",
+        ) from None
+
+    # Fail closed if ANY resolved address for localhost/endpoint is non-loopback.
+    for _family, _socktype, _proto, _canonname, sockaddr in infos:
+        ip_str = str(sockaddr[0])
+        if not is_loopback_ip(ip_str):
+            raise BrowserFetchError(
+                "non_loopback_cdp",
+                "CDP endpoint resolved to a non-loopback IP address.",
+            ) from None
+
+    deadline = time.monotonic() + timeout
+    last_timeout = False
+    for family, socktype, proto, _canonname, sockaddr in infos:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            last_timeout = True
+            break
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(remaining)
+            sock.connect(sockaddr)
+            return sock
+        except TimeoutError:
+            last_timeout = True
+            sock.close()
+        except OSError:
+            sock.close()
+
+    if last_timeout:
+        raise BrowserFetchError(
+            "browser_timeout",
+            "Timed out connecting to the local browser CDP endpoint.",
+        ) from None
+    raise BrowserFetchError(
+        "browser_unreachable",
+        "Unable to connect to the local browser CDP endpoint; ensure your browser is running with --remote-debugging-port.",
+    ) from None
+
+
+class _LoopbackHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection subclass that connects strictly via `_connect_loopback` (never uses proxies)."""
+
+    def __init__(self, endpoint: LoopbackEndpoint, *, timeout: float) -> None:
+        super().__init__(host=endpoint.host, port=endpoint.port, timeout=timeout)
+        self._endpoint = endpoint
+        self._connect_timeout = timeout
+
+    def connect(self) -> None:
+        self.sock = _connect_loopback(self._endpoint, timeout=self._connect_timeout)
+
+
+def _discover_browser_ws_endpoint(
+    cdp_endpoint: LoopbackEndpoint,
+    *,
+    timeout: float,
+) -> LoopbackEndpoint:
+    """Query loopback `/json/version` without redirects/proxies and validate `webSocketDebuggerUrl`."""
+    conn = _LoopbackHTTPConnection(cdp_endpoint, timeout=timeout)
+    try:
+        conn.request(
+            "GET",
+            "/json/version",
+            headers={
+                "Host": cdp_endpoint.host_header,
+                "Accept": "application/json",
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        status = resp.status
+        if 300 <= status < 400:
+            raise BrowserFetchError(
+                "cdp_redirect_rejected",
+                "Refused HTTP redirect returned by the local browser CDP endpoint.",
+            ) from None
+        if status != 200:
+            raise BrowserFetchError(
+                "cdp_http_error",
+                "Local browser CDP endpoint returned an unexpected HTTP status.",
+            ) from None
+        raw = resp.read(_MAX_VERSION_BODY_BYTES + 1)
+        if len(raw) > _MAX_VERSION_BODY_BYTES:
+            raise BrowserFetchError(
+                "cdp_response_too_large",
+                "Local browser CDP /json/version response exceeded maximum allowed size.",
+            ) from None
+    except BrowserFetchError:
+        raise
+    except TimeoutError:
+        raise BrowserFetchError(
+            "browser_timeout",
+            "Timed out querying the local browser CDP endpoint.",
+        ) from None
+    except (http.client.HTTPException, OSError):
+        raise BrowserFetchError(
+            "browser_unreachable",
+            "Unable to communicate with the local browser CDP endpoint.",
+        ) from None
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise BrowserFetchError(
+            "invalid_cdp_response",
+            "Local browser CDP /json/version returned invalid JSON.",
+        ) from None
+
+    if not isinstance(payload, dict):
+        raise BrowserFetchError(
+            "invalid_cdp_response",
+            "Local browser CDP /json/version returned an unexpected JSON structure.",
+        ) from None
+
+    ws_url = payload.get("webSocketDebuggerUrl")
+    if not isinstance(ws_url, str) or not ws_url:
+        raise BrowserFetchError(
+            "invalid_cdp_response",
+            "Local browser CDP /json/version is missing webSocketDebuggerUrl.",
+        ) from None
+
+    return validate_cdp_ws_url(ws_url, expected_port=cdp_endpoint.port)
+
+
+def _mask_bytes(data: bytes, mask: bytes) -> bytes:
+    if not data:
+        return b""
+    m0, m1, m2, m3 = mask
+    out = bytearray(data)
+    # Fast slice-wise XOR via Python byte loops (4-byte stride avoids modulo overhead)
+    out[0::4] = bytes(b ^ m0 for b in out[0::4])
+    out[1::4] = bytes(b ^ m1 for b in out[1::4])
+    out[2::4] = bytes(b ^ m2 for b in out[2::4])
+    out[3::4] = bytes(b ^ m3 for b in out[3::4])
+    return bytes(out)
+
+
+class _LoopbackWebSocket:
+    """Minimal RFC 6455 WebSocket client over a verified loopback TCP socket."""
+
+    def __init__(
+        self,
+        endpoint: LoopbackEndpoint,
+        *,
+        connect_timeout: float,
+        max_message_bytes: int,
+    ) -> None:
+        self._endpoint = endpoint
+        self._max_message_bytes = max_message_bytes
+        self._buf = bytearray()
+        self._closed = False
+        self._in_frame = False
+        self._sock: socket.socket = _connect_loopback(endpoint, timeout=connect_timeout)
+        try:
+            self._perform_handshake(deadline=time.monotonic() + connect_timeout)
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _set_remaining_timeout(self, deadline: float) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BrowserFetchError(
+                "browser_timeout",
+                "Timed out waiting for response from the local browser CDP WebSocket.",
+            ) from None
+        self._sock.settimeout(remaining)
+
+    def _send_all(self, data: bytes, *, deadline: float) -> None:
+        if self._closed:
+            raise BrowserFetchError(
+                "cdp_connection_closed",
+                "Local browser CDP WebSocket connection is closed.",
+            ) from None
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            self._set_remaining_timeout(deadline)
+            try:
+                n = self._sock.send(view[sent:])
+            except TimeoutError:
+                if sent > 0:
+                    self._mark_closed()
+                raise BrowserFetchError(
+                    "browser_timeout",
+                    "Timed out writing to the local browser CDP WebSocket.",
+                ) from None
+            except OSError:
+                self._mark_closed()
+                raise BrowserFetchError(
+                    "cdp_connection_closed",
+                    "Local browser CDP WebSocket connection broke while sending.",
+                ) from None
+            if n <= 0:
+                self._mark_closed()
+                raise BrowserFetchError(
+                    "cdp_connection_closed",
+                    "Local browser CDP WebSocket connection closed unexpectedly.",
+                ) from None
+            sent += n
+
+    def _recv_into_buf(self, *, deadline: float, chunk_size: int = 65_536) -> None:
+        self._set_remaining_timeout(deadline)
+        try:
+            chunk = self._sock.recv(chunk_size)
+        except TimeoutError:
+            if self._in_frame or len(self._buf) > 0:
+                self._mark_closed()
+            raise BrowserFetchError(
+                "browser_timeout",
+                "Timed out reading from the local browser CDP WebSocket.",
+            ) from None
+        except OSError:
+            self._mark_closed()
+            raise BrowserFetchError(
+                "cdp_connection_closed",
+                "Local browser CDP WebSocket connection broke while reading.",
+            ) from None
+        if not chunk:
+            self._mark_closed()
+            raise BrowserFetchError(
+                "cdp_connection_closed",
+                "Local browser CDP WebSocket connection closed unexpectedly.",
+            ) from None
+        self._buf.extend(chunk)
+
+    def _read_exact(self, n: int, *, deadline: float) -> bytes:
+        if n == 0:
+            return b""
+        while len(self._buf) < n:
+            needed = n - len(self._buf)
+            self._recv_into_buf(deadline=deadline, chunk_size=max(65_536, min(needed, 262_144)))
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _perform_handshake(self, *, deadline: float) -> None:
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+
+        req = (
+            f"GET {self._endpoint.path} HTTP/1.1\r\n"
+            f"Host: {self._endpoint.host_header}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        self._send_all(req, deadline=deadline)
+
+        header_end = -1
+        while True:
+            header_end = self._buf.find(b"\r\n\r\n")
+            if header_end != -1:
+                break
+            if len(self._buf) > _MAX_WS_HEADER_BYTES:
+                raise BrowserFetchError(
+                    "cdp_protocol_error",
+                    "CDP WebSocket handshake headers exceeded maximum allowed size.",
+                ) from None
+            self._recv_into_buf(deadline=deadline, chunk_size=4096)
+
+        if header_end > _MAX_WS_HEADER_BYTES:
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "CDP WebSocket handshake headers exceeded maximum allowed size.",
+            ) from None
+
+        header_bytes = bytes(self._buf[:header_end])
+        del self._buf[: header_end + 4]
+
+        try:
+            header_text = header_bytes.decode("iso-8859-1")
+        except UnicodeDecodeError:
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "CDP WebSocket handshake returned unreadable headers.",
+            ) from None
+
+        lines = header_text.split("\r\n")
+        if not lines:
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "CDP WebSocket handshake returned an empty response.",
+            ) from None
+
+        status_parts = lines[0].split(" ", 2)
+        if len(status_parts) < 2 or not status_parts[0].upper().startswith("HTTP/1."):
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "CDP WebSocket handshake returned a malformed HTTP status line.",
+            ) from None
+        try:
+            status_code = int(status_parts[1])
+        except ValueError:
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "CDP WebSocket handshake returned an invalid HTTP status code.",
+            ) from None
+
+        if 300 <= status_code < 400:
+            raise BrowserFetchError(
+                "cdp_redirect_rejected",
+                "Refused HTTP redirect during CDP WebSocket handshake.",
+            ) from None
+        if status_code != 101:
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "CDP WebSocket handshake was rejected by the local browser.",
+            ) from None
+
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            k_low = k.strip().lower()
+            v_clean = v.strip()
+            if k_low in headers:
+                headers[k_low] = f"{headers[k_low]}, {v_clean}"
+            else:
+                headers[k_low] = v_clean
+
+        upgrade_val = headers.get("upgrade", "").lower()
+        conn_tokens = {tok.strip().lower() for tok in headers.get("connection", "").split(",")}
+        accept_val = headers.get("sec-websocket-accept", "")
+
+        if upgrade_val != "websocket" or "upgrade" not in conn_tokens:
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "CDP WebSocket handshake response is missing required upgrade headers.",
+            ) from None
+        if not hmac.compare_digest(accept_val, expected_accept):
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "CDP WebSocket handshake Sec-WebSocket-Accept verification failed.",
+            ) from None
+
+    def _send_frame(self, opcode: int, payload: bytes, *, deadline: float) -> None:
+        if len(payload) > self._max_message_bytes:
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "Outgoing CDP WebSocket frame exceeded maximum allowed size.",
+            ) from None
+        length = len(payload)
+        header = bytearray()
+        header.append(0x80 | (opcode & 0x0F))
+        if length < 126:
+            header.append(0x80 | length)
+        elif length <= 0xFFFF:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        mask = os.urandom(4)
+        header.extend(mask)
+        masked_payload = _mask_bytes(payload, mask)
+        self._send_all(bytes(header) + masked_payload, deadline=deadline)
+
+    def send_text(self, text: str, *, deadline: float) -> None:
+        payload = text.encode("utf-8", errors="strict")
+        self._send_frame(0x1, payload, deadline=deadline)
+
+    def _send_pong(self, payload: bytes, *, deadline: float) -> None:
+        self._send_frame(0xA, payload[:_MAX_CONTROL_FRAME_BYTES], deadline=deadline)
+
+    def _send_close_best_effort(self, code: int = 1000) -> None:
+        if self._closed:
+            return
+        try:
+            self._send_frame(0x8, struct.pack("!H", code), deadline=time.monotonic() + 1.0)
+        except Exception:
+            pass
+
+    def recv_text(self, *, deadline: float) -> str:
+        """Read one complete UTF-8 text WebSocket message, handling fragmentation and ping/pong."""
+        fragments: list[bytes] = []
+        accumulated_len = 0
+        in_fragmented = False
+
+        while True:
+            self._in_frame = in_fragmented
+            hdr = self._read_exact(2, deadline=deadline)
+            self._in_frame = True
+            b0, b1 = hdr[0], hdr[1]
+            fin = bool(b0 & 0x80)
+            rsv = b0 & 0x70
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            payload_len = b1 & 0x7F
+
+            if rsv != 0:
+                self._mark_closed()
+                raise BrowserFetchError(
+                    "cdp_protocol_error",
+                    "CDP WebSocket received frame with unsupported RSV bits.",
+                ) from None
+
+            if masked:
+                self._mark_closed()
+                raise BrowserFetchError(
+                    "cdp_protocol_error",
+                    "CDP WebSocket received an invalid masked frame from server.",
+                ) from None
+
+            if payload_len == 126:
+                payload_len = struct.unpack("!H", self._read_exact(2, deadline=deadline))[0]
+            elif payload_len == 127:
+                payload_len = struct.unpack("!Q", self._read_exact(8, deadline=deadline))[0]
+                if payload_len & (1 << 63):
+                    self._mark_closed()
+                    raise BrowserFetchError(
+                        "cdp_protocol_error",
+                        "CDP WebSocket received an invalid 64-bit frame length.",
+                    ) from None
+
+            is_control = opcode >= 0x8
+            if is_control:
+                if not fin or payload_len > _MAX_CONTROL_FRAME_BYTES:
+                    self._mark_closed()
+                    raise BrowserFetchError(
+                        "cdp_protocol_error",
+                        "CDP WebSocket received a malformed control frame.",
+                    ) from None
+                ctrl_payload = self._read_exact(payload_len, deadline=deadline)
+                self._in_frame = False
+                if opcode == 0x9:  # Ping
+                    self._send_pong(ctrl_payload, deadline=deadline)
+                    continue
+                if opcode == 0xA:  # Pong
+                    continue
+                if opcode == 0x8:  # Close
+                    self._send_close_best_effort(1000)
+                    self._mark_closed()
+                    raise BrowserFetchError(
+                        "cdp_connection_closed",
+                        "Local browser closed the CDP WebSocket connection.",
+                    ) from None
+                self._mark_closed()
+                raise BrowserFetchError(
+                    "cdp_protocol_error",
+                    "CDP WebSocket received an unknown control frame opcode.",
+                ) from None
+
+            # Data frame checks (enforce message byte budget BEFORE allocating/reading payload).
+            if payload_len > self._max_message_bytes or accumulated_len + payload_len > self._max_message_bytes:
+                self._mark_closed()
+                raise BrowserFetchError(
+                    "cdp_frame_too_large",
+                    "CDP WebSocket message exceeded maximum supported byte size.",
+                ) from None
+
+            if opcode == 0x1:  # Text start
+                if in_fragmented:
+                    self._mark_closed()
+                    raise BrowserFetchError(
+                        "cdp_protocol_error",
+                        "CDP WebSocket received a new text frame while a fragmented message was incomplete.",
+                    ) from None
+                payload = self._read_exact(payload_len, deadline=deadline)
+                self._in_frame = False
+                if fin:
+                    return self._decode_utf8_message(payload)
+                fragments.append(payload)
+                accumulated_len += payload_len
+                in_fragmented = True
+            elif opcode == 0x0:  # Continuation
+                if not in_fragmented:
+                    self._mark_closed()
+                    raise BrowserFetchError(
+                        "cdp_protocol_error",
+                        "CDP WebSocket received an unexpected continuation frame.",
+                    ) from None
+                payload = self._read_exact(payload_len, deadline=deadline)
+                self._in_frame = False
+                fragments.append(payload)
+                accumulated_len += payload_len
+                if fin:
+                    return self._decode_utf8_message(b"".join(fragments))
+            else:
+                self._mark_closed()
+                raise BrowserFetchError(
+                    "cdp_protocol_error",
+                    "CDP WebSocket received an unsupported data frame opcode.",
+                ) from None
+
+    def _decode_utf8_message(self, raw: bytes) -> str:
+        try:
+            return raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            self._mark_closed()
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "CDP WebSocket received invalid UTF-8 payload bytes.",
+            ) from None
+
+    def _mark_closed(self) -> None:
+        self._closed = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        if not self._closed:
+            self._send_close_best_effort(1000)
+        self._mark_closed()
+
+
+class CdpBrowserTransport:
+    """Loopback-only Chrome DevTools Protocol transport implementing `BrowserTransport`."""
+
+    def __init__(
+        self,
+        cdp_url: str = DEFAULT_CDP_URL,
+        *,
+        connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        navigation_timeout_seconds: float = DEFAULT_NAVIGATION_TIMEOUT_SECONDS,
+        max_html_bytes: int = DEFAULT_MAX_HTML_BYTES,
+    ) -> None:
+        self._cdp_endpoint = validate_cdp_url(cdp_url)
+        self._connect_timeout = _validate_positive_timeout(
+            connect_timeout_seconds, name="connect_timeout_seconds"
+        )
+        self._navigation_timeout = _validate_positive_timeout(
+            navigation_timeout_seconds, name="navigation_timeout_seconds"
+        )
+        if isinstance(max_html_bytes, bool) or not isinstance(max_html_bytes, int) or max_html_bytes < 1:
+            raise BrowserFetchError(
+                "invalid_config",
+                "max_html_bytes must be a positive integer.",
+            ) from None
+        self._max_html_bytes = max_html_bytes
+        # Allow JSON envelope + escaping overhead while keeping frames strictly bounded
+        self._max_ws_message_bytes = max(max_html_bytes * 2 + 1_048_576, 4 * 1024 * 1024)
+        self._ws: _LoopbackWebSocket | None = None
+        self._next_cmd_id = 1
+        self._closed = False
+
+    def __repr__(self) -> str:
+        return (
+            f"CdpBrowserTransport(port={self._cdp_endpoint.port!r}, "
+            f"navigation_timeout_seconds={self._navigation_timeout!r})"
+        )
+
+    def __enter__(self) -> CdpBrowserTransport:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close any open CDP WebSocket connection idempotently."""
+        self._closed = True
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            ws.close()
+
+    def _reset_ws(self) -> None:
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            ws.close()
+
+    def _ensure_connected(self) -> _LoopbackWebSocket:
+        if self._closed:
+            raise BrowserFetchError(
+                "transport_closed",
+                "Browser transport has already been closed.",
+            ) from None
+        if self._ws is not None and not self._ws.closed:
+            return self._ws
+        ws_endpoint = _discover_browser_ws_endpoint(
+            self._cdp_endpoint,
+            timeout=self._connect_timeout,
+        )
+        self._ws = _LoopbackWebSocket(
+            ws_endpoint,
+            connect_timeout=self._connect_timeout,
+            max_message_bytes=self._max_ws_message_bytes,
+        )
+        return self._ws
+
+    def _recv_json_message(self, ws: _LoopbackWebSocket, *, deadline: float) -> dict[str, Any]:
+        raw_text = ws.recv_text(deadline=deadline)
+        try:
+            msg = json.loads(raw_text)
+        except json.JSONDecodeError:
+            self._reset_ws()
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "Local browser CDP returned malformed JSON.",
+            ) from None
+        if not isinstance(msg, dict):
+            self._reset_ws()
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "Local browser CDP returned a non-object JSON message.",
+            ) from None
+        return msg
+
+    def _send_command(
+        self,
+        ws: _LoopbackWebSocket,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        session_id: str | None = None,
+        deadline: float,
+        event_sink: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        cmd_id = self._next_cmd_id
+        self._next_cmd_id += 1
+        payload: dict[str, Any] = {"id": cmd_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        if session_id is not None:
+            payload["sessionId"] = session_id
+
+        ws.send_text(json.dumps(payload, separators=(",", ":")), deadline=deadline)
+
+        while True:
+            msg = self._recv_json_message(ws, deadline=deadline)
+            if msg.get("id") == cmd_id:
+                if "error" in msg:
+                    raise BrowserFetchError(
+                        "cdp_command_failed",
+                        f"Local browser CDP command {method} failed.",
+                    ) from None
+                result = msg.get("result")
+                return result if isinstance(result, dict) else {}
+            if "method" in msg and event_sink is not None:
+                event_sink.append(msg)
+
+    def _wait_for_load_event(
+        self,
+        ws: _LoopbackWebSocket,
+        *,
+        session_id: str,
+        target_id: str,
+        pending_events: list[dict[str, Any]],
+        deadline: float,
+    ) -> None:
+        def _inspect_event(ev: dict[str, Any]) -> bool:
+            method = ev.get("method")
+            ev_session = ev.get("sessionId")
+            ev_params = ev.get("params") if isinstance(ev.get("params"), dict) else {}
+            if method == "Page.loadEventFired" and ev_session == session_id:
+                return True
+            if method == "Target.targetCrashed" and ev_params.get("targetId") == target_id:
+                raise BrowserFetchError(
+                    "target_crashed",
+                    "Ephemeral browser tab crashed while loading page.",
+                ) from None
+            if method == "Target.detachedFromTarget" and ev_params.get("sessionId") == session_id:
+                raise BrowserFetchError(
+                    "target_detached",
+                    "Ephemeral browser tab detached unexpectedly while loading page.",
+                ) from None
+            return False
+
+        for ev in pending_events:
+            if _inspect_event(ev):
+                return
+
+        while True:
+            msg = self._recv_json_message(ws, deadline=deadline)
+            if "method" in msg and _inspect_event(msg):
+                return
+
+    def fetch_url(self, url: str) -> FetchedPage:
+        """Open an ephemeral tab, navigate to `url`, extract final URL + DOM HTML, and close the tab."""
+        safe_url = _validate_navigation_target_url(url)
+        ws = self._ensure_connected()
+        deadline = time.monotonic() + self._navigation_timeout
+
+        create_res = self._send_command(
+            ws,
+            "Target.createTarget",
+            {"url": "about:blank"},
+            deadline=deadline,
+        )
+        target_id = create_res.get("targetId")
+        if not isinstance(target_id, str) or not target_id:
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "Local browser failed to create an ephemeral tab.",
+            ) from None
+
+        try:
+            attach_res = self._send_command(
+                ws,
+                "Target.attachToTarget",
+                {"targetId": target_id, "flatten": True},
+                deadline=deadline,
+            )
+            session_id = attach_res.get("sessionId")
+            if not isinstance(session_id, str) or not session_id:
+                raise BrowserFetchError(
+                    "cdp_protocol_error",
+                    "Local browser failed to attach to the ephemeral tab.",
+                ) from None
+
+            self._send_command(
+                ws,
+                "Page.enable",
+                {},
+                session_id=session_id,
+                deadline=deadline,
+            )
+
+            pending_events: list[dict[str, Any]] = []
+            nav_res = self._send_command(
+                ws,
+                "Page.navigate",
+                {"url": safe_url},
+                session_id=session_id,
+                deadline=deadline,
+                event_sink=pending_events,
+            )
+            if nav_res.get("errorText"):
+                raise BrowserFetchError(
+                    "navigation_failed",
+                    "Local browser failed to navigate to the requested Amazon page.",
+                ) from None
+
+            self._wait_for_load_event(
+                ws,
+                session_id=session_id,
+                target_id=target_id,
+                pending_events=pending_events,
+                deadline=deadline,
+            )
+
+            eval_res = self._send_command(
+                ws,
+                "Runtime.evaluate",
+                {
+                    "expression": _EXTRACT_DOM_JS,
+                    "returnByValue": True,
+                    "awaitPromise": False,
+                },
+                session_id=session_id,
+                deadline=deadline,
+            )
+            if "exceptionDetails" in eval_res:
+                raise BrowserFetchError(
+                    "dom_extract_failed",
+                    "Local browser failed to extract rendered DOM content.",
+                ) from None
+
+            remote_obj = eval_res.get("result")
+            value = remote_obj.get("value") if isinstance(remote_obj, dict) else None
+            if (
+                not isinstance(value, dict)
+                or not isinstance(value.get("url"), str)
+                or not isinstance(value.get("html"), str)
+            ):
+                raise BrowserFetchError(
+                    "dom_extract_failed",
+                    "Local browser returned an unexpected DOM extraction payload.",
+                ) from None
+
+            final_url = value["url"]
+            html_text = value["html"]
+            try:
+                html_byte_len = len(html_text.encode("utf-8", errors="strict"))
+            except UnicodeEncodeError:
+                raise BrowserFetchError(
+                    "dom_extract_failed",
+                    "Extracted DOM HTML contains invalid UTF-8 surrogates.",
+                ) from None
+
+            if html_byte_len > self._max_html_bytes:
+                raise BrowserFetchError(
+                    "page_too_large",
+                    f"Fetched HTML page exceeds maximum supported size of {self._max_html_bytes} bytes.",
+                ) from None
+
+            return FetchedPage(
+                url=final_url,
+                html=html_text,
+                observed_at=_utc_now_rfc3339(),
+            )
+        finally:
+            if not ws.closed:
+                try:
+                    self._send_command(
+                        ws,
+                        "Target.closeTarget",
+                        {"targetId": target_id},
+                        deadline=time.monotonic() + _CLOSE_TARGET_TIMEOUT_SECONDS,
+                    )
+                except Exception:
+                    # Drop potentially desynchronized socket without masking the primary error
+                    self._reset_ws()
+
+
+__all__ = [
+    "CdpBrowserTransport",
+    "DEFAULT_CONNECT_TIMEOUT_SECONDS",
+    "DEFAULT_NAVIGATION_TIMEOUT_SECONDS",
+]

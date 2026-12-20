@@ -1,0 +1,89 @@
+"""Runtime-checkable browser transport protocol and immutable `FetchedPage` result."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
+
+from amazon_orders.sources import _normalize_observed_at
+
+from .errors import BrowserFetchError
+
+
+@dataclass(frozen=True)
+class FetchedPage:
+    """Single in-memory page fetched from a local browser session.
+
+    `repr()` intentionally omits both `html` and `url` so tracebacks and logs never leak
+    page bodies, query parameters, or session markers.
+    """
+
+    url: str
+    html: str
+    observed_at: str
+
+    def __post_init__(self) -> None:
+        for field_name, val in (("url", self.url), ("html", self.html)):
+            if not isinstance(val, str):
+                raise BrowserFetchError(
+                    "invalid_fetched_page",
+                    f"Fetched page {field_name} must be a string.",
+                ) from None
+            try:
+                val.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                raise BrowserFetchError(
+                    "invalid_fetched_page",
+                    f"Fetched page {field_name} contains invalid UTF-8 surrogates.",
+                ) from None
+            if "\x00" in val:
+                raise BrowserFetchError(
+                    "invalid_fetched_page",
+                    f"Fetched page {field_name} must not contain NUL bytes.",
+                ) from None
+
+        if not self.url.strip():
+            raise BrowserFetchError(
+                "invalid_fetched_page",
+                "Fetched page URL must be non-empty.",
+            ) from None
+
+        try:
+            normalized_ts = _normalize_observed_at(self.observed_at)
+        except Exception:
+            raise BrowserFetchError(
+                "invalid_fetched_page",
+                "Fetched page observed_at must be a valid RFC 3339 UTC timestamp.",
+            ) from None
+        object.__setattr__(self, "observed_at", normalized_ts)
+
+    def __repr__(self) -> str:
+        return (
+            f"FetchedPage(observed_at={self.observed_at!r}, "
+            f"html_length={len(self.html)})"
+        )
+
+
+@runtime_checkable
+class BrowserTransport(Protocol):
+    """Minimal browser transport boundary implemented by `CdpBrowserTransport` and test doubles."""
+
+    def fetch_url(self, url: str) -> FetchedPage:
+        """Navigate an ephemeral browser tab to `url`, extract final URL + DOM HTML, and close the tab."""
+        ...
+
+    def close(self) -> None:
+        """Close the underlying browser connection idempotently."""
+        ...
+
+    def __enter__(self) -> BrowserTransport:
+        ...
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        ...
+
+
+__all__ = [
+    "BrowserTransport",
+    "FetchedPage",
+]
