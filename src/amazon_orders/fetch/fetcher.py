@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 import datetime as _dt
 import re
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 import warnings
 
 from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, Tag, XMLParsedAsHTMLWarning
 
+from amazon_orders.html.detectors import _is_hidden_element
 from amazon_orders.html.parsers import _extract_order_ids, _select_outermost, parse_page
 from amazon_orders.html.types import ParsedPage
 from amazon_orders.sources import (
@@ -46,10 +49,20 @@ DEFAULT_MAX_HISTORY_PAGES = 20
 DEFAULT_MAX_ORDERS = 200
 
 _WS_RE = re.compile(r"\s+")
-_NEXT_LINK_TEXT_RE = re.compile(r"\Anext(?:\s+page)?(?:\s*[→»>])?\Z", re.IGNORECASE)
+_NEXT_EXPLICIT_TEXT_RE = re.compile(
+    r"\A(?:next\s+page(?:\s*[→»>])?|"
+    r"(?:load|show|see)\s+more(?:\s+(?:orders|transactions))?)\Z",
+    re.IGNORECASE,
+)
+_NEXT_SHORT_TEXT_RE = re.compile(r"\Anext(?:\s*[→»>])?\Z", re.IGNORECASE)
+_NEXT_WIDGET_NAME_RE = re.compile(r"nextpage(?:navigationevent)?|next_page", re.IGNORECASE)
 _YEAR_FILTER_RE = re.compile(r"\Ayear-((?:19|20)\d{2})\Z", re.IGNORECASE | re.ASCII)
 _MONTHS_FILTER_RE = re.compile(r"\Amonths-([1-9]\d{0,2})\Z", re.IGNORECASE | re.ASCII)
 _DAYS_FILTER_RE = re.compile(r"\Alast([1-9]\d{0,2})\Z", re.IGNORECASE | re.ASCII)
+_ROLLING_TEXT_MARKER_RE = re.compile(
+    r"\b(?:past|last)\s+(?:3\s+months|30\s+days)\b",
+    re.IGNORECASE,
+)
 
 _EXPECTED_VIEWS_BY_KIND: dict[AmazonLinkKind, frozenset[PageView]] = {
     "order_history": frozenset({"order_history"}),
@@ -67,6 +80,20 @@ _LINK_SOUP_STRIP_TAGS: tuple[str, ...] = (
     "svg",
     "math",
 )
+
+
+@dataclass(frozen=True)
+class _NextPageOutcome:
+    url: str | None
+    unsupported: bool
+
+
+@dataclass(frozen=True)
+class _TimeFilterInfo:
+    present: bool
+    selected: str | None
+    available_years: tuple[int, ...]
+    rolling_text_only: bool
 
 
 def _norm_text(text: str) -> str:
@@ -90,6 +117,55 @@ def _parse_link_soup(html: str) -> BeautifulSoup:
     return soup
 
 
+def _has_class_token(tag: Tag, tokens: frozenset[str]) -> bool:
+    cls = tag.get("class")
+    if isinstance(cls, list):
+        return any(str(c).lower() in tokens for c in cls)
+    if isinstance(cls, str):
+        return any(c.lower() in tokens for c in cls.split())
+    return False
+
+
+def _is_visible_and_enabled(tag: Tag) -> bool:
+    """Return True iff `tag` and all its ancestors are visible and not disabled."""
+    disabled_classes = frozenset({"a-disabled", "disabled"})
+    cur: Tag | None = tag
+    while isinstance(cur, Tag):
+        if _is_hidden_element(cur):
+            return False
+        if cur.has_attr("disabled") or str(cur.get("aria-disabled", "")).strip().lower() == "true":
+            return False
+        if _has_class_token(cur, disabled_classes):
+            return False
+        cur = cur.parent if isinstance(cur.parent, Tag) else None
+    return True
+
+
+def _is_inside_excluded_region(tag: Tag) -> bool:
+    """Exclude carousels and dialogs from pagination button heuristics."""
+    excluded_classes = frozenset({"a-carousel-container", "a-carousel"})
+    cur: Tag | None = tag
+    while isinstance(cur, Tag):
+        role = str(cur.get("role", "")).strip().lower()
+        if role in {"dialog", "alertdialog"} or _has_class_token(cur, excluded_classes):
+            return True
+        cur = cur.parent if isinstance(cur.parent, Tag) else None
+    return False
+
+
+def _is_inside_pagination_region(tag: Tag) -> bool:
+    pag_classes = frozenset({"a-pagination", "pagination", "a-button", "a-button-inner"})
+    cur: Tag | None = tag
+    while isinstance(cur, Tag):
+        if cur.name in {"nav", "form"} or _has_class_token(cur, pag_classes):
+            return True
+        comp = str(cur.get("data-component", "")).lower()
+        if "pagination" in comp:
+            return True
+        cur = cur.parent if isinstance(cur.parent, Tag) else None
+    return False
+
+
 def _extract_printable_invoice_url(
     soup: BeautifulSoup,
     *,
@@ -97,7 +173,7 @@ def _extract_printable_invoice_url(
     marketplace: str,
     order_id: str,
 ) -> str | None:
-    """Find the first strictly allowlisted same-marketplace printable-invoice link (including popovers)."""
+    """Find allowlisted same-marketplace printable-invoice link (including `.a-popover-preload`)."""
     fallback: str | None = None
     for anchor in soup.find_all("a", href=True):
         href = str(anchor.get("href", ""))
@@ -192,84 +268,158 @@ def _extract_card_order_detail_urls(
     return mapping
 
 
-def _extract_next_page_url(
+def _control_label(ctrl: Tag) -> str:
+    if ctrl.name == "input":
+        val = _norm_text(str(ctrl.get("value", "")))
+        if val:
+            return val
+        aria = _norm_text(str(ctrl.get("aria-label", "")))
+        if aria:
+            return aria
+        # Amazon payment widget wraps <input type="submit"> alongside <span class="a-button-text">
+        parent = ctrl.parent if isinstance(ctrl.parent, Tag) else None
+        if parent is not None:
+            btn_text = parent.select_one(".a-button-text")
+            if btn_text is not None:
+                return _norm_text(btn_text.get_text(" ", strip=True))
+        btn_wrap = ctrl.find_parent(class_=re.compile(r"\ba-button\b"))
+        if isinstance(btn_wrap, Tag):
+            btn_text = btn_wrap.select_one(".a-button-text")
+            if btn_text is not None:
+                return _norm_text(btn_text.get_text(" ", strip=True))
+        return ""
+    text = _norm_text(ctrl.get_text(" ", strip=True))
+    if text:
+        return text
+    return _norm_text(str(ctrl.get("aria-label", "")))
+
+
+def _find_next_page(
     soup: BeautifulSoup,
     *,
     base_url: str,
     marketplace: str,
     allowed_kind: AmazonLinkKind,
-) -> str | None:
-    """Extract a strictly allowlisted same-marketplace next-page `<a href>` link."""
+    expected_order_id: str | None = None,
+) -> _NextPageOutcome:
+    """Classify pagination continuation cleanly into allowlisted URL, unsupported control, or end."""
     candidate_anchors: list[Tag] = []
-    candidate_anchors.extend(soup.select("a[rel~='next'][href]"))
-    candidate_anchors.extend(soup.select(".a-pagination li.a-last:not(.a-disabled) a[href]"))
-    candidate_anchors.extend(soup.select(".pagination a.next[href], a.next-page[href]"))
-    for nav in soup.select(".a-pagination, .pagination, nav[aria-label]"):
-        for anchor in nav.find_all("a", href=True):
-            text = _norm_text(anchor.get_text(" ", strip=True))
-            if _NEXT_LINK_TEXT_RE.fullmatch(text):
-                candidate_anchors.append(anchor)
+    candidate_anchors.extend(soup.select("a[rel~='next']"))
+    candidate_anchors.extend(soup.select(".a-pagination li.a-last a"))
+    candidate_anchors.extend(soup.select(".pagination a.next, a.next-page"))
+    for anchor in soup.find_all("a"):
+        if _is_inside_excluded_region(anchor):
+            continue
+        text = _norm_text(anchor.get_text(" ", strip=True))
+        if _NEXT_EXPLICIT_TEXT_RE.fullmatch(text):
+            candidate_anchors.append(anchor)
+        elif _NEXT_SHORT_TEXT_RE.fullmatch(text) and _is_inside_pagination_region(anchor):
+            candidate_anchors.append(anchor)
 
     seen_ids: set[int] = set()
+    active_anchors: list[Tag] = []
     for anchor in candidate_anchors:
         if id(anchor) in seen_ids:
             continue
         seen_ids.add(id(anchor))
+        if not _is_visible_and_enabled(anchor) or _is_inside_excluded_region(anchor):
+            continue
+        active_anchors.append(anchor)
+
+    for anchor in active_anchors:
         href = str(anchor.get("href", ""))
+        if not href:
+            continue
         resolved = resolve_allowlisted_link(
             href,
             base_url=base_url,
             marketplace=marketplace,
             allowed_kinds=(allowed_kind,),
+            expected_order_id=expected_order_id,
         )
         if resolved is not None:
-            return resolved
-    return None
+            return _NextPageOutcome(url=resolved, unsupported=False)
 
+    # An active visible continuation anchor existed, but none resolved to an allowlisted link.
+    if active_anchors:
+        return _NextPageOutcome(url=None, unsupported=True)
 
-def _has_unsupported_next_control(soup: BeautifulSoup) -> bool:
-    """Return True if an active non-link pagination Next control (button/submit) exists."""
-    for li in soup.select(".a-pagination li.a-last:not(.a-disabled)"):
+    # Check visible, enabled non-link pagination controls (Amazon widget submits, Load more, etc.)
+    for li in soup.select(".a-pagination li.a-last"):
+        if not _is_visible_and_enabled(li) or _is_inside_excluded_region(li):
+            continue
         if li.find("a", href=True) is None:
             ctrl = li.find(["button", "input"])
-            if ctrl is not None and not ctrl.has_attr("disabled"):
-                return True
-    for btn in soup.find_all(["button", "input"]):
-        if btn.has_attr("disabled") or str(btn.get("aria-disabled", "")).lower() == "true":
+            if isinstance(ctrl, Tag) and _is_visible_and_enabled(ctrl):
+                return _NextPageOutcome(url=None, unsupported=True)
+
+    for ctrl in soup.find_all(["button", "input"]):
+        if not _is_visible_and_enabled(ctrl) or _is_inside_excluded_region(ctrl):
             continue
-        if btn.name == "input":
-            in_type = str(btn.get("type", "")).strip().lower()
+        if ctrl.name == "input":
+            in_type = str(ctrl.get("type", "")).strip().lower()
             if in_type not in {"submit", "button"}:
                 continue
-            label = _norm_text(str(btn.get("value", "")))
-        else:
-            label = _norm_text(btn.get_text(" ", strip=True))
-        if _NEXT_LINK_TEXT_RE.fullmatch(label):
-            return True
-    return False
+            ctrl_name = str(ctrl.get("name", ""))
+            if _NEXT_WIDGET_NAME_RE.search(ctrl_name):
+                return _NextPageOutcome(url=None, unsupported=True)
+        label = _control_label(ctrl)
+        if not label:
+            continue
+        if _NEXT_EXPLICIT_TEXT_RE.fullmatch(label):
+            return _NextPageOutcome(url=None, unsupported=True)
+        if _NEXT_SHORT_TEXT_RE.fullmatch(label) and _is_inside_pagination_region(ctrl):
+            return _NextPageOutcome(url=None, unsupported=True)
+
+    return _NextPageOutcome(url=None, unsupported=False)
 
 
-def _extract_time_filter_state(soup: BeautifulSoup) -> tuple[str | None, list[int]]:
-    """Inspect `<select name="timeFilter">` if present; return (selected_value, available_years)."""
+def _inspect_time_filter(soup: BeautifulSoup) -> _TimeFilterInfo:
+    """Inspect `<select name="timeFilter">` (or equivalent filter select / rolling text markers)."""
     select = soup.select_one("select[name='timeFilter'], select#time-filter, select#orderFilter")
     if select is None:
-        return None, []
-    selected_val: str | None = None
-    years: list[int] = []
-    options = select.find_all("option")
-    for idx, opt in enumerate(options):
-        raw_val = str(opt.get("value", "")).strip()
-        if not raw_val:
-            continue
-        if opt.has_attr("selected") or (idx == 0 and selected_val is None):
-            selected_val = raw_val
-        m = _YEAR_FILTER_RE.fullmatch(raw_val)
-        if m is not None:
-            yr = int(m.group(1))
-            if yr not in years:
-                years.append(yr)
-    years.sort(reverse=True)
-    return selected_val, years
+        for cand in soup.find_all("select"):
+            opt_vals = [str(o.get("value", "")).strip() for o in cand.find_all("option")]
+            if any(_YEAR_FILTER_RE.fullmatch(v) or _MONTHS_FILTER_RE.fullmatch(v) for v in opt_vals):
+                select = cand
+                break
+
+    if select is not None:
+        options = select.find_all("option")
+        selected_val: str | None = None
+        for opt in options:
+            if opt.has_attr("selected"):
+                selected_val = str(opt.get("value", "")).strip()
+                break
+        if selected_val is None and options:
+            # Inspect the first option verbatim (an empty placeholder yields "" -> fail closed!)
+            selected_val = str(options[0].get("value", "")).strip()
+
+        years: list[int] = []
+        for opt in options:
+            raw_val = str(opt.get("value", "")).strip()
+            m = _YEAR_FILTER_RE.fullmatch(raw_val)
+            if m is not None:
+                yr = int(m.group(1))
+                if yr not in years:
+                    years.append(yr)
+        years.sort(reverse=True)
+        return _TimeFilterInfo(
+            present=True,
+            selected=selected_val,
+            available_years=tuple(years),
+            rolling_text_only=False,
+        )
+
+    # No <select> found: check visible text for rolling-window restriction markers
+    visible_text = _norm_text(soup.get_text(" ", strip=True))
+    rolling_only = _ROLLING_TEXT_MARKER_RE.search(visible_text) is not None
+    return _TimeFilterInfo(
+        present=False,
+        selected=None,
+        available_years=(),
+        rolling_text_only=rolling_only,
+    )
 
 
 def _rolling_filter_covers_window(
@@ -277,9 +427,8 @@ def _rolling_filter_covers_window(
     *,
     observed_at: str,
     since: _dt.date | None,
-    before: _dt.date | None,
 ) -> bool:
-    """Return True iff a rolling `timeFilter` (`months-3`, `last30`) safely covers `[since, before)`."""
+    """Return True iff a rolling `timeFilter` (`months-3`, `last30`) safely covers `since`."""
     if since is None:
         return False
     try:
@@ -289,7 +438,6 @@ def _rolling_filter_covers_window(
     m_months = _MONTHS_FILTER_RE.fullmatch(selected_filter)
     if m_months is not None:
         months = int(m_months.group(1))
-        # Conservative lower bound (28 days/month minus 5-day buffer) so boundary months expand to year-YYYY
         safe_days = max(months * 28 - 5, 1)
         return since >= (obs_date - _dt.timedelta(days=safe_days))
     m_days = _DAYS_FILTER_RE.fullmatch(selected_filter)
@@ -310,8 +458,15 @@ def _year_overlaps_window(year: int, *, since: _dt.date | None, before: _dt.date
     return True
 
 
-def _dates_are_descending(dates: Sequence[_dt.date]) -> bool:
-    return len(dates) >= 1 and all(dates[i] >= dates[i + 1] for i in range(len(dates) - 1))
+def _extract_url_time_filter(url: str) -> str | None:
+    try:
+        pairs = parse_qsl(urlsplit(url).query, keep_blank_values=False)
+    except ValueError:
+        return None
+    for key, val in pairs:
+        if key.lower() == "timefilter" and val.strip():
+            return val.strip()
+    return None
 
 
 class _FetchSession:
@@ -331,8 +486,13 @@ class _FetchSession:
         self._max_total_bytes = max_total_bytes
         self._total_bytes = 0
         self._counter = 0
+        self._tx_stream_counter = 0
         self._cache: dict[str, tuple[PageDocument, str, ParsedPage]] = {}
         self.docs: list[PageDocument] = []
+
+    def next_tx_stream_id(self) -> int:
+        self._tx_stream_counter += 1
+        return self._tx_stream_counter
 
     def fetch(
         self,
@@ -340,6 +500,7 @@ class _FetchSession:
         *,
         allowed_kinds: Collection[AmazonLinkKind],
         expected_order_id: str | None = None,
+        label_override: str | None = None,
     ) -> tuple[PageDocument, str, ParsedPage]:
         canonical = validate_amazon_url(
             url,
@@ -355,6 +516,7 @@ class _FetchSession:
             doc, final_url, parsed = cached
             self._validate_parsed_match(
                 parsed,
+                final_url=final_url,
                 expected_views=expected_views,
                 expected_order_id=expected_order_id,
                 source_label=doc.source_label,
@@ -401,6 +563,7 @@ class _FetchSession:
             doc, _, parsed = existing_final
             self._validate_parsed_match(
                 parsed,
+                final_url=final_canonical,
                 expected_views=expected_views,
                 expected_order_id=expected_order_id,
                 source_label=doc.source_label,
@@ -408,7 +571,7 @@ class _FetchSession:
             self._cache[canonical] = existing_final
             return existing_final
 
-        label = f"browser-{self._counter + 1:03d}"
+        label = label_override if label_override is not None else f"browser-{self._counter + 1:03d}"
         doc = PageDocument(
             html=raw_page.html,
             observed_at=raw_page.observed_at,
@@ -416,10 +579,11 @@ class _FetchSession:
             source_label=label,
         )
 
-        # 3. Validate parsed view and expected order identity BEFORE accepting/caching
+        # 3. Validate parsed view and expected order identity/scope BEFORE accepting/caching
         parsed = parse_page(doc)
         self._validate_parsed_match(
             parsed,
+            final_url=final_canonical,
             expected_views=expected_views,
             expected_order_id=expected_order_id,
             source_label=label,
@@ -437,6 +601,7 @@ class _FetchSession:
     def _validate_parsed_match(
         parsed: ParsedPage,
         *,
+        final_url: str,
         expected_views: set[PageView],
         expected_order_id: str | None,
         source_label: str | None,
@@ -447,13 +612,29 @@ class _FetchSession:
                 "Fetched page did not match the expected Amazon page view.",
                 source_label=source_label,
             ) from None
-        if expected_order_id is not None:
-            if not any(order.order_id == expected_order_id for order in parsed.orders):
+        if expected_order_id is None:
+            return
+        if parsed.view == "related_transactions":
+            url_oids = extract_query_order_ids(final_url)
+            if url_oids and expected_order_id not in url_oids:
                 raise BrowserFetchError(
                     "order_mismatch",
-                    "Fetched Amazon order page did not match the requested order ID.",
+                    "Fetched related transactions page redirected to a different order ID.",
                     source_label=source_label,
                 ) from None
+            if parsed.payments_scoped_order_ids and expected_order_id not in parsed.payments_scoped_order_ids:
+                raise BrowserFetchError(
+                    "order_mismatch",
+                    "Fetched related transactions page was scoped to a different order ID.",
+                    source_label=source_label,
+                ) from None
+            return
+        if not any(order.order_id == expected_order_id for order in parsed.orders):
+            raise BrowserFetchError(
+                "order_mismatch",
+                "Fetched Amazon order page did not match the requested order ID.",
+                source_label=source_label,
+            ) from None
 
 
 class BrowserPageFetcher:
@@ -463,7 +644,7 @@ class BrowserPageFetcher:
       `CdpBrowserTransport`) without ever exporting cookies, passwords, MFA codes, or tokens.
     - Keeps all fetched HTML strictly in memory as `PageDocument`s (never writes raw HTML to disk).
     - Fails closed on off-marketplace redirects, sign-in/MFA gates, CAPTCHA challenges,
-      mismatched views/orders, pagination cycles, and page/order/byte caps.
+      mismatched views/orders, unsupported pagination, pagination cycles, and page/order/byte caps.
     """
 
     def __init__(
@@ -557,8 +738,8 @@ class BrowserPageFetcher:
         *,
         order_id: str,
         detail_url: str,
-    ) -> tuple[str | None, ParsedPage]:
-        """Fetch order details + optional allowlisted printable invoice; return (linked_tx_url, parsed)."""
+    ) -> tuple[str | None, ParsedPage, ParsedPage | None]:
+        """Fetch order details + optional allowlisted printable invoice; return (linked_tx, detail, invoice)."""
         detail_doc, final_detail_url, parsed_detail = session.fetch(
             detail_url,
             allowed_kinds=("order_details",),
@@ -571,8 +752,9 @@ class BrowserPageFetcher:
             marketplace=self._marketplace,
             order_id=order_id,
         )
+        parsed_invoice: ParsedPage | None = None
         if invoice_url is not None:
-            session.fetch(
+            _inv_doc, _inv_url, parsed_invoice = session.fetch(
                 invoice_url,
                 allowed_kinds=("printable_invoice",),
                 expected_order_id=order_id,
@@ -584,17 +766,27 @@ class BrowserPageFetcher:
             marketplace=self._marketplace,
             order_id=order_id,
         )
-        return linked_tx, parsed_detail
+        return linked_tx, parsed_detail, parsed_invoice
 
     def _fetch_transactions_pages(
         self,
         session: _FetchSession,
         initial_url: str,
+        *,
+        expected_order_id: str | None = None,
     ) -> None:
-        """Paginate allowlisted `related_transactions` pages, failing closed on truncation or cycles."""
+        """Paginate allowlisted `related_transactions` pages, preserving split twin debits."""
+        stream_id = session.next_tx_stream_id()
         visited: set[str] = set()
         next_url: str | None = initial_url
         pages_fetched = 0
+
+        # If the initial URL is explicitly order-scoped, propagate that scope throughout pagination.
+        scoped_oid = expected_order_id
+        if scoped_oid is None:
+            init_oids = extract_query_order_ids(initial_url)
+            if len(init_oids) == 1:
+                scoped_oid = init_oids[0]
 
         while next_url is not None:
             canonical = validate_amazon_url(
@@ -614,29 +806,73 @@ class BrowserPageFetcher:
                 ) from None
 
             visited.add(canonical)
+            page_label = f"browser-tx{stream_id}-p{pages_fetched + 1:03d}"
             tx_doc, final_tx_url, _parsed_tx = session.fetch(
                 canonical,
                 allowed_kinds=("related_transactions",),
+                expected_order_id=scoped_oid,
+                label_override=page_label,
             )
             visited.add(final_tx_url)
             pages_fetched += 1
 
             link_soup = _parse_link_soup(tx_doc.html)
-            next_link = _extract_next_page_url(
+            outcome = _find_next_page(
                 link_soup,
                 base_url=final_tx_url,
                 marketplace=self._marketplace,
                 allowed_kind="related_transactions",
+                expected_order_id=scoped_oid,
             )
-            if next_link is None:
-                if _has_unsupported_next_control(link_soup):
-                    raise BrowserFetchError(
-                        "unsupported_pagination",
-                        "Related transactions page uses a non-link pagination control that cannot be crawled safely.",
-                        source_label=tx_doc.source_label,
-                    ) from None
-                break
-            next_url = next_link
+            if outcome.unsupported:
+                raise BrowserFetchError(
+                    "unsupported_pagination",
+                    "Related transactions page uses a pagination control that cannot be crawled safely.",
+                    source_label=tx_doc.source_label,
+                ) from None
+            next_url = outcome.url
+
+    def _record_history_page_orders(
+        self,
+        *,
+        parsed: ParsedPage,
+        link_soup: BeautifulSoup,
+        final_hist_url: str,
+        since_val: _dt.date | None,
+        before_val: _dt.date | None,
+        matching_orders: list[tuple[str, str]],
+        seen_order_ids: set[str],
+    ) -> list[_dt.date]:
+        card_detail_urls = _extract_card_order_detail_urls(
+            link_soup,
+            base_url=final_hist_url,
+            marketplace=self._marketplace,
+        )
+        page_dates: list[_dt.date] = []
+        for order_view in parsed.orders:
+            placed = order_view.placed
+            if placed is not None:
+                page_dates.append(placed)
+                if since_val is not None and placed < since_val:
+                    continue
+                if before_val is not None and placed >= before_val:
+                    continue
+            # Keep undated cards (`placed is None`) as candidates so their details page
+            # can supply the authoritative placement date before query-layer filtering.
+            if order_view.order_id in seen_order_ids:
+                continue
+            seen_order_ids.add(order_view.order_id)
+            if len(matching_orders) >= self._max_orders:
+                raise BrowserFetchError(
+                    "order_limit_exceeded",
+                    f"Matched order count exceeded maximum supported limit of {self._max_orders} orders.",
+                ) from None
+            detail_url = card_detail_urls.get(order_view.order_id) or build_order_details_url(
+                self._marketplace,
+                order_view.order_id,
+            )
+            matching_orders.append((order_view.order_id, detail_url))
+        return page_dates
 
     def _crawl_history_stream(
         self,
@@ -648,104 +884,127 @@ class BrowserPageFetcher:
         matching_orders: list[tuple[str, str]],
         seen_order_ids: set[str],
         total_pages_counter: list[int],
-    ) -> tuple[PageDocument, BeautifulSoup]:
-        """Crawl one order-history sequence starting at `start_url`; return first page doc + soup."""
+        expected_time_filter: str | None = None,
+        disallowed_redirect_url: str | None = None,
+        initial_page: tuple[PageDocument, str, ParsedPage, BeautifulSoup] | None = None,
+    ) -> None:
+        """Crawl one order-history sequence, failing closed on cycles, caps, and ignored filters."""
         visited_in_stream: set[str] = set()
         next_url: str | None = start_url
-        first_doc: PageDocument | None = None
-        first_soup: BeautifulSoup | None = None
+        saw_strict_descending = False
+        saw_ascending = False
+        prev_page_min_date: _dt.date | None = None
+        is_first_page = True
 
         while next_url is not None:
-            canonical = validate_amazon_url(
-                next_url,
-                marketplace=self._marketplace,
-                allowed_kinds=("order_history",),
-            )
-            if canonical in visited_in_stream:
-                raise BrowserFetchError(
-                    "pagination_cycle",
-                    "Order history pagination encountered a cycle.",
-                ) from None
-            if total_pages_counter[0] >= self._max_pages:
-                raise BrowserFetchError(
-                    "page_limit_exceeded",
-                    f"Order history pagination exceeded maximum supported limit of {self._max_pages} pages.",
-                ) from None
-
-            visited_in_stream.add(canonical)
-            hist_doc, final_hist_url, parsed = session.fetch(
-                canonical,
-                allowed_kinds=("order_history",),
-            )
-            visited_in_stream.add(final_hist_url)
-            total_pages_counter[0] += 1
-
-            link_soup = _parse_link_soup(hist_doc.html)
-            if first_doc is None:
-                first_doc = hist_doc
-                first_soup = link_soup
-
-            card_detail_urls = _extract_card_order_detail_urls(
-                link_soup,
-                base_url=final_hist_url,
-                marketplace=self._marketplace,
-            )
-
-            page_dates: list[_dt.date] = []
-            for order_view in parsed.orders:
-                placed = order_view.placed
-                if placed is not None:
-                    page_dates.append(placed)
-                    if since_val is not None and placed < since_val:
-                        continue
-                    if before_val is not None and placed >= before_val:
-                        continue
-                # Keep undated cards (`placed is None`) as candidates so their details page
-                # can supply the authoritative placement date before query-layer filtering.
-
-                if order_view.order_id in seen_order_ids:
-                    continue
-                seen_order_ids.add(order_view.order_id)
-                if len(matching_orders) >= self._max_orders:
+            if is_first_page and initial_page is not None:
+                hist_doc, final_hist_url, parsed, link_soup = initial_page
+                visited_in_stream.add(validate_amazon_url(start_url, marketplace=self._marketplace, allowed_kinds=("order_history",)))
+                visited_in_stream.add(final_hist_url)
+            else:
+                canonical = validate_amazon_url(
+                    next_url,
+                    marketplace=self._marketplace,
+                    allowed_kinds=("order_history",),
+                )
+                if canonical in visited_in_stream:
                     raise BrowserFetchError(
-                        "order_limit_exceeded",
-                        f"Matched order count exceeded maximum supported limit of {self._max_orders} orders.",
+                        "pagination_cycle",
+                        "Order history pagination encountered a cycle.",
+                    ) from None
+                if total_pages_counter[0] >= self._max_pages:
+                    raise BrowserFetchError(
+                        "page_limit_exceeded",
+                        f"Order history pagination exceeded maximum supported limit of {self._max_pages} pages.",
                     ) from None
 
-                detail_url = card_detail_urls.get(order_view.order_id) or build_order_details_url(
-                    self._marketplace,
-                    order_view.order_id,
+                visited_in_stream.add(canonical)
+                hist_doc, final_hist_url, parsed = session.fetch(
+                    canonical,
+                    allowed_kinds=("order_history",),
                 )
-                matching_orders.append((order_view.order_id, detail_url))
+                visited_in_stream.add(final_hist_url)
+                total_pages_counter[0] += 1
+                link_soup = _parse_link_soup(hist_doc.html)
 
-            # Conservative early stop: stop only when this page's dated orders are strictly
-            # non-increasing (newest-first) AND its oldest dated order precedes `since`.
+            if is_first_page and expected_time_filter is not None:
+                # Verify Amazon honored the requested `timeFilter=year-YYYY` and did not redirect
+                # back to the initial rolling view or a different filter.
+                if disallowed_redirect_url is not None and final_hist_url == disallowed_redirect_url:
+                    raise BrowserFetchError(
+                        "incomplete_history_window",
+                        "Order history year filter redirected back to the default rolling view.",
+                        source_label=hist_doc.source_label,
+                    ) from None
+                url_tf = _extract_url_time_filter(final_hist_url)
+                if url_tf is not None and url_tf.lower() != expected_time_filter.lower():
+                    raise BrowserFetchError(
+                        "incomplete_history_window",
+                        "Order history redirected to a different timeFilter than requested.",
+                        source_label=hist_doc.source_label,
+                    ) from None
+                tf_state = _inspect_time_filter(link_soup)
+                if tf_state.present and (
+                    tf_state.selected is None
+                    or tf_state.selected.lower() != expected_time_filter.lower()
+                ):
+                    raise BrowserFetchError(
+                        "incomplete_history_window",
+                        "Order history page did not activate the requested year timeFilter.",
+                        source_label=hist_doc.source_label,
+                    ) from None
+
+            is_first_page = False
+
+            page_dates = self._record_history_page_orders(
+                parsed=parsed,
+                link_soup=link_soup,
+                final_hist_url=final_hist_url,
+                since_val=since_val,
+                before_val=before_val,
+                matching_orders=matching_orders,
+                seen_order_ids=seen_order_ids,
+            )
+
+            # Update ordering evidence across the stream (never assume descending from a singleton page!)
+            if any(page_dates[i] < page_dates[i + 1] for i in range(len(page_dates) - 1)):
+                saw_ascending = True
+            if prev_page_min_date is not None and page_dates and max(page_dates) > prev_page_min_date:
+                saw_ascending = True
+            if not saw_ascending and page_dates:
+                if (len(page_dates) >= 2 and page_dates[0] > page_dates[-1]) or (
+                    prev_page_min_date is not None and prev_page_min_date > max(page_dates)
+                ):
+                    saw_strict_descending = True
+
+            # Early stop only when descending order is positively established, every order on this
+            # page has a parseable date, and the page's oldest date is strictly earlier than `since`.
             if (
                 since_val is not None
+                and not saw_ascending
+                and saw_strict_descending
                 and page_dates
-                and _dates_are_descending(page_dates)
+                and len(page_dates) == len(parsed.orders)
                 and min(page_dates) < since_val
             ):
                 break
 
-            next_link = _extract_next_page_url(
+            if page_dates:
+                prev_page_min_date = min(page_dates)
+
+            outcome = _find_next_page(
                 link_soup,
                 base_url=final_hist_url,
                 marketplace=self._marketplace,
                 allowed_kind="order_history",
             )
-            if next_link is None:
-                if _has_unsupported_next_control(link_soup):
-                    raise BrowserFetchError(
-                        "unsupported_pagination",
-                        "Order history page uses a non-link pagination control that cannot be crawled safely.",
-                        source_label=hist_doc.source_label,
-                    ) from None
-                break
-            next_url = next_link
-
-        assert first_doc is not None and first_soup is not None
-        return first_doc, first_soup
+            if outcome.unsupported:
+                raise BrowserFetchError(
+                    "unsupported_pagination",
+                    "Order history page uses a pagination control that cannot be crawled safely.",
+                    source_label=hist_doc.source_label,
+                ) from None
+            next_url = outcome.url
 
     def fetch_order_pages(self, order_id: str) -> tuple[PageDocument, ...]:
         """Fetch order details, allowlisted printable invoice (if linked), and paginated transactions."""
@@ -753,14 +1012,15 @@ class BrowserPageFetcher:
         session = self._new_session()
 
         detail_url = build_order_details_url(self._marketplace, clean_oid)
-        linked_tx_url, _parsed = self._fetch_order_detail_and_invoice(
+        linked_tx_url, _parsed_det, _parsed_inv = self._fetch_order_detail_and_invoice(
             session,
             order_id=clean_oid,
             detail_url=detail_url,
         )
 
         tx_url = linked_tx_url or build_transactions_url(self._marketplace)
-        self._fetch_transactions_pages(session, tx_url)
+        scoped_oid = clean_oid if linked_tx_url is not None and clean_oid in extract_query_order_ids(linked_tx_url) else None
+        self._fetch_transactions_pages(session, tx_url, expected_order_id=scoped_oid)
         return tuple(session.docs)
 
     def fetch_list_pages(
@@ -769,7 +1029,7 @@ class BrowserPageFetcher:
         since: _dt.date | None = None,
         before: _dt.date | None = None,
     ) -> tuple[PageDocument, ...]:
-        """Paginate order history (including `timeFilter=year-YYYY` expansion) and fetch matched details/tx."""
+        """Paginate order history (including verified `timeFilter=year-YYYY` expansion) and fetch matched details/tx."""
         since_val, before_val = _validate_date_window(since, before)
         if since_val is not None and before_val is not None and since_val == before_val:
             return ()
@@ -779,76 +1039,150 @@ class BrowserPageFetcher:
         seen_order_ids: set[str] = set()
         total_history_pages = [0]
 
-        first_doc, first_soup = self._crawl_history_stream(
-            session,
-            start_url=build_order_history_url(self._marketplace),
-            since_val=since_val,
-            before_val=before_val,
-            matching_orders=matching_orders,
-            seen_order_ids=seen_order_ids,
-            total_pages_counter=total_history_pages,
+        # Fetch page 1 of default order history first so we inspect `timeFilter` BEFORE spending
+        # pagination budget crawling pages 2..N of a rolling 3-month view.
+        start_url = build_order_history_url(self._marketplace)
+        first_doc, final_first_url, first_parsed = session.fetch(
+            start_url,
+            allowed_kinds=("order_history",),
         )
+        total_history_pages[0] += 1
+        first_soup = _parse_link_soup(first_doc.html)
+        tf = _inspect_time_filter(first_soup)
 
-        # Inspect `<select name="timeFilter">` (present on live Amazon) so rolling views like
-        # `months-3` never silently omit older orders within `[since, before)` or unfiltered `list`.
-        selected_filter, available_years = _extract_time_filter_state(first_soup)
-        if selected_filter is not None:
-            sel_year_match = _YEAR_FILTER_RE.fullmatch(selected_filter)
+        if tf.rolling_text_only:
+            if not _rolling_filter_covers_window(
+                "months-3",
+                observed_at=first_doc.observed_at,
+                since=since_val,
+            ):
+                raise BrowserFetchError(
+                    "incomplete_history_window",
+                    "Order history page appears restricted to a rolling time window without selectable year filters.",
+                    source_label=first_doc.source_label,
+                ) from None
+
+        if tf.present:
+            selected = tf.selected or ""
+            sel_year_match = _YEAR_FILTER_RE.fullmatch(selected)
             selected_year = int(sel_year_match.group(1)) if sel_year_match is not None else None
             is_rolling = (
-                _MONTHS_FILTER_RE.fullmatch(selected_filter) is not None
-                or _DAYS_FILTER_RE.fullmatch(selected_filter) is not None
+                _MONTHS_FILTER_RE.fullmatch(selected) is not None
+                or _DAYS_FILTER_RE.fullmatch(selected) is not None
             )
+            if selected_year is None and not is_rolling:
+                raise BrowserFetchError(
+                    "incomplete_history_window",
+                    "Order history page has a missing or unrecognized timeFilter selection.",
+                    source_label=first_doc.source_label,
+                ) from None
 
-            need_year_expansion = False
-            if is_rolling:
-                need_year_expansion = not _rolling_filter_covers_window(
-                    selected_filter,
-                    observed_at=first_doc.observed_at,
-                    since=since_val,
-                    before=before_val,
-                )
-            elif selected_year is not None:
-                need_year_expansion = True
-
-            if need_year_expansion:
-                target_years = [
-                    yr
-                    for yr in available_years
-                    if yr != selected_year and _year_overlaps_window(yr, since=since_val, before=before_val)
-                ]
-                if is_rolling and not available_years:
+            if is_rolling and not _rolling_filter_covers_window(
+                selected,
+                observed_at=first_doc.observed_at,
+                since=since_val,
+            ):
+                if not tf.available_years:
                     raise BrowserFetchError(
                         "incomplete_history_window",
                         "Order history page is restricted to a rolling time window without selectable year filters.",
                         source_label=first_doc.source_label,
                     ) from None
+                # Record page 1 matches (deduplicated by seen_order_ids), skip paginating rolling
+                # pages 2..N, and crawl each overlapping `year-YYYY` stream directly!
+                self._record_history_page_orders(
+                    parsed=first_parsed,
+                    link_soup=first_soup,
+                    final_hist_url=final_first_url,
+                    since_val=since_val,
+                    before_val=before_val,
+                    matching_orders=matching_orders,
+                    seen_order_ids=seen_order_ids,
+                )
+                target_years = [
+                    yr
+                    for yr in tf.available_years
+                    if _year_overlaps_window(yr, since=since_val, before=before_val)
+                ]
                 for yr in target_years:
+                    year_filter = f"year-{yr}"
                     self._crawl_history_stream(
                         session,
-                        start_url=build_order_history_url(self._marketplace, time_filter=f"year-{yr}"),
+                        start_url=build_order_history_url(self._marketplace, time_filter=year_filter),
                         since_val=since_val,
                         before_val=before_val,
                         matching_orders=matching_orders,
                         seen_order_ids=seen_order_ids,
                         total_pages_counter=total_history_pages,
+                        expected_time_filter=year_filter,
+                        disallowed_redirect_url=final_first_url,
                     )
+            else:
+                # Rolling window covers [since, before) OR a specific year-YYYY is selected
+                self._crawl_history_stream(
+                    session,
+                    start_url=start_url,
+                    since_val=since_val,
+                    before_val=before_val,
+                    matching_orders=matching_orders,
+                    seen_order_ids=seen_order_ids,
+                    total_pages_counter=total_history_pages,
+                    initial_page=(first_doc, final_first_url, first_parsed, first_soup),
+                )
+                if selected_year is not None:
+                    target_years = [
+                        yr
+                        for yr in tf.available_years
+                        if yr != selected_year and _year_overlaps_window(yr, since=since_val, before=before_val)
+                    ]
+                    for yr in target_years:
+                        year_filter = f"year-{yr}"
+                        self._crawl_history_stream(
+                            session,
+                            start_url=build_order_history_url(self._marketplace, time_filter=year_filter),
+                            since_val=since_val,
+                            before_val=before_val,
+                            matching_orders=matching_orders,
+                            seen_order_ids=seen_order_ids,
+                            total_pages_counter=total_history_pages,
+                            expected_time_filter=year_filter,
+                            disallowed_redirect_url=final_first_url,
+                        )
+        else:
+            # No timeFilter select present: paginate the default order history stream normally.
+            self._crawl_history_stream(
+                session,
+                start_url=start_url,
+                since_val=since_val,
+                before_val=before_val,
+                matching_orders=matching_orders,
+                seen_order_ids=seen_order_ids,
+                total_pages_counter=total_history_pages,
+                initial_page=(first_doc, final_first_url, first_parsed, first_soup),
+            )
 
         if matching_orders:
-            tx_urls: list[str] = []
+            tx_requests: list[tuple[str, str | None]] = []
+            seen_tx_urls: set[str] = set()
             default_tx_url = build_transactions_url(self._marketplace)
             for order_id, detail_url in matching_orders:
-                linked_tx, _parsed_detail = self._fetch_order_detail_and_invoice(
+                linked_tx, _parsed_det, _parsed_inv = self._fetch_order_detail_and_invoice(
                     session,
                     order_id=order_id,
                     detail_url=detail_url,
                 )
                 tx_candidate = linked_tx or default_tx_url
-                if tx_candidate not in tx_urls:
-                    tx_urls.append(tx_candidate)
+                if tx_candidate not in seen_tx_urls:
+                    seen_tx_urls.add(tx_candidate)
+                    scoped_oid = (
+                        order_id
+                        if linked_tx is not None and order_id in extract_query_order_ids(linked_tx)
+                        else None
+                    )
+                    tx_requests.append((tx_candidate, scoped_oid))
 
-            for tx_url in tx_urls:
-                self._fetch_transactions_pages(session, tx_url)
+            for tx_url, scoped_oid in tx_requests:
+                self._fetch_transactions_pages(session, tx_url, expected_order_id=scoped_oid)
 
         return tuple(session.docs)
 
@@ -886,23 +1220,32 @@ class BrowserPageFetcher:
                 ) from None
 
             session = self._new_session()
-            tx_urls: list[str] = []
+            tx_requests: list[tuple[str, str | None]] = []
+            seen_tx_urls: set[str] = set()
             default_tx_url = build_transactions_url(self._marketplace)
             has_date_filter = since_val is not None or before_val is not None
             kept_docs: list[PageDocument] = []
-            tx_start_idx_docs: list[PageDocument] = []
 
             for oid in deduped_ids:
                 before_len = len(session.docs)
-                linked_tx, parsed_detail = self._fetch_order_detail_and_invoice(
+                linked_tx, parsed_detail, parsed_invoice = self._fetch_order_detail_and_invoice(
                     session,
                     order_id=oid,
                     detail_url=build_order_details_url(self._marketplace, oid),
                 )
                 order_docs = session.docs[before_len:]
                 if has_date_filter:
-                    matched_order_views = [o for o in parsed_detail.orders if o.order_id == oid]
-                    placed = matched_order_views[0].placed if matched_order_views else None
+                    # Combine placement date across order details and linked printable invoice
+                    placed: _dt.date | None = None
+                    for pv in (parsed_detail, parsed_invoice):
+                        if pv is None:
+                            continue
+                        for order_view in pv.orders:
+                            if order_view.order_id == oid and order_view.placed is not None:
+                                placed = order_view.placed
+                                break
+                        if placed is not None:
+                            break
                     if placed is None:
                         continue
                     if since_val is not None and placed < since_val:
@@ -911,15 +1254,20 @@ class BrowserPageFetcher:
                         continue
                 kept_docs.extend(order_docs)
                 tx_candidate = linked_tx or default_tx_url
-                if tx_candidate not in tx_urls:
-                    tx_urls.append(tx_candidate)
+                if tx_candidate not in seen_tx_urls:
+                    seen_tx_urls.add(tx_candidate)
+                    scoped_oid = (
+                        oid
+                        if linked_tx is not None and oid in extract_query_order_ids(linked_tx)
+                        else None
+                    )
+                    tx_requests.append((tx_candidate, scoped_oid))
 
             if kept_docs:
                 tx_before_len = len(session.docs)
-                for tx_url in tx_urls:
-                    self._fetch_transactions_pages(session, tx_url)
-                tx_start_idx_docs = session.docs[tx_before_len:]
-                return tuple(kept_docs + tx_start_idx_docs)
+                for tx_url, scoped_oid in tx_requests:
+                    self._fetch_transactions_pages(session, tx_url, expected_order_id=scoped_oid)
+                return tuple(kept_docs + session.docs[tx_before_len:])
             return ()
 
         return self.fetch_list_pages(since=since_val, before=before_val)

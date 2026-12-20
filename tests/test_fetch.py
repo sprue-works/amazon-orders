@@ -159,6 +159,8 @@ class FakeLoopbackCdpServer:
         nav_error_urls: set[str] | None = None,
         eval_exception_urls: set[str] | None = None,
         close_target_returns_false: bool = False,
+        close_target_raw_result: Any = "__DEFAULT__",
+        slow_version_chunk_delay: float = 0.0,
         corrupt_eval_frame_urls: set[str] | None = None,
         crash_urls: set[str] | None = None,
         stale_about_blank_urls: set[str] | None = None,
@@ -171,6 +173,8 @@ class FakeLoopbackCdpServer:
         self._nav_error_urls = set(nav_error_urls or ())
         self._eval_exception_urls = set(eval_exception_urls or ())
         self._close_target_returns_false = close_target_returns_false
+        self._close_target_raw_result = close_target_raw_result
+        self._slow_version_chunk_delay = slow_version_chunk_delay
         self._corrupt_eval_frame_urls = set(corrupt_eval_frame_urls or ())
         self._crash_urls = set(crash_urls or ())
         self._stale_about_blank_urls = set(stale_about_blank_urls or ())
@@ -299,14 +303,24 @@ class FakeLoopbackCdpServer:
         body = json.dumps(
             {"Browser": "FakeChrome/130.0", "webSocketDebuggerUrl": ws_url}
         ).encode("utf-8")
-        resp = (
+        resp_head = (
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: application/json\r\n"
             f"Content-Length: {len(body)}\r\n"
             "Connection: close\r\n"
             "\r\n"
-        ).encode("ascii") + body
-        conn.sendall(resp)
+        ).encode("ascii")
+        if self._slow_version_chunk_delay > 0:
+            import time
+
+            conn.sendall(resp_head)
+            for idx in range(0, len(body), 4):
+                if self._stop.is_set():
+                    return
+                time.sleep(self._slow_version_chunk_delay)
+                conn.sendall(body[idx : idx + 4])
+            return
+        conn.sendall(resp_head + body)
 
     def _send_json_text(self, conn: socket.socket, obj: dict[str, Any], *, fragment_size: int = 0) -> None:
         raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -461,10 +475,16 @@ class FakeLoopbackCdpServer:
                 tid = params["targetId"]
                 with self._lock:
                     self.closed_targets.append(tid)
-                self._send_json_text(
-                    conn,
-                    {"id": cmd_id, "result": {"success": not self._close_target_returns_false}},
-                )
+                if self._close_target_raw_result != "__DEFAULT__":
+                    self._send_json_text(
+                        conn,
+                        {"id": cmd_id, "result": self._close_target_raw_result},
+                    )
+                else:
+                    self._send_json_text(
+                        conn,
+                        {"id": cmd_id, "result": {"success": not self._close_target_returns_false}},
+                    )
 
             else:
                 self._send_json_text(
@@ -1577,3 +1597,288 @@ def test_r1_cdp_cleanup_verification_reconnect_after_desync_crash_and_stale_blan
         assert page.url == u_ok
         assert srv_stale.closed_targets == srv_stale.created_targets
         assert srv_stale.server_errors == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Round 2 Cross-Model Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_r2_split_twin_debits_preserved_across_paginated_transactions() -> None:
+    """GPT H1: identical twin debits on consecutive paginated tx pages must NOT collapse into one."""
+    u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000004-0000004"
+    u_tx1 = "https://www.amazon.com/cpe/yourpayments/transactions"
+    u_tx2 = "https://www.amazon.com/cpe/yourpayments/transactions?page=2"
+
+    tx_p1 = """<!DOCTYPE html><html lang="en"><head><title>Your Payments - Transactions</title></head><body>
+    <main class="transactions-container"><h1>Related Transactions</h1>
+      <section data-status="completed"><table class="transactions"><tbody>
+        <tr class="transaction-row">
+          <td class="tx-date">February 2, 2026</td>
+          <td class="tx-tender">Mastercard ending in 3333</td>
+          <td class="tx-orders">Order #111-0000004-0000004</td>
+          <td class="tx-amount">-$10.00</td>
+        </tr>
+      </tbody></table></section>
+      <a rel="next" href="/cpe/yourpayments/transactions?page=2">Next page</a>
+    </main></body></html>"""
+
+    tx_p2 = """<!DOCTYPE html><html lang="en"><head><title>Your Payments - Transactions</title></head><body>
+    <main class="transactions-container"><h1>Related Transactions</h1>
+      <section data-status="completed"><table class="transactions"><tbody>
+        <tr class="transaction-row">
+          <td class="tx-date">February 2, 2026</td>
+          <td class="tx-tender">Mastercard ending in 3333</td>
+          <td class="tx-orders">Order #111-0000004-0000004</td>
+          <td class="tx-amount">-$10.00</td>
+        </tr>
+      </tbody></table></section>
+      <section data-status="pending"><table class="transactions"><tbody>
+        <tr class="transaction-row">
+          <td class="tx-date">February 14, 2026</td>
+          <td class="tx-tender">Mastercard ending in 3333</td>
+          <td class="tx-orders">Order #111-0000004-0000004</td>
+          <td class="tx-amount">+$10.00</td>
+        </tr>
+      </tbody></table></section>
+    </main></body></html>"""
+
+    t = MockBrowserTransport(
+        {
+            u_det: FetchedPage(url=u_det, html=_fixture_html("order_details_twin_debits.html"), observed_at=OBS_T1),
+            u_tx1: FetchedPage(url=u_tx1, html=tx_p1, observed_at=OBS_T1),
+            u_tx2: FetchedPage(url=u_tx2, html=tx_p2, observed_at=OBS_T1),
+        }
+    )
+    with BrowserPageFetcher(t) as fetcher:
+        recs = get_order_snapshots(fetcher, "111-0000004-0000004")
+
+    charges = [r for r in recs if r.kind == "charge"]
+    refunds = [r for r in recs if r.kind == "refund"]
+    assert len(charges) == 2
+    assert charges[0].id != charges[1].id
+    assert len(refunds) == 1
+
+
+def test_r2_continuation_controls_amazon_payment_widget_and_hidden_carousel_exclusions() -> None:
+    """GPT H2 + Claude M1 + GPT L1 + Claude L1."""
+    u_hist = "https://www.amazon.com/your-orders/orders"
+    u_hist_p2 = "https://www.amazon.com/your-orders/orders?page=2"
+    u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=D01-0000005-0000004"
+    u_tx = "https://www.amazon.com/cpe/yourpayments/transactions"
+    empty_tx = '<!DOCTYPE html><html lang="en"><head><title>Your Payments - Transactions</title></head><body><main class="transactions-container"><h1>Related Transactions</h1><p>0 transactions</p></main></body></html>'
+
+    # 1. Standalone `<a href="?page=2">Next page</a>` IS followed cleanly!
+    hist_standalone_p1 = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history"><p>0 orders</p>
+      <a href="?page=2">Next page</a>
+    </main></body></html>"""
+    hist_p2 = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <article class="order-card"><div class="order-header">
+        <span class="order-date">Order Placed: February 8, 2026</span>
+        <span class="order-total">Total: $14.99</span>
+        <span class="order-id">Order # D01-0000005-0000004</span>
+      </div></article>
+      <button class="a-hidden">Next</button>
+      <div class="a-carousel-container"><button>Next</button></div>
+    </main></body></html>"""
+
+    t_ok = MockBrowserTransport(
+        {
+            u_hist: FetchedPage(url=u_hist, html=hist_standalone_p1, observed_at=OBS_T1),
+            u_hist_p2: FetchedPage(url=u_hist_p2, html=hist_p2, observed_at=OBS_T1),
+            u_det: FetchedPage(url=u_det, html=_fixture_html("order_details_digital.html"), observed_at=OBS_T1),
+            u_tx: FetchedPage(url=u_tx, html=empty_tx, observed_at=OBS_T1),
+        }
+    )
+    with BrowserPageFetcher(t_ok) as fetcher:
+        recs = list_snapshots(fetcher)
+    # Followed ?page=2 AND ignored hidden/carousel Next buttons on final page!
+    assert t_ok.visited_urls == [u_hist, u_hist_p2, u_det, u_tx]
+    assert [r.id for r in recs if r.kind == "order"] == ["D01-0000005-0000004"]
+
+    # 2. Active unsupported continuation controls MUST fail closed with unsupported_pagination
+    unsupported_snippets = [
+        '<div class="a-pagination"><ul><li class="a-last"><a href="#">Next</a></li></ul></div>',
+        '<button type="button">Load more</button>',
+        '<a rel="next" href="/unsupported/orders?page=2">Next</a>',
+        '<span class="a-button"><span class="a-button-inner"><input name="ppw-widgetEvent:DefaultNextPageNavigationEvent" type="submit"><span class="a-button-text">Next Page</span></span></span>',
+    ]
+    for snippet in unsupported_snippets:
+        html_unsup = f"""<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+        <main id="ordersContainer" class="order-history"><p>0 orders</p>{snippet}</main></body></html>"""
+        t_bad = MockBrowserTransport({u_hist: FetchedPage(url=u_hist, html=html_unsup, observed_at=OBS_T1)})
+        with BrowserPageFetcher(t_bad) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_list_pages()
+        assert exc_info.value.code == "unsupported_pagination", f"snippet={snippet!r}"
+
+
+def test_r2_time_filter_fail_closed_redirect_verification_and_budget_efficiency() -> None:
+    """GPT M1 + Claude M2 + Claude L2."""
+    u_hist = "https://www.amazon.com/your-orders/orders"
+    u_y2025 = "https://www.amazon.com/your-orders/orders?timeFilter=year-2025"
+
+    # 1. year-2025 redirecting back to months-3 fails closed with incomplete_history_window
+    hist_months3_with_next = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <select name="timeFilter">
+        <option value="months-3" selected>past 3 months</option>
+        <option value="year-2025">2025</option>
+      </select>
+      <p>0 orders</p>
+      <a rel="next" href="/your-orders/orders?startIndex=10">Next</a>
+    </main></body></html>"""
+    t_redir = MockBrowserTransport(
+        {
+            u_hist: FetchedPage(url=u_hist, html=hist_months3_with_next, observed_at=OBS_T1),
+            # Redirects back to default rolling URL!
+            u_y2025: FetchedPage(url=u_hist, html=hist_months3_with_next, observed_at=OBS_T1),
+        }
+    )
+    with BrowserPageFetcher(t_redir) as fetcher:
+        with pytest.raises(BrowserFetchError) as exc_info:
+            fetcher.fetch_list_pages(since=_dt.date(2025, 1, 1), before=_dt.date(2026, 1, 1))
+    assert exc_info.value.code == "incomplete_history_window"
+    # Also confirms rolling page 2 (?startIndex=10) was NOT wasted before expanding!
+    assert "https://www.amazon.com/your-orders/orders?startIndex=10" not in t_redir.visited_urls
+
+    # 2. Placeholder empty first option, unrecognized selected option, and rolling text without <select> all fail closed!
+    bad_tf_pages = [
+        """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+        <main id="ordersContainer" class="order-history">
+          <select name="timeFilter"><option value="">Choose</option><option value="year-2025">2025</option></select>
+          <p>0 orders</p>
+        </main></body></html>""",
+        """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+        <main id="ordersContainer" class="order-history">
+          <select name="timeFilter"><option value="archived" selected>Archived</option></select>
+          <p>0 orders</p>
+        </main></body></html>""",
+        """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+        <main id="ordersContainer" class="order-history">
+          <p>0 orders placed in past 3 months</p>
+        </main></body></html>""",
+    ]
+    for bad_html in bad_tf_pages:
+        t_tf = MockBrowserTransport({u_hist: FetchedPage(url=u_hist, html=bad_html, observed_at=OBS_T1)})
+        with BrowserPageFetcher(t_tf) as fetcher:
+            with pytest.raises(BrowserFetchError) as tf_exc:
+                fetcher.fetch_list_pages(since=_dt.date(2020, 1, 1))
+        assert tf_exc.value.code == "incomplete_history_window"
+
+
+def test_r2_singleton_early_stop_scoped_tx_mismatch_and_invoice_dated_fetch_pages() -> None:
+    """GPT M2 + GPT M3 + GPT M4."""
+    u_hist = "https://www.amazon.com/your-orders/orders"
+    u_hist_p2 = "https://www.amazon.com/your-orders/orders?startIndex=10"
+    u_dig = "https://www.amazon.com/gp/your-account/order-details?orderID=D01-0000005-0000004"
+    u_tx = "https://www.amazon.com/cpe/yourpayments/transactions"
+    empty_tx = '<!DOCTYPE html><html lang="en"><head><title>Your Payments - Transactions</title></head><body><main class="transactions-container"><h1>Related Transactions</h1><p>0 transactions</p></main></body></html>'
+
+    # 1. GPT M2: Singleton page 1 (Jan 10) must NOT early-stop before page 2 (Feb 8) under since=2026-02-01!
+    p1_single = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <article class="order-card"><div class="order-header">
+        <span class="order-date">Order Placed: January 10, 2026</span>
+        <span class="order-total">Total: $43.20</span>
+        <span class="order-id">Order # 111-0000001-0000001</span>
+      </div></article>
+      <a rel="next" href="/your-orders/orders?startIndex=10">Next</a>
+    </main></body></html>"""
+    p2_feb = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <article class="order-card"><div class="order-header">
+        <span class="order-date">Order Placed: February 8, 2026</span>
+        <span class="order-total">Total: $14.99</span>
+        <span class="order-id">Order # D01-0000005-0000004</span>
+      </div></article>
+    </main></body></html>"""
+    t_sing = MockBrowserTransport(
+        {
+            u_hist: FetchedPage(url=u_hist, html=p1_single, observed_at=OBS_T1),
+            u_hist_p2: FetchedPage(url=u_hist_p2, html=p2_feb, observed_at=OBS_T1),
+            u_dig: FetchedPage(url=u_dig, html=_fixture_html("order_details_digital.html"), observed_at=OBS_T1),
+            u_tx: FetchedPage(url=u_tx, html=empty_tx, observed_at=OBS_T1),
+        }
+    )
+    with BrowserPageFetcher(t_sing) as fetcher:
+        recs = list_snapshots(fetcher, since="2026-02-01", before="2026-03-01")
+    assert u_hist_p2 in t_sing.visited_urls
+    assert [r.id for r in recs if r.kind == "order"] == ["D01-0000005-0000004"]
+
+    # 2. GPT M3: Order-scoped transaction link returning a different order's tx URL/scope fails closed!
+    u_det_a = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
+    u_tx_a = "https://www.amazon.com/cpe/yourpayments/transactions?orderId=111-0000001-0000001"
+    u_tx_b = "https://www.amazon.com/cpe/yourpayments/transactions?orderId=111-0000002-0000002"
+    det_with_scoped_tx = _fixture_html("order_details_standard.html").replace(
+        "</main>",
+        '<a href="/cpe/yourpayments/transactions?orderId=111-0000001-0000001">TX</a></main>',
+    )
+    t_tx_mismatch = MockBrowserTransport(
+        {
+            u_det_a: FetchedPage(url=u_det_a, html=det_with_scoped_tx, observed_at=OBS_T1),
+            u_tx_a: FetchedPage(
+                url=u_tx_b,
+                html=_fixture_html("related_transactions_multi_group.html"),
+                observed_at=OBS_T1,
+            ),
+        }
+    )
+    with BrowserPageFetcher(t_tx_mismatch) as fetcher:
+        with pytest.raises(BrowserFetchError) as tx_mm_exc:
+            fetcher.fetch_order_pages("111-0000001-0000001")
+    assert tx_mm_exc.value.code == "order_mismatch"
+
+    # 3. GPT M4: fetch_pages(order_ids=..., since=..., before=...) uses linked invoice placement date!
+    u_inv_a = "https://www.amazon.com/gp/css/summary/print.html?orderID=111-0000001-0000001"
+    det_no_date = (
+        _fixture_html("order_details_standard.html")
+        .replace('<span class="order-date">Ordered on January 10, 2026</span>', "")
+        .replace(
+            "</main>",
+            '<a href="/gp/css/summary/print.html?orderID=111-0000001-0000001">Print invoice</a></main>',
+        )
+    )
+    t_inv_date = MockBrowserTransport(
+        {
+            u_det_a: FetchedPage(url=u_det_a, html=det_no_date, observed_at=OBS_T1),
+            u_inv_a: FetchedPage(url=u_inv_a, html=_fixture_html("printable_invoice_standard.html"), observed_at=OBS_T1),
+            u_tx: FetchedPage(url=u_tx, html=_fixture_html("related_transactions_multi_group.html"), observed_at=OBS_T1),
+        }
+    )
+    with BrowserPageFetcher(t_inv_date) as fetcher:
+        docs = fetcher.fetch_pages(
+            order_ids=["111-0000001-0000001"],
+            since=_dt.date(2026, 1, 1),
+            before=_dt.date(2026, 2, 1),
+        )
+    assert len(docs) == 3
+
+
+def test_r2_cdp_version_overall_deadline_and_malformed_close_acknowledgements() -> None:
+    """GPT M5 + GPT M6."""
+    u_ok = "https://www.amazon.com/gp/your-account/order-details?orderID=D01-0000005-0000004"
+
+    # 1. GPT M5: Slow-dripping /json/version fails promptly within overall connect_timeout_seconds!
+    with FakeLoopbackCdpServer({}, slow_version_chunk_delay=0.08) as srv_slow:
+        with CdpBrowserTransport(srv_slow.cdp_url, connect_timeout_seconds=0.15) as t:
+            with pytest.raises(BrowserFetchError) as slow_exc:
+                t.fetch_url(u_ok)
+        assert slow_exc.value.code == "browser_timeout"
+
+    # 2. GPT M6: Target.closeTarget returning null or {} (missing success: true) fails closed!
+    for bad_result, expected_code in (
+        (None, "cdp_protocol_error"),
+        ({}, "tab_cleanup_failed"),
+    ):
+        with FakeLoopbackCdpServer(
+            {u_ok: (u_ok, _fixture_html("order_details_digital.html"))},
+            close_target_raw_result=bad_result,
+        ) as srv_bad_ack:
+            with CdpBrowserTransport(srv_bad_ack.cdp_url) as t:
+                with pytest.raises(BrowserFetchError) as ack_exc:
+                    t.fetch_url(u_ok)
+            assert ack_exc.value.code == expected_code
+            assert srv_bad_ack.server_errors == []
