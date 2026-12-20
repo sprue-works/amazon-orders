@@ -70,6 +70,10 @@ _PRIVATE_BLOCK_TOKENS: tuple[str, ...] = (
     "deliveryinstructions",
     "session-token",
     "sessiontoken",
+    "session-id",
+    "sessionid",
+    "csrf-token",
+    "auth-token",
     "cookie-consent",
     "cookie-data",
     "tracking-number",
@@ -79,6 +83,16 @@ _PRIVATE_BLOCK_TOKENS: tuple[str, ...] = (
     "raw-pan",
     "full-pan",
     "card-full-number",
+)
+
+_HIDDEN_CLASS_TOKENS: frozenset[str] = frozenset(
+    {
+        "a-hidden",
+        "aok-hidden",
+        "a-popover-preload",
+        "visually-hidden",
+        "sr-only",
+    }
 )
 
 _PRIVATE_HEADING_LABELS: frozenset[str] = frozenset(
@@ -127,6 +141,13 @@ def _is_hidden_element(tag: Tag) -> bool:
     style = tag.get("style")
     if isinstance(style, str) and _HIDDEN_STYLE_RE.search(style):
         return True
+    cls = tag.get("class")
+    if isinstance(cls, list):
+        if any(str(c).lower() in _HIDDEN_CLASS_TOKENS for c in cls):
+            return True
+    elif isinstance(cls, str):
+        if any(c.lower() in _HIDDEN_CLASS_TOKENS for c in cls.split()):
+            return True
     return False
 
 
@@ -157,7 +178,6 @@ def _is_private_container(tag: Tag) -> bool:
     if tag.name in {"div", "section", "aside", "td", "tr"}:
         heading_text = _direct_private_heading_label(tag)
         if heading_text in _PRIVATE_HEADING_LABELS:
-            # Guard: never strip a parent wrapper that also contains order summary / items / totals / payments
             if (
                 tag.find(
                     class_=re.compile(r"order-summary|items|shipment|totals|payment|order-header", re.I)
@@ -166,6 +186,13 @@ def _is_private_container(tag: Tag) -> bool:
             ):
                 return True
     return False
+
+
+def _is_private_heading_only_div(tag: Tag) -> bool:
+    if tag.name not in {"div", "header"}:
+        return False
+    txt = _norm_space(tag.get_text(" ", strip=True)).rstrip(":").lower()
+    return txt in _PRIVATE_HEADING_LABELS
 
 
 def strip_private_and_active_nodes(soup: BeautifulSoup) -> BeautifulSoup:
@@ -198,6 +225,20 @@ def strip_private_and_active_nodes(soup: BeautifulSoup) -> BeautifulSoup:
                     nxt = following
                 tag.decompose()
                 continue
+        if _is_private_heading_only_div(tag):
+            nxt = tag.find_next_sibling()
+            if (
+                nxt is not None
+                and isinstance(nxt, Tag)
+                and nxt.name in {"div", "p", "ul", "ol", "section"}
+                and nxt.find(
+                    class_=re.compile(r"order-summary|items|shipment|totals|payment|order-header", re.I)
+                )
+                is None
+            ):
+                nxt.decompose()
+            tag.decompose()
+            continue
         if _is_private_container(tag):
             tag.decompose()
             continue
@@ -264,9 +305,24 @@ def _page_title_and_h1_text(soup: BeautifulSoup) -> str:
     return " | ".join(p for p in parts if p).lower()
 
 
+def _tag_depth(tag: Tag) -> int:
+    depth = 0
+    cur = tag.parent
+    while cur is not None:
+        depth += 1
+        cur = cur.parent
+    return depth
+
+
 def _data_view_attr(soup: BeautifulSoup) -> PageView | None:
-    tag = soup.find(attrs={"data-view": True})
-    if tag is not None:
+    """Accept `data-view` only on root page containers (html/body/main or direct child of body)."""
+    candidates: list[Tag] = []
+    for tag in soup.find_all(attrs={"data-view": True}):
+        parent_name = tag.parent.name if isinstance(tag.parent, Tag) else None
+        if tag.name in {"html", "body", "main"} or parent_name in {None, "[document]", "html", "body"}:
+            candidates.append(tag)
+    candidates.sort(key=_tag_depth)
+    for tag in candidates:
         val = str(tag.get("data-view", "")).strip()
         if val in KNOWN_PAGE_VIEWS:
             return val  # type: ignore[return-value]
@@ -288,13 +344,42 @@ def _primary_order_id_is_digital(soup: BeautifulSoup) -> bool:
     return False
 
 
+_ROOT_VIEW_SELECTORS: tuple[tuple[PageView, str], ...] = (
+    (
+        "grocery_order_details",
+        "#grocery-order, .grocery-order, .fresh-order, .wfm-order, .ufg-order, "
+        "[data-component='grocery-order'], [data-testid='grocery-order']",
+    ),
+    (
+        "printable_invoice",
+        "#printable-invoice, .printable-invoice, body.printable-invoice, "
+        "[data-component='printable-invoice'], table.invoice-summary",
+    ),
+    (
+        "order_details",
+        "#orderDetails, .order-details, #od-subtotals, .od-order-summary, "
+        "[data-component='order-details'], .digital-order-details",
+    ),
+    (
+        "order_history",
+        "#ordersContainer, .order-history, .orders-list, [data-component='order-history']",
+    ),
+    (
+        "related_transactions",
+        "#transactions-table, .transactions-container, .related-transactions, "
+        "table.transactions, .apx-transactions-line-item-component-container, "
+        "[data-component='transactions'], [data-component='transaction-row']",
+    ),
+)
+
+
 def detect_view_from_soup(
     soup: BeautifulSoup,
     *,
     view_hint: PageView | None = None,
     source_label: str | None = None,
 ) -> PageView:
-    """Detect the Amazon page view using root structural markers and `<title>`/`<h1>` headers."""
+    """Detect the Amazon page view using shallowest root structural containers and `<title>`/`<h1>` headers."""
     if view_hint is not None:
         if view_hint not in KNOWN_PAGE_VIEWS:
             raise HtmlParseError(
@@ -310,58 +395,23 @@ def detect_view_from_soup(
 
     page_titles = _page_title_and_h1_text(soup)
 
-    # 1. Explicit root structural containers (highest precision — prevents subheading/promo hijacks)
-    if (
-        soup.select_one(
-            "#grocery-order, .grocery-order, .fresh-order, .wfm-order, .ufg-order, "
-            "[data-component='grocery-order'], [data-testid='grocery-order']"
-        )
-        is not None
-    ):
-        return "grocery_order_details"
+    # 1. Pick the outermost (shallowest DOM depth) root structural container so nested widgets cannot hijack
+    matched_roots: list[tuple[int, int, PageView]] = []
+    for priority_idx, (candidate_view, selector) in enumerate(_ROOT_VIEW_SELECTORS):
+        for el in soup.select(selector):
+            matched_roots.append((_tag_depth(el), priority_idx, candidate_view))
 
-    if (
-        soup.select_one(
-            "#printable-invoice, .printable-invoice, body.printable-invoice, "
-            "[data-component='printable-invoice'], table.invoice-summary"
-        )
-        is not None
-    ):
-        return "printable_invoice"
-
-    if (
-        soup.select_one(
-            "#orderDetails, .order-details, #od-subtotals, .od-order-summary, "
-            "[data-component='order-details'], .digital-order-details"
-        )
-        is not None
-    ):
-        if (
-            soup.select_one(".digital-order-details, [data-order-type='digital']") is not None
-            or "digital order" in page_titles
-            or _primary_order_id_is_digital(soup)
-        ):
-            return "digital_order_details"
-        return "order_details"
-
-    if (
-        soup.select_one(
-            "#ordersContainer, .order-history, .orders-list, "
-            "[data-component='order-history']"
-        )
-        is not None
-    ):
-        return "order_history"
-
-    if (
-        soup.select_one(
-            "#transactions-table, .transactions-container, .related-transactions, "
-            "table.transactions, .apx-transactions-line-item-component-container, "
-            "[data-component='transactions'], [data-component='transaction-row']"
-        )
-        is not None
-    ):
-        return "related_transactions"
+    if matched_roots:
+        matched_roots.sort(key=lambda item: (item[0], item[1]))
+        winner = matched_roots[0][2]
+        if winner == "order_details":
+            if (
+                soup.select_one(".digital-order-details, [data-order-type='digital']") is not None
+                or "digital order" in page_titles
+                or _primary_order_id_is_digital(soup)
+            ):
+                return "digital_order_details"
+        return winner
 
     # 2. Page-level <title> / <h1> classification (never arbitrary nested subheadings or promo text)
     if any(tok in page_titles for tok in ("amazon fresh", "whole foods", "grocery order", "fresh order")):

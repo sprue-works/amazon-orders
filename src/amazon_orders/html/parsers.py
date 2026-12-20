@@ -51,6 +51,10 @@ _ORDER_ID_RE = re.compile(
     re.ASCII,
 )
 _ORDER_ID_EXACT_RE = re.compile(r"\A(?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7}\Z", re.ASCII)
+_LABELED_ORDER_ID_RE = re.compile(
+    r"\b(?:amazon\.com\s+)?order\s*(?:#|number|id)\s*:?\s*((?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7})\b",
+    re.IGNORECASE | re.ASCII,
+)
 _ASIN_RE = re.compile(r"\A(?:B0[A-Z0-9]{8}|\d{9}[\dX])\Z", re.ASCII)
 _PRODUCT_PATH_RE = re.compile(
     r"\A(?:/[^/?#]+)*/(?:dp|gp/product|gp/aw/d|exec/obidos/ASIN|o/ASIN)/([A-Za-z0-9]{10})(?:/.*)?\Z",
@@ -58,14 +62,25 @@ _PRODUCT_PATH_RE = re.compile(
 )
 _EXPLICIT_ASIN_TEXT_RE = re.compile(r"\bASIN\s*[:#]?\s*(B0[A-Z0-9]{8}|\d{9}[\dX])\b", re.ASCII)
 
-# Full unmasked PAN detector across spaces, dashes, dots, underscores, slashes (13..19 digits)
-_UNMASKED_PAN_RE = re.compile(r"(?<!\d)(?:\d[\s.\-_/\u00a0]?){13,19}(?!\d)", re.ASCII)
+# Full unmasked PAN detector across repeated separators (e.g. "4111 - 2222 - 3333 - 4444", "4111.2222.3333.4444")
+_UNMASKED_PAN_RE = re.compile(r"(?<!\d)\d(?:[\s.\-_/\u00a0]*\d){12,18}(?!\d)", re.ASCII)
+# Word-bounded sensitive key-value tokens (never false-positives on "Cookie Sheet" or "Flat-Mains")
 _SENSITIVE_TOKEN_RE = re.compile(
-    r"(?:session[-_]?id|session[-_]?token|ubid-main|at-main|x-main|sess-at-main|csrf[-_]?token|cookie)\s*[:=]?",
+    r"\b(?:session[-_]?id|session[-_]?token|ubid-main|at-main|x-main|sess-at-main|csrf[-_]?token|cookie)\s*[:=]",
+    re.IGNORECASE,
+)
+_SENSITIVE_OID_CONTEXT_RE = re.compile(
+    r"\b(?:session[-_]?id|session[-_]?token|ubid-main|at-main|x-main|sess-at-main|csrf[-_]?token|cookie)\s*[:=]\s*"
+    r"(?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7}",
+    re.IGNORECASE | re.ASCII,
+)
+_INLINE_PRIVATE_LABEL_RE = re.compile(
+    r"\b(?:gift\s+message|shipping\s+address|billing\s+address|delivery\s+address|delivery\s+instructions)\s*:",
     re.IGNORECASE,
 )
 
-# Strict order-detail URL paths & allowlisted query param names for safe order link extraction
+# Strict order-detail URL paths, Amazon hostnames & allowlisted query param names
+_AMAZON_HOST_RE = re.compile(r"(?:^|\.)amazon\.[a-z.]{2,}$", re.IGNORECASE)
 _ORDER_DETAIL_HREF_PATHS: frozenset[str] = frozenset(
     {
         "/gp/your-account/order-details",
@@ -91,7 +106,7 @@ _TX_SOURCE_ID_FORBIDDEN_WORDS: tuple[str, ...] = (
     "auth",
 )
 
-# Money parsing (most specific numeric form first + strict trailing boundary rejecting truncation/scientific)
+# Money parsing (most specific numeric form first + strict boundaries; allows trailing sentence punctuation)
 _CURRENCY_SYMBOL_MAP: dict[str, str] = {
     "$": "USD",
     "US$": "USD",
@@ -109,19 +124,21 @@ _NUM_TOKEN = (
     r"(?:"
     r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|"
     r"\d{1,3}(?:\.\d{3})+,\d{2}|"
+    r"\d{1,3}(?:[ \u00a0]\d{3})+,\d{2}|"
     r"\d+,\d{2}|"
     r"\d+(?:\.\d+)?"
-    r")(?![0-9.,eE])"
+    r")(?![0-9eE]|[.,]\d)"
 )
+_EUR_THOUSANDS_ONLY_RE = re.compile(r"\A\d{1,3}(?:\.\d{3})+\Z", re.ASCII)
 _MONEY_RE = re.compile(
     r"(?P<paren_open>\()?"
     r"(?P<sign1>[+−-])?\s*"
     r"(?:"
     rf"(?P<sym>CDN\$|US\$|CA\$|AU\$|NZ\$|C\$|A\$|[$£€¥])\s*(?P<sign2>[+−-])?\s*(?P<num1>{_NUM_TOKEN})"
     r"|"
-    rf"(?<![A-Za-z])(?P<iso1>[A-Z]{{3}})\s+(?P<sign3>[+−-])?\s*(?P<num2>{_NUM_TOKEN})"
+    rf"(?<![A-Za-z0-9])(?P<iso1>[A-Z]{{3}})\s+(?P<sign3>[+−-])?\s*(?P<num2>{_NUM_TOKEN})"
     r"|"
-    rf"(?<![0-9.,])(?P<num3>{_NUM_TOKEN})(?:\s+(?P<iso2>[A-Z]{{3}})(?![A-Za-z])|\s*(?P<sym2>[€£¥]))"
+    rf"(?<![A-Za-z0-9.,])(?P<num3>{_NUM_TOKEN})(?:\s+(?P<iso2>[A-Z]{{3}})(?![A-Za-z])|\s*(?P<sym2>[€£¥]))"
     r")"
     r"(?P<paren_close>\))?",
     re.ASCII,
@@ -165,21 +182,28 @@ _DATE_DMY_TEXT_RE = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 _DATE_SLASH_RE = re.compile(
-    r"\b(?P<m>0?[1-9]|1[0-2])/(?P<d>0?[1-9]|[12]\d|3[01])/(?P<y>(?:19|20)\d{2})\b",
+    r"\b(?P<a>0?[1-9]|[12]\d|3[01])/(?P<b>0?[1-9]|[12]\d|3[01])/(?P<y>(?:19|20)\d{2})\b",
     re.ASCII,
 )
+_PLACED_DATE_LABEL_RE = re.compile(
+    r"(?:order\s+placed|ordered\s+on|placed\s+on|order\s+date)\s*:?\s*",
+    re.IGNORECASE,
+)
 
-# Quantity & cancelled quantity (explicit quantity markers only; never bare "8 x 10" from titles)
+# Quantity & cancelled quantity (explicit quantity markers only)
 _QTY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:qty|quantity)\s*[:#]?\s*([1-9]\d{0,3})\b", re.IGNORECASE | re.ASCII),
     re.compile(r"\b([1-9]\d{0,3})\s+of\s*:", re.IGNORECASE | re.ASCII),
 )
 _CANCELLED_QTY_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(?:qty\s+cancelled|qty\s+canceled|cancelled|canceled)\s*[:#]?\s*(\d{1,4})\b", re.IGNORECASE | re.ASCII),
-    re.compile(r"\b(\d{1,4})\s+(?:cancelled|canceled)\b", re.IGNORECASE | re.ASCII),
+    re.compile(
+        r"\b(?:qty\s+cancell?ed|cancell?ed\s+qty|cancell?ed\s+quantity|cancell?ed)\s*[:#]?\s*(\d{1,4})\b",
+        re.IGNORECASE | re.ASCII,
+    ),
+    re.compile(r"\b(\d{1,4})\s+cancell?ed\b", re.IGNORECASE | re.ASCII),
 )
 
-# Canonical masked card networks
+# Canonical masked card networks & word-bounded non-card tender patterns
 _CARD_NETWORKS: tuple[tuple[str, str], ...] = (
     ("amazon prime visa", "Amazon Prime Visa"),
     ("prime visa", "Prime Visa"),
@@ -193,6 +217,14 @@ _CARD_NETWORKS: tuple[tuple[str, str], ...] = (
     ("visa", "Visa"),
     ("amex", "American Express"),
     ("jcb", "JCB"),
+)
+_GIFT_CARD_RE = re.compile(r"\b(?:gift\s+card|gift\s+certificate|gift\s+balance)\b", re.IGNORECASE)
+_REWARDS_RE = re.compile(r"\b(?:rewards?\s+points|shop\s+with\s+points)\b", re.IGNORECASE)
+_BANK_ACCOUNT_RE = re.compile(r"\b(?:checking\s+account|bank\s+account|ach)\b", re.IGNORECASE)
+_CARD_GENERIC_RE = re.compile(r"\b(?:credit\s+card|debit\s+card)\b", re.IGNORECASE)
+_TENDER_LIMIT_PROSE_RE = re.compile(
+    r"\b(?:credit\s+limit|limit|available\s+credit|available\s+balance|credit\s+line|apr)\b",
+    re.IGNORECASE,
 )
 _MASKED_LAST4_RE = re.compile(
     r"(?:"
@@ -254,6 +286,19 @@ _NON_TX_SUMMARY_LABEL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_BLOCK_TAGS: tuple[str, ...] = (
+    "div",
+    "section",
+    "article",
+    "table",
+    "ul",
+    "ol",
+    "form",
+    "main",
+    "header",
+    "footer",
+)
+
 _VALID_TOTAL_BASES: frozenset[str] = frozenset(
     {"before_tenders", "remaining_due", "refund_total", "unknown"}
 )
@@ -283,6 +328,15 @@ def _build(
         ) from None
 
 
+def _select_outermost(root: Tag, selector: str) -> list[Tag]:
+    """Select matching elements keeping only outermost matches (prevents nested-wrapper duplication)."""
+    matched = root.select(selector)
+    if len(matched) <= 1:
+        return matched
+    id_set = {id(el) for el in matched}
+    return [el for el in matched if not any(id(p) in id_set for p in el.parents)]
+
+
 def _norm_space(text: str) -> str:
     return _WS_RE.sub(" ", text).strip()
 
@@ -301,7 +355,11 @@ def _clean_allowlisted_text(raw: str, *, max_len: int = 300) -> str | None:
         cleaned = "".join(ch for ch in cleaned if ord(ch) >= 0x20 and ord(ch) != 0x7F).strip()
     if not cleaned:
         return None
-    if _has_unmasked_pan(cleaned) or _SENSITIVE_TOKEN_RE.search(cleaned):
+    if (
+        _has_unmasked_pan(cleaned)
+        or _SENSITIVE_TOKEN_RE.search(cleaned)
+        or _INLINE_PRIVATE_LABEL_RE.search(cleaned)
+    ):
         return None
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip()
@@ -323,38 +381,51 @@ def _clean_tx_source_id(raw: str) -> str | None:
 
 
 def _extract_order_ids(text: str) -> tuple[str, ...]:
+    """Extract Amazon order IDs while stripping sensitive-token contexts (e.g. `session-id=111-...`)."""
+    sanitized = _SENSITIVE_OID_CONTEXT_RE.sub(" ", text)
     seen: list[str] = []
-    for m in _ORDER_ID_RE.finditer(text):
+    for m in _ORDER_ID_RE.finditer(sanitized):
         oid = m.group(1)
         if oid not in seen:
             seen.append(oid)
     return tuple(seen)
 
 
-def _normalize_number_str(num_str: str) -> str:
+def _normalize_number_str(num_str: str, *, currency: str) -> str:
+    cleaned = num_str.replace("\u00a0", " ")
+    # Spaced European thousands: "1 234,56"
+    if " " in cleaned:
+        cleaned = cleaned.replace(" ", "")
     # European format: "1.234,56" or "43,20"
-    if "," in num_str and "." not in num_str:
-        parts = num_str.split(",")
+    if "," in cleaned and "." not in cleaned:
+        parts = cleaned.split(",")
         if len(parts) == 2 and len(parts[1]) == 2:
             return f"{parts[0]}.{parts[1]}"
-        return num_str.replace(",", "")
-    if "," in num_str and "." in num_str:
-        if num_str.rfind(",") > num_str.rfind("."):
-            return num_str.replace(".", "").replace(",", ".")
-        return num_str.replace(",", "")
-    return num_str
+        return cleaned.replace(",", "")
+    if "," in cleaned and "." in cleaned:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            return cleaned.replace(".", "").replace(",", ".")
+        return cleaned.replace(",", "")
+    # EUR thousands without cents: "€1.234" -> "1234"
+    if currency == "EUR" and _EUR_THOUSANDS_ONLY_RE.fullmatch(cleaned):
+        return cleaned.replace(".", "")
+    return cleaned
 
 
 def _parse_money_match(m: re.Match[str]) -> tuple[Decimal, str, Literal["neg", "pos", "none"]] | None:
+    sign1 = m.group("sign1")
+    sign_inner = m.group("sign2") or m.group("sign3")
+    # Reject contradictory or doubled signs like "+$-10.00" or "--$10.00"
+    if sign1 is not None and sign_inner is not None:
+        return None
+
     paren_open = bool(m.group("paren_open"))
     paren_close = bool(m.group("paren_close"))
-    if paren_open != paren_close:
-        # Unbalanced parens don't denote accounting negative; parse inner sign only
-        paren_neg = False
-    else:
-        paren_neg = paren_open and paren_close
+    paren_neg = paren_open and paren_close
+    if paren_neg and (sign1 is not None or sign_inner is not None):
+        return None
 
-    sign_tok = m.group("sign1") or m.group("sign2") or m.group("sign3")
+    sign_tok = sign1 or sign_inner
     if paren_neg or sign_tok in {"-", "−"}:
         explicit_sign: Literal["neg", "pos", "none"] = "neg"
     elif sign_tok == "+":
@@ -383,20 +454,23 @@ def _parse_money_match(m: re.Match[str]) -> tuple[Decimal, str, Literal["neg", "
     if currency is None or currency not in ISO_4217_CURRENCIES:
         return None
 
-    normalized_num = _normalize_number_str(raw_num)
+    normalized_num = _normalize_number_str(raw_num, currency=currency)
     try:
         dec = Decimal(normalized_num)
     except InvalidOperation:
         return None
     if not dec.is_finite():
         return None
-    # Enforce contract fixed-point precision bound before returning
     _, digits, exp = dec.as_tuple()
     if not isinstance(exp, int):
         return None
     int_digits = max(len(digits) + exp, 1)
     frac_digits = max(-exp, 0)
-    if len(digits) > MAX_DECIMAL_DIGITS or abs(exp) > MAX_DECIMAL_DIGITS or int_digits + frac_digits > MAX_DECIMAL_DIGITS:
+    if (
+        len(digits) > MAX_DECIMAL_DIGITS
+        or abs(exp) > MAX_DECIMAL_DIGITS
+        or int_digits + frac_digits > MAX_DECIMAL_DIGITS
+    ):
         return None
 
     # Context-independent sign handling (unaffected by ambient decimal.getcontext().prec)
@@ -440,7 +514,17 @@ def _has_explicit_sign(text: str) -> Literal["neg", "pos", "none"]:
     return parsed[2] if parsed is not None else "none"
 
 
-def _parse_date(text: str) -> _dt.date | None:
+def _prefers_dmy_dates(soup: BeautifulSoup | Tag) -> bool:
+    root = soup if isinstance(soup, BeautifulSoup) else soup.find_parent("html")
+    if isinstance(root, BeautifulSoup) and root.html:
+        lang = str(root.html.get("lang", "")).lower()
+        if lang in {"en-gb", "en-au", "de", "de-de", "fr", "fr-fr", "es", "es-es", "it", "it-it"}:
+            return True
+    txt = _norm_space(soup.get_text(" ", strip=True)).lower()
+    return any(dom in txt for dom in ("amazon.co.uk", "amazon.de", "amazon.fr", "amazon.es", "amazon.it", "amazon.com.au"))
+
+
+def _parse_date(text: str, *, prefer_dmy: bool = False) -> _dt.date | None:
     norm = _norm_space(text)
     if not norm:
         return None
@@ -470,8 +554,17 @@ def _parse_date(text: str) -> _dt.date | None:
 
     m = _DATE_SLASH_RE.search(norm)
     if m:
+        a, b, y = int(m.group("a")), int(m.group("b")), int(m.group("y"))
+        if a > 12 and b <= 12:
+            day, month = a, b
+        elif b > 12 and a <= 12:
+            month, day = a, b
+        elif prefer_dmy:
+            day, month = a, b
+        else:
+            month, day = a, b
         try:
-            return _dt.date(int(m.group("y")), int(m.group("m")), int(m.group("d")))
+            return _dt.date(y, month, day)
         except ValueError:
             return None
 
@@ -563,29 +656,24 @@ def _parse_tender_hint(
     source_label: str | None = None,
     view: str = "order_details",
 ) -> TenderHint | None:
-    """Extract a masked TenderHint (`type`, optional `network`, `last4`), rejecting raw PANs."""
+    """Extract a masked TenderHint (`type`, optional `network`, `last4`), rejecting raw PANs.
+
+    Checks card networks BEFORE word-bounded bank keywords so words like 'each' or 'attached'
+    never manufacture fake `bank_account` tenders.
+    """
     norm = _norm_space(text)
     if not norm:
         return None
 
-    # Critical privacy rule: strip order IDs first, then reject unmasked full card PANs!
     has_unmasked_pan = _has_unmasked_pan(norm)
     cleaned_for_match = _ORDER_ID_RE.sub(" ", norm)
     lower = cleaned_for_match.lower()
 
-    if any(tok in lower for tok in ("gift card", "gift certificate", "gift balance")):
+    if _GIFT_CARD_RE.search(lower):
         return _make_tender_hint("gift_card", source_label=source_label, view=view)
 
-    if any(tok in lower for tok in ("rewards points", "reward points", "shop with points")):
+    if _REWARDS_RE.search(lower):
         return _make_tender_hint("rewards_points", source_label=source_label, view=view)
-
-    if any(tok in lower for tok in ("checking account", "bank account", "checking", "ach")):
-        last4 = None
-        if not has_unmasked_pan:
-            m4 = _MASKED_LAST4_RE.search(cleaned_for_match)
-            if m4:
-                last4 = m4.group("digits")
-        return _make_tender_hint("bank_account", last4=last4, source_label=source_label, view=view)
 
     network: str | None = None
     for key, canonical in _CARD_NETWORKS:
@@ -593,16 +681,32 @@ def _parse_tender_hint(
             network = canonical
             break
 
-    last4 = None
+    last4: str | None = None
     if not has_unmasked_pan:
         m4 = _MASKED_LAST4_RE.search(cleaned_for_match)
         if m4:
             last4 = m4.group("digits")
 
-    if network is not None or last4 is not None or "credit card" in lower or "debit card" in lower:
+    if network is not None or _CARD_GENERIC_RE.search(lower):
         return _make_tender_hint(
             "card",
             network=network,
+            last4=last4,
+            source_label=source_label,
+            view=view,
+        )
+
+    if _BANK_ACCOUNT_RE.search(lower):
+        return _make_tender_hint(
+            "bank_account",
+            last4=last4,
+            source_label=source_label,
+            view=view,
+        )
+
+    if last4 is not None:
+        return _make_tender_hint(
+            "card",
             last4=last4,
             source_label=source_label,
             view=view,
@@ -618,11 +722,13 @@ def _normalize_order_status(raw: str | None, *, is_digital: bool = False) -> str
     if not lower:
         return "unknown"
 
-    # Negated / specific states MUST be checked BEFORE positive substrings!
+    # Negated / specific states MUST be checked BEFORE positive keywords!
     if re.search(r"\bnot\s+(?:yet\s+)?shipped\b", lower):
         return "ordered"
-    if re.search(r"\b(?:not\s+delivered|undelivered)\b", lower):
+    if re.search(r"\b(?:not\s+(?:yet\s+)?delivered|undelivered)\b", lower):
         return "ordered"
+    if re.search(r"\bnot\s+(?:yet\s+)?(?:refunded|cancell?ed)\b", lower):
+        return "unknown"
     if re.search(r"\bpartially\s+cancell?ed\b", lower):
         return "partially_cancelled"
     if re.search(r"\breplacement\b", lower):
@@ -652,8 +758,11 @@ def _normalize_tx_status(raw: str | None) -> TransactionStatus:
     if not raw:
         return "unknown"
     lower = _norm_space(raw).lower()
-    # Negated phrases first so "incomplete" NEVER becomes "completed"
-    if re.search(r"\b(?:incomplete|uncompleted|not\s+completed|unpaid)\b", lower):
+    # Negated phrases FIRST so "Not yet completed", "Not charged", "Payment incomplete" stay unknown
+    if re.search(
+        r"\b(?:incomplete|uncompleted|unpaid|not\s+(?:yet\s+)?(?:completed|complete|charged|paid|settled|posted|refunded|issued))\b",
+        lower,
+    ):
         return "unknown"
     if re.search(r"\b(?:pending|in\s+progress|processing|authorized|authorizing)\b", lower):
         return "pending"
@@ -666,8 +775,8 @@ def _normalize_tx_status(raw: str | None) -> TransactionStatus:
     return "unknown"
 
 
-def _has_return_or_refund_status_link(soup: BeautifulSoup) -> bool:
-    for a in soup.find_all("a"):
+def _has_return_or_refund_status_link(container: Tag) -> bool:
+    for a in container.find_all("a"):
         href = str(a.get("href", "")).strip()
         if href:
             try:
@@ -682,7 +791,7 @@ def _has_return_or_refund_status_link(soup: BeautifulSoup) -> bool:
     return False
 
 
-def _extract_merchant(soup: BeautifulSoup, *, source_label: str | None, view: str) -> Merchant | None:
+def _extract_merchant(soup: BeautifulSoup | Tag, *, source_label: str | None, view: str) -> Merchant | None:
     el = soup.select_one(
         ".merchant-name, [data-component='merchant'], [data-testid='merchant'], .seller-name"
     )
@@ -694,7 +803,7 @@ def _extract_merchant(soup: BeautifulSoup, *, source_label: str | None, view: st
             return _build(Merchant, {"name": cleaned}, source_label=source_label, view=view)
 
     for tag in soup.find_all(["span", "div", "p", "td", "dd", "li"]):
-        if tag.find(["div", "table", "ul", "ol"]) is not None:
+        if tag.find(_BLOCK_TAGS) is not None:
             continue
         text = _norm_space(tag.get_text(" ", strip=True))
         m = re.match(r"^(?:sold\s+by|supplied\s+by)\s*:\s*(.+)$", text, re.IGNORECASE)
@@ -707,11 +816,19 @@ def _extract_merchant(soup: BeautifulSoup, *, source_label: str | None, view: st
 
 
 def _extract_order_id_from_page(soup: BeautifulSoup, *, source_label: str | None, view: str) -> str:
-    # 1. Explicit element/attribute
-    el = soup.select_one(
-        ".order-id, #order-id, [data-component='order-id'], [data-testid='order-id'], [data-order-id]"
-    )
-    if el is not None:
+    # 1. Explicit selectors in strict priority order (prevents an unrelated early [data-order-id] hijacking)
+    for selector in (
+        "#order-id",
+        ".order-id",
+        "[data-component='order-id']",
+        "[data-testid='order-id']",
+        ".order-header [data-order-id]",
+        "#orderDetails[data-order-id]",
+        "#printable-invoice[data-order-id]",
+    ):
+        el = soup.select_one(selector)
+        if el is None:
+            continue
         attr_oid = el.get("data-order-id")
         if isinstance(attr_oid, str):
             ids = _extract_order_ids(attr_oid)
@@ -721,20 +838,35 @@ def _extract_order_id_from_page(soup: BeautifulSoup, *, source_label: str | None
         if ids:
             return ids[0]
 
-    # 2. Labeled text in header/page
+    # 2. Leaf-only elements matching strict adjacent label pattern "Order #: <ID>" / "Order Number: <ID>"
+    labeled_candidates: list[str] = []
     for tag in soup.find_all(["h1", "h2", "span", "div", "p", "td", "th", "dd", "li", "b", "strong"]):
-        if tag.find(["table", "section", "article"]) is not None:
+        if tag.find(_BLOCK_TAGS) is not None:
             continue
         txt = _norm_space(tag.get_text(" ", strip=True))
-        if re.search(r"order\s*(?:#|number|id)?", txt, re.IGNORECASE):
-            ids = _extract_order_ids(txt)
-            if ids:
-                return ids[0]
+        if _SENSITIVE_TOKEN_RE.search(txt):
+            continue
+        for m in _LABELED_ORDER_ID_RE.finditer(txt):
+            oid = m.group(1)
+            if oid not in labeled_candidates:
+                labeled_candidates.append(oid)
 
-    # 3. Single unambiguous order ID in page text
-    all_ids = _extract_order_ids(soup.get_text(" ", strip=True))
-    if len(all_ids) == 1:
-        return all_ids[0]
+    if len(labeled_candidates) == 1:
+        return labeled_candidates[0]
+    if len(labeled_candidates) > 1:
+        raise HtmlParseError(
+            "ambiguous_order_id",
+            f"Multiple conflicting labeled order IDs found in {view} page.",
+            source_label=source_label,
+            view=view,
+        ) from None
+
+    # 3. Single unambiguous non-sensitive order ID in page header/title
+    header_root = soup.select_one(".order-header, h1, header")
+    if header_root is not None:
+        hdr_ids = _extract_order_ids(header_root.get_text(" ", strip=True))
+        if len(hdr_ids) == 1:
+            return hdr_ids[0]
 
     raise HtmlParseError(
         "missing_order_id",
@@ -744,51 +876,55 @@ def _extract_order_id_from_page(soup: BeautifulSoup, *, source_label: str | None
     ) from None
 
 
-def _extract_placed_date(container: Tag) -> _dt.date | None:
+def _extract_placed_date(container: Tag, *, prefer_dmy: bool = False) -> _dt.date | None:
     el = container.select_one(
         ".order-date, .placed-date, [data-component='order-date'], [data-testid='order-date']"
     )
     if el is not None:
-        dt = _parse_date(el.get_text(" ", strip=True))
+        dt = _parse_date(el.get_text(" ", strip=True), prefer_dmy=prefer_dmy)
         if dt is not None:
             return dt
 
+    # Leaf-only scan parsing strictly from text AFTER the placed-date label (or next sibling)
     for tag in container.find_all(["span", "div", "p", "td", "th", "dt", "dd", "li"]):
-        if tag.find(["table", "section", "article"]) is not None:
+        if tag.find(_BLOCK_TAGS) is not None:
             continue
         txt = _norm_space(tag.get_text(" ", strip=True))
-        if re.search(r"(?:order\s+placed|ordered\s+on|placed\s+on|order\s+date)", txt, re.IGNORECASE):
-            dt = _parse_date(txt)
+        m = _PLACED_DATE_LABEL_RE.search(txt)
+        if not m:
+            continue
+        after_label = txt[m.end() :].strip()
+        if after_label:
+            dt = _parse_date(after_label, prefer_dmy=prefer_dmy)
             if dt is not None:
                 return dt
-            nxt = tag.find_next_sibling(["td", "dd", "span", "div"])
-            if nxt is not None:
-                dt = _parse_date(nxt.get_text(" ", strip=True))
-                if dt is not None:
-                    return dt
+        nxt = tag.find_next_sibling(["td", "dd", "span", "div"])
+        if nxt is not None and nxt.find(_BLOCK_TAGS) is None:
+            dt = _parse_date(nxt.get_text(" ", strip=True), prefer_dmy=prefer_dmy)
+            if dt is not None:
+                return dt
     return None
 
 
-def _non_title_text(item_el: Tag, title_el: Tag | None) -> str:
-    """Return text of `item_el` excluding the matched title element (so titles like '8 x 10' don't trigger qty)."""
-    if title_el is None:
-        return _norm_space(item_el.get_text(" ", strip=True))
-    parts: list[str] = []
-    for node in item_el.descendants:
-        if isinstance(node, Tag):
+def _leaf_field_texts(item_el: Tag, title_el: Tag | None) -> list[str]:
+    """Return individual leaf element texts inside `item_el` excluding `title_el` (prevents cross-span matches)."""
+    texts: list[str] = []
+    for child in item_el.find_all(["span", "div", "p", "td", "dd", "li", "small", "em", "strong"]):
+        if child is title_el or (title_el is not None and title_el in child.parents):
             continue
-        parent = node.parent
-        inside_title = False
-        while parent is not None and parent is not item_el:
-            if parent is title_el:
-                inside_title = True
-                break
-            parent = parent.parent
-        if not inside_title:
-            s = str(node).strip()
-            if s:
-                parts.append(s)
-    return _norm_space(" ".join(parts))
+        if title_el is not None and child in title_el.parents:
+            continue
+        if child.find(["span", "div", "p", "td", "dd", "li"]) is not None:
+            continue
+        txt = _norm_space(child.get_text(" ", strip=True))
+        if txt:
+            texts.append(txt)
+    if not texts:
+        # Direct text nodes of item_el when no child wrapper tags exist
+        raw_parts = [str(c).strip() for c in item_el.children if not isinstance(c, Tag) and str(c).strip()]
+        if raw_parts:
+            texts.append(_norm_space(" ".join(raw_parts)))
+    return texts
 
 
 def _extract_item_line(
@@ -799,7 +935,6 @@ def _extract_item_line(
     view: str,
 ) -> OrderLine | None:
     """Extract a single OrderLine from an item DOM container."""
-    # Prioritize explicit title elements, picking the FIRST non-empty candidate (skips image-only <a>)
     title_el: Tag | None = None
     title: str | None = None
     for cand in item_el.select(
@@ -817,7 +952,9 @@ def _extract_item_line(
     if title is None and product_ids is None:
         return None
 
-    # Quantity (strictly bounded ASCII 1..9999; never parses title text or PAN-length attributes)
+    leaf_texts = _leaf_field_texts(item_el, title_el)
+
+    # Quantity (strictly bounded ASCII 1..9999; never reads title or cross-span text)
     qty: int | None = None
     qty_attr = item_el.get("data-qty") or item_el.get("data-quantity")
     if isinstance(qty_attr, str):
@@ -837,14 +974,18 @@ def _extract_item_line(
                         qty = int(qm.group(1))
                         break
     if qty is None:
-        other_text = _non_title_text(item_el, title_el)
-        for pat in _QTY_PATTERNS:
-            qm = pat.search(other_text)
-            if qm and _ASCII_POS_INT_RE.fullmatch(qm.group(1)):
-                qty = int(qm.group(1))
+        for txt in leaf_texts:
+            if re.search(r"\bcancell?ed\b", txt, re.IGNORECASE):
+                continue
+            for pat in _QTY_PATTERNS:
+                qm = pat.search(txt)
+                if qm and _ASCII_POS_INT_RE.fullmatch(qm.group(1)):
+                    qty = int(qm.group(1))
+                    break
+            if qty is not None:
                 break
 
-    # Cancelled quantity (strictly bounded ASCII 0..9999)
+    # Cancelled quantity (parsed strictly within individual leaf elements — never crosses span boundaries!)
     cancelled_qty: int | None = None
     c_attr = item_el.get("data-cancelled-qty") or item_el.get("data-canceled-qty")
     if isinstance(c_attr, str):
@@ -864,11 +1005,13 @@ def _extract_item_line(
                         cancelled_qty = int(cm.group(1))
                         break
     if cancelled_qty is None:
-        other_text = _non_title_text(item_el, title_el)
-        for pat in _CANCELLED_QTY_PATTERNS:
-            cm = pat.search(other_text)
-            if cm and _ASCII_NONNEG_INT_RE.fullmatch(cm.group(1)):
-                cancelled_qty = int(cm.group(1))
+        for txt in leaf_texts:
+            for pat in _CANCELLED_QTY_PATTERNS:
+                cm = pat.search(txt)
+                if cm and _ASCII_NONNEG_INT_RE.fullmatch(cm.group(1)):
+                    cancelled_qty = int(cm.group(1))
+                    break
+            if cancelled_qty is not None:
                 break
 
     if qty is not None and cancelled_qty is not None and cancelled_qty > qty:
@@ -928,9 +1071,12 @@ def _extract_item_line(
 _SUMMARY_ROW_SELECTOR = "tr, .summary-row, .od-line-item-row, .a-row, li"
 
 
-def _extract_summary_rows(container: Tag) -> list[tuple[str, Decimal, str, str | None]]:
-    """Extract (label, signed_decimal, currency, explicit_basis_or_None) without double-counting nested rows."""
+def _extract_summary_rows(
+    container: Tag,
+) -> tuple[list[tuple[str, Decimal, str, str | None]], int]:
+    """Extract summary rows and count unparseable labeled summary rows (e.g. `Tax: TBD`)."""
     rows: list[tuple[str, Decimal, str, str | None]] = []
+    unparseable_count = 0
     seen_elements: set[int] = set()
 
     summary_containers = container.select(
@@ -942,7 +1088,6 @@ def _extract_summary_rows(container: Tag) -> list[tuple[str, Decimal, str, str |
         for row_el in row_els:
             if id(row_el) in seen_elements:
                 continue
-            # Skip wrapper rows that contain nested summary rows (prevents double-counting <li><div class="summary-row">)
             if row_el.select_one(_SUMMARY_ROW_SELECTOR) is not None:
                 continue
             seen_elements.add(id(row_el))
@@ -963,7 +1108,6 @@ def _extract_summary_rows(container: Tag) -> list[tuple[str, Decimal, str, str |
                     label_text = _norm_space(cells[0].get_text(" ", strip=True)).rstrip(":")
                     amount_text = _norm_space(cells[-1].get_text(" ", strip=True))
             else:
-                # Support .summary-label/.summary-value, .a-column pairs, or first/last span
                 label_el = row_el.select_one(".summary-label, .label")
                 value_el = row_el.select_one(".summary-value, .value, .amount")
                 if label_el is None or value_el is None:
@@ -987,10 +1131,12 @@ def _extract_summary_rows(container: Tag) -> list[tuple[str, Decimal, str, str |
             if parsed is None:
                 parsed = _parse_money(amount_text)
             if parsed is None:
+                # Track unparseable summary value (e.g. "Tax: TBD") so coverage & basis stay conservative!
+                unparseable_count += 1
                 continue
             rows.append((label_text, parsed[0], parsed[1], explicit_basis))
 
-    return rows
+    return rows, unparseable_count
 
 
 def _extract_planned_tender_amount(
@@ -1000,8 +1146,10 @@ def _extract_planned_tender_amount(
     source_label: str | None,
     view: str,
 ) -> MoneyMagnitude | None:
-    """Extract an explicitly associated contribution amount for a planned tender (never guesses from prose)."""
-    # 1. Explicit data-amount attribute or dedicated amount element
+    """Extract an explicitly associated contribution amount for a planned tender (rejects limits/balances)."""
+    if _TENDER_LIMIT_PROSE_RE.search(entry_text):
+        return None
+
     attr_amt = entry.get("data-amount")
     if isinstance(attr_amt, str) and attr_amt.strip():
         parsed = _parse_money(attr_amt, full_match_only=True)
@@ -1013,9 +1161,7 @@ def _extract_planned_tender_amount(
                 view=view,
             )
 
-    amt_el = entry.select_one(
-        ".tender-amount, .payment-amount, .amount, [data-component='tender-amount']"
-    )
+    amt_el = entry.select_one(".tender-amount, .payment-amount, [data-component='tender-amount']")
     if amt_el is not None:
         parsed = _parse_money(amt_el.get_text(" ", strip=True), full_match_only=True)
         if parsed is not None:
@@ -1026,10 +1172,13 @@ def _extract_planned_tender_amount(
                 view=view,
             )
 
-    # 2. Strict "<tender description>: <MONEY>" format ONLY (rejects "limit $500", "ending in 1111 $43.20")
+    # Strict "<tender description>: <MONEY>" format ONLY (and left side must not contain commas/prose)
     if ":" in entry_text:
-        _, right = entry_text.rsplit(":", 1)
+        left, right = entry_text.rsplit(":", 1)
+        left_clean = left.strip()
         right_clean = right.strip()
+        if "," in left_clean or _TENDER_LIMIT_PROSE_RE.search(left_clean):
+            return None
         parsed = _parse_money(right_clean, full_match_only=True)
         if parsed is not None:
             return _build(
@@ -1095,6 +1244,7 @@ def _classify_summary_and_tenders(
     summary_rows: list[tuple[str, Decimal, str, str | None]],
     payment_tenders: list[tuple[TenderHint, MoneyMagnitude | None]],
     *,
+    unparseable_summary_rows: int,
     is_subscribe_and_save: bool,
     extra_group_totals: list[OrderTotal],
     source_label: str | None,
@@ -1104,20 +1254,21 @@ def _classify_summary_and_tenders(
     tuple[PlannedTender, ...] | None,
     tuple[OrderTotal, ...] | None,
     Literal["unknown", "partial", "complete"],
+    Literal["unknown", "partial", "complete"],
     bool,
 ]:
     """Classify order summary rows & payment tenders into adjustments, planned_tenders, and totals.
 
-    Returns (adjustments, planned_tenders, totals, adjustments_cov_state, all_tenders_priced).
+    Returns (adjustments, planned_tenders, totals, adjustments_cov_state, totals_cov_state, all_tenders_priced).
     """
-    if not summary_rows and not payment_tenders and not extra_group_totals:
-        return None, None, None, "unknown", False
+    if not summary_rows and not payment_tenders and not extra_group_totals and unparseable_summary_rows == 0:
+        return None, None, None, "unknown", "unknown", False
 
     adjustments: list[OrderAdjustment] = []
     planned_tenders: list[PlannedTender] = []
     applied_deduction_tenders: list[tuple[str, Decimal, str]] = []
     raw_totals: list[tuple[str, Decimal, str, str | None]] = []
-    unclassified_rows = 0
+    unclassified_rows = unparseable_summary_rows
 
     def _next_tender_id(tender_type: str) -> str:
         existing_ids = {t.id for t in planned_tenders}
@@ -1142,8 +1293,21 @@ def _classify_summary_and_tenders(
     for label, dec, cur, explicit_basis in summary_rows:
         low = label.lower()
 
-        # 1. Applied funding tenders in summary (Gift Card / Rewards Points) -> distinct PlannedTenders
-        if any(tok in low for tok in ("gift card", "gift certificate")):
+        # 1. Explicit gross-total / subtotal labels FIRST (before gift-card substring matching!)
+        if any(tok in low for tok in ("total before gift", "total before rewards", "gross total", "total before tax", "subtotal")):
+            if dec < 0:
+                unclassified_rows += 1
+                continue
+            if "subtotal" in low:
+                subtotal_amount = dec
+                subtotal_currency = cur
+            if any(tok in low for tok in ("gross total", "total before gift", "total before rewards")):
+                explicit_gross_total = (dec, cur)
+            raw_totals.append((label, dec, cur, explicit_basis))
+            continue
+
+        # 2. Applied funding tenders in summary (Gift Card / Rewards Points) -> distinct PlannedTenders
+        if _GIFT_CARD_RE.search(low):
             mag = _build(
                 MoneyMagnitude,
                 {"amount": dec.copy_abs(), "currency": cur},
@@ -1157,7 +1321,7 @@ def _classify_summary_and_tenders(
             applied_deduction_tenders.append((tid, dec.copy_abs(), cur))
             continue
 
-        if any(tok in low for tok in ("rewards points", "reward points", "shop with points")):
+        if _REWARDS_RE.search(low):
             mag = _build(
                 MoneyMagnitude,
                 {"amount": dec.copy_abs(), "currency": cur},
@@ -1171,7 +1335,7 @@ def _classify_summary_and_tenders(
             applied_deduction_tenders.append((tid, dec.copy_abs(), cur))
             continue
 
-        # 2. Adjustments
+        # 3. Adjustments
         if "subscribe & save" in low or "subscribe and save" in low:
             adjustments.append(
                 _build(
@@ -1229,14 +1393,10 @@ def _classify_summary_and_tenders(
             adjustment_items.append((dec, cur))
             continue
 
-        # 3. Known total labels vs unrecognized summary rows
+        # 4. Remaining known total labels vs unrecognized summary rows
         is_known_total_label = any(
             tok in low
             for tok in (
-                "subtotal",
-                "total before tax",
-                "gross total",
-                "total before gift",
                 "refund total",
                 "total refund",
                 "refund issued",
@@ -1251,18 +1411,12 @@ def _classify_summary_and_tenders(
         ) or low == "total"
 
         if not is_known_total_label or dec < 0:
-            # Never silently drop unrecognized summary rows while claiming complete adjustments / known basis!
             unclassified_rows += 1
             continue
 
-        if any(tok in low for tok in ("subtotal", "item(s) subtotal", "items subtotal")):
-            subtotal_amount = dec
-            subtotal_currency = cur
-        if any(tok in low for tok in ("gross total", "total before gift")):
-            explicit_gross_total = (dec, cur)
         raw_totals.append((label, dec, cur, explicit_basis))
 
-    # Merge payment-section tenders cleanly (avoiding duplicating a tender already captured from summary)
+    # Merge payment-section tenders cleanly (avoiding duplicating a summary tender)
     for hint, mag in payment_tenders:
         matched_idx: int | None = None
         for idx, existing in enumerate(planned_tenders):
@@ -1342,7 +1496,10 @@ def _classify_summary_and_tenders(
                 if same_cur_deduction_ids and not other_cur_deductions:
                     if expected_gross is None or dec == expected_gross - same_cur_deductions_sum:
                         applied_ids = same_cur_deduction_ids
-            elif any(tok in low for tok in ("subtotal", "total before tax", "gross total", "total before gift")):
+            elif any(
+                tok in low
+                for tok in ("subtotal", "total before tax", "gross total", "total before gift", "total before rewards")
+            ):
                 basis = "before_tenders"
             elif any(tok in low for tok in ("grand total", "order total")) or low == "total":
                 if unclassified_rows > 0 or other_cur_deductions or is_subscribe_and_save:
@@ -1372,11 +1529,7 @@ def _classify_summary_and_tenders(
                 tot_kwargs["applied_tender_ids"] = applied_ids
             totals.append(_build(OrderTotal, tot_kwargs, source_label=source_label, view=view))
 
-    # Determine adjustments coverage accurately:
-    # - Unclassified summary rows present -> partial (even if adjustments list is empty)
-    # - Full breakdown (subtotal or explicit adjustments) with zero unclassified rows -> complete
-    # - Sparse summary with only a Grand Total row -> unknown (adjustments = None) so richer views win!
-    has_breakdown = subtotal_amount is not None or bool(adjustments)
+    has_breakdown = subtotal_amount is not None or explicit_gross_total is not None or bool(adjustments)
     if unclassified_rows > 0:
         out_adjustments: tuple[OrderAdjustment, ...] | None = tuple(adjustments)
         adj_cov_state: Literal["unknown", "partial", "complete"] = "partial"
@@ -1387,10 +1540,18 @@ def _classify_summary_and_tenders(
         out_adjustments = None
         adj_cov_state = "unknown"
 
+    if not totals:
+        totals_cov_state: Literal["unknown", "partial", "complete"] = "unknown"
+    elif has_breakdown and unclassified_rows == 0:
+        totals_cov_state = "complete"
+    else:
+        # Sparse totals (e.g. only Grand Total with no subtotal/breakdown) stay partial so richer invoices win!
+        totals_cov_state = "partial"
+
     out_tenders = tuple(planned_tenders) if planned_tenders else None
     out_totals = tuple(totals) if totals else None
     all_tenders_priced = bool(planned_tenders) and all(t.amount is not None for t in planned_tenders)
-    return out_adjustments, out_tenders, out_totals, adj_cov_state, all_tenders_priced
+    return out_adjustments, out_tenders, out_totals, adj_cov_state, totals_cov_state, all_tenders_priced
 
 
 def _infer_currency(
@@ -1417,7 +1578,6 @@ def _infer_currency(
         for tender in planned_tenders:
             if tender.amount is not None:
                 return tender.amount.currency
-    # Infer from explicit Amazon marketplace hint if no money values appeared on a sparse page
     html_lang = str(soup.html.get("lang", "")).lower() if soup.html else ""
     body_low = _norm_space(soup.get_text(" ", strip=True)).lower()
     if "amazon.co.uk" in body_low or html_lang == "en-gb":
@@ -1458,6 +1618,13 @@ def _detect_subscribe_and_save(
     return False
 
 
+_SHIPMENT_SELECTOR = ".shipment, .delivery-group, [data-component='shipment'], [data-component='delivery-group']"
+_ITEM_SELECTOR = (
+    ".item-row, .order-item, [data-component='order-item'], "
+    "table.items tbody tr, table.items-ordered tbody tr, tr.item-row, li.order-item"
+)
+
+
 def _parse_order_details_like(
     soup: BeautifulSoup,
     *,
@@ -1467,8 +1634,9 @@ def _parse_order_details_like(
 ) -> ParsedPage:
     """Parse `order_details`, `digital_order_details`, or `printable_invoice`."""
     is_digital = view == "digital_order_details"
+    prefer_dmy = _prefers_dmy_dates(soup)
     order_id = _extract_order_id_from_page(soup, source_label=source_label, view=view)
-    placed = _extract_placed_date(soup)
+    placed = _extract_placed_date(soup, prefer_dmy=prefer_dmy)
     merchant = _extract_merchant(soup, source_label=source_label, view=view)
     has_return_link = _has_return_or_refund_status_link(soup)
 
@@ -1477,11 +1645,11 @@ def _parse_order_details_like(
     delivery_groups: list[DeliveryGroup] = []
     group_totals: list[OrderTotal] = []
     shipment_statuses: list[str] = []
+    seen_item_ids: set[int] = set()
+    has_standalone_items_outside_shipments = False
 
-    shipment_els = soup.select(
-        ".shipment, .delivery-group, [data-component='shipment'], [data-component='delivery-group']"
-    )
-    if shipment_els and not is_digital:
+    shipment_els = _select_outermost(soup, _SHIPMENT_SELECTOR) if not is_digital else []
+    if shipment_els:
         for dg_idx, sh_el in enumerate(shipment_els, start=1):
             dg_id = f"dg{dg_idx}"
             st_el = sh_el.select_one(
@@ -1492,11 +1660,12 @@ def _parse_order_details_like(
             )
             shipment_statuses.append(dg_status)
 
-            item_els = sh_el.select(
-                ".item-row, .order-item, [data-component='order-item'], tr.item-row, li.order-item"
-            )
+            item_els = _select_outermost(sh_el, _ITEM_SELECTOR)
             dg_lines: list[DeliveryGroupLine] = []
             for item_el in item_els:
+                if item_el.name == "tr" and item_el.find("th") is not None and item_el.find("td") is None:
+                    continue
+                seen_item_ids.add(id(item_el))
                 line_id = f"l{len(lines) + 1}"
                 line = _extract_item_line(
                     item_el,
@@ -1517,7 +1686,6 @@ def _parse_order_details_like(
                 else:
                     skipped_items += 1
 
-            # Optional delivery-group-scoped total ("Total for This Shipment" -> basis unknown unless declared)
             sh_total_el = sh_el.select_one(".shipment-total, [data-component='shipment-total']")
             if sh_total_el is not None:
                 m_tot = _parse_money(sh_total_el.get_text(" ", strip=True))
@@ -1555,12 +1723,28 @@ def _parse_order_details_like(
                     view=view,
                 )
             )
+
+        # Also capture any page-wide items located outside shipment containers (e.g. cancelled/unshipped items)
+        for item_el in _select_outermost(soup, _ITEM_SELECTOR):
+            if id(item_el) in seen_item_ids:
+                continue
+            if item_el.name == "tr" and item_el.find("th") is not None and item_el.find("td") is None:
+                continue
+            seen_item_ids.add(id(item_el))
+            line_id = f"l{len(lines) + 1}"
+            line = _extract_item_line(
+                item_el,
+                line_id=line_id,
+                source_label=source_label,
+                view=view,
+            )
+            if line is not None:
+                lines.append(line)
+                has_standalone_items_outside_shipments = True
+            else:
+                skipped_items += 1
     else:
-        item_els = soup.select(
-            ".item-row, .order-item, [data-component='order-item'], "
-            "table.items tbody tr, table.items-ordered tbody tr, li.order-item"
-        )
-        for item_el in item_els:
+        for item_el in _select_outermost(soup, _ITEM_SELECTOR):
             if item_el.name == "tr" and item_el.find("th") is not None and item_el.find("td") is None:
                 continue
             line_id = f"l{len(lines) + 1}"
@@ -1575,19 +1759,19 @@ def _parse_order_details_like(
             else:
                 skipped_items += 1
 
-    summary_rows = _extract_summary_rows(soup)
+    summary_rows, unparseable_summary_rows = _extract_summary_rows(soup)
     payment_tenders = _extract_payment_section_tenders(soup, source_label=source_label, view=view)
 
-    # Pre-check subscribe_and_save (discount row or explicit order badge/class, never body promo text)
     pre_sns = (
         any("subscribe & save" in lbl.lower() or "subscribe and save" in lbl.lower() for lbl, _, _, _ in summary_rows)
         or _detect_subscribe_and_save(soup, None)
     )
 
-    adjustments, planned_tenders, totals, adj_cov_state, all_tenders_priced = (
+    adjustments, planned_tenders, totals, adj_cov_state, totals_cov_state, all_tenders_priced = (
         _classify_summary_and_tenders(
             summary_rows,
             payment_tenders,
+            unparseable_summary_rows=unparseable_summary_rows,
             is_subscribe_and_save=pre_sns,
             extra_group_totals=group_totals,
             source_label=source_label,
@@ -1596,7 +1780,6 @@ def _parse_order_details_like(
     )
     is_subscribe_and_save = _detect_subscribe_and_save(soup, adjustments)
 
-    # Fail closed on layout drift: page matched view header but yielded neither lines nor totals
     if not lines and not totals:
         raise HtmlParseError(
             "layout_drift",
@@ -1612,13 +1795,15 @@ def _parse_order_details_like(
         dg_cov = CoverageEntry(state="complete", scope=order_id, view=view, observed_at=observed_at)
     elif delivery_groups:
         out_delivery_groups = tuple(delivery_groups)
-        dg_state: Literal["partial", "complete"] = "partial" if skipped_items > 0 else "complete"
+        dg_state: Literal["partial", "complete"] = (
+            "partial" if (skipped_items > 0 or has_standalone_items_outside_shipments) else "complete"
+        )
         dg_cov = CoverageEntry(state=dg_state, scope=order_id, view=view, observed_at=observed_at)
     else:
         out_delivery_groups = None
         dg_cov = CoverageEntry(state="unknown")
 
-    # Determine order status without fabricating "ordered" when nothing was observed
+    # Determine order status without fabricating "ordered" or "fulfilled_digital" when absent
     status_el = soup.select_one(
         ".order-status, [data-component='order-status'], [data-testid='order-status']"
     )
@@ -1641,17 +1826,14 @@ def _parse_order_details_like(
             status = "cancelled" if all_cancelled else "partially_cancelled"
         elif totals and any(t.basis == "refund_total" and t.value.amount > 0 for t in totals):
             status = "refunded"
-        elif is_digital:
-            status = "fulfilled_digital"
         elif shipment_statuses:
             non_unknown = [s for s in shipment_statuses if s != "unknown"]
             status = non_unknown[0] if non_unknown else "unknown"
 
-    lines_state: Literal["unknown", "partial", "complete"]
     if out_lines is None:
         lines_cov = CoverageEntry(state="unknown")
     else:
-        lines_state = "partial" if skipped_items > 0 else "complete"
+        lines_state: Literal["partial", "complete"] = "partial" if skipped_items > 0 else "complete"
         lines_cov = CoverageEntry(state=lines_state, scope=order_id, view=view, observed_at=observed_at)
 
     tenders_cov = (
@@ -1670,8 +1852,8 @@ def _parse_order_details_like(
         else CoverageEntry(state="unknown")
     )
     totals_cov = (
-        CoverageEntry(state="complete", scope=order_id, view=view, observed_at=observed_at)
-        if totals is not None
+        CoverageEntry(state=totals_cov_state, scope=order_id, view=view, observed_at=observed_at)
+        if totals_cov_state != "unknown"
         else CoverageEntry(state="unknown")
     )
 
@@ -1735,9 +1917,16 @@ def _parse_order_history(
 ) -> ParsedPage:
     """Parse an `order_history` page containing zero or more order summary cards."""
     view: PageView = "order_history"
-    cards = soup.select(".order-card, .js-order-card, [data-component='order-card'], article.order")
+    prefer_dmy = _prefers_dmy_dates(soup)
+    cards = _select_outermost(
+        soup,
+        ".order-card, .js-order-card, [data-component='order-card'], article.order",
+    )
     if not cards:
-        cards = soup.select("#ordersContainer .order, .order-history .order, .orders-list .order")
+        cards = _select_outermost(
+            soup,
+            "#ordersContainer .order, .order-history .order, .orders-list .order",
+        )
 
     if not cards:
         body_text = _norm_space(soup.get_text(" ", strip=True))
@@ -1756,7 +1945,6 @@ def _parse_order_history(
     orders: list[ParsedOrderView] = []
     for card in cards:
         order_id: str | None = None
-        # Check data-order-id on the card element itself first!
         card_attr_oid = card.get("data-order-id")
         if isinstance(card_attr_oid, str):
             ids = _extract_order_ids(card_attr_oid)
@@ -1764,17 +1952,20 @@ def _parse_order_history(
                 order_id = ids[0]
 
         if order_id is None:
-            oid_el = card.select_one(".order-id, [data-order-id], [data-component='order-id']")
-            if oid_el is not None:
+            for sel in (".order-id", "[data-component='order-id']", "[data-order-id]"):
+                oid_el = card.select_one(sel)
+                if oid_el is None:
+                    continue
                 attr_oid = oid_el.get("data-order-id")
                 if isinstance(attr_oid, str):
                     ids = _extract_order_ids(attr_oid)
                     if ids:
                         order_id = ids[0]
-                if order_id is None:
-                    ids = _extract_order_ids(oid_el.get_text(" ", strip=True))
-                    if ids:
-                        order_id = ids[0]
+                        break
+                ids = _extract_order_ids(oid_el.get_text(" ", strip=True))
+                if ids:
+                    order_id = ids[0]
+                    break
         if order_id is None:
             ids = _extract_order_ids(card.get_text(" ", strip=True))
             if ids:
@@ -1787,7 +1978,7 @@ def _parse_order_history(
                 view=view,
             ) from None
 
-        placed = _extract_placed_date(card)
+        placed = _extract_placed_date(card, prefer_dmy=prefer_dmy)
         status_el = card.select_one(
             ".order-status, .delivery-status, .shipment-status, [data-component='order-status']"
         )
@@ -1797,7 +1988,6 @@ def _parse_order_history(
             is_digital=is_digital,
         )
 
-        # Displayed total on order history always has basis="unknown"
         total_el = card.select_one(".order-total, [data-component='order-total']")
         totals: tuple[OrderTotal, ...] | None = None
         if total_el is not None:
@@ -1818,6 +2008,8 @@ def _parse_order_history(
                 )
         else:
             for tag in card.find_all(["span", "div", "td", "dd", "p"]):
+                if tag.find(_BLOCK_TAGS) is not None:
+                    continue
                 txt = _norm_space(tag.get_text(" ", strip=True))
                 if re.match(r"^(?:order\s+)?total\b", txt, re.IGNORECASE):
                     m_tot = _parse_money(txt)
@@ -1837,8 +2029,10 @@ def _parse_order_history(
                         )
                         break
 
-        # Item titles & ASIN links (inspect each anchor individually so sibling anchors never merge!)
-        item_els = card.select(".item-row, .order-item, [data-component='order-item'], li.order-item")
+        item_els = _select_outermost(
+            card,
+            ".item-row, .order-item, [data-component='order-item'], li.order-item",
+        )
         lines: list[OrderLine] = []
         if item_els:
             for item_el in item_els:
@@ -1948,8 +2142,9 @@ def _parse_grocery_order_details(
 ) -> ParsedPage:
     """Represent unsupported grocery layouts explicitly with `unknown` coverage (no invented lines/charges)."""
     view: PageView = "grocery_order_details"
+    prefer_dmy = _prefers_dmy_dates(soup)
     order_id = _extract_order_id_from_page(soup, source_label=source_label, view=view)
-    placed = _extract_placed_date(soup)
+    placed = _extract_placed_date(soup, prefer_dmy=prefer_dmy)
 
     body_lower = _norm_space(soup.get_text(" ", strip=True)).lower()
     merchant = _extract_merchant(soup, source_label=source_label, view=view)
@@ -2032,7 +2227,7 @@ def _parse_grocery_order_details(
 
 
 def _extract_allowlisted_href_order_ids(anchor: Tag) -> tuple[str, ...]:
-    """Extract order IDs ONLY from recognized Amazon order-detail URLs and allowlisted query params."""
+    """Extract order IDs ONLY from relative or Amazon-hosted order-detail URLs and allowlisted query params."""
     href = str(anchor.get("href", "")).strip()
     if not href:
         return ()
@@ -2042,6 +2237,9 @@ def _extract_allowlisted_href_order_ids(anchor: Tag) -> tuple[str, ...]:
         return ()
     scheme = parts.scheme.lower()
     if scheme and scheme not in {"http", "https"}:
+        return ()
+    host = (parts.hostname or "").lower()
+    if host and not _AMAZON_HOST_RE.search(host):
         return ()
     raw_path = unquote(parts.path or "")
     norm_path = (raw_path if raw_path.startswith("/") else "/" + raw_path).rstrip("/").lower()
@@ -2094,8 +2292,6 @@ def _extract_row_order_links(
             if isinstance(attr_amt, str) and attr_amt.strip():
                 parsed_amt = _parse_money(attr_amt, full_match_only=True)
             else:
-                # Strict allocation syntax only: after stripping order ID, remainder MUST be purely
-                # a delimited/parenthetical money value (never "Order Total: $50.00")!
                 remainder = _ORDER_ID_RE.sub("", txt).strip()
                 if remainder.startswith("(") and remainder.endswith(")"):
                     inner = remainder[1:-1].strip()
@@ -2114,15 +2310,30 @@ def _extract_row_order_links(
             if oid not in links_by_id or (links_by_id[oid] is None and amt_mag is not None):
                 links_by_id[oid] = amt_mag
 
-    # Order IDs in dedicated order column or explicit order-detail anchors (never arbitrary URL params!)
+    # Order IDs in dedicated order column or allowlisted order-detail anchors (never sensitive-token spans!)
     order_col_els = row_el.select(".tx-orders, td.orders, [data-component='tx-orders']")
-    search_roots = order_col_els if order_col_els else [row_el]
-    for root in search_roots:
-        for oid in _extract_order_ids(root.get_text(" ", strip=True)):
-            if oid not in links_by_id:
-                links_by_id[oid] = None
-        for a in root.find_all("a", href=True):
+    if order_col_els:
+        for root in order_col_els:
+            for oid in _extract_order_ids(root.get_text(" ", strip=True)):
+                if oid not in links_by_id:
+                    links_by_id[oid] = None
+            for a in root.find_all("a", href=True):
+                for oid in _extract_allowlisted_href_order_ids(a):
+                    if oid not in links_by_id:
+                        links_by_id[oid] = None
+    else:
+        for a in row_el.find_all("a", href=True):
             for oid in _extract_allowlisted_href_order_ids(a):
+                if oid not in links_by_id:
+                    links_by_id[oid] = None
+        # Only scan leaf cells that do NOT contain sensitive tokens for explicit order IDs
+        for cell in row_el.find_all(["td", "span", "div"]):
+            if cell.find(["td", "tr", "table"]) is not None:
+                continue
+            c_txt = _norm_space(cell.get_text(" ", strip=True))
+            if _SENSITIVE_TOKEN_RE.search(c_txt):
+                continue
+            for oid in _extract_order_ids(c_txt):
                 if oid not in links_by_id:
                     links_by_id[oid] = None
 
@@ -2132,38 +2343,42 @@ def _extract_row_order_links(
     return tuple(ParsedOrderLink(order_id=oid, amount=amt) for oid, amt in links_by_id.items())
 
 
-def _cell_contains_non_tx_markup(cell: Tag) -> bool:
-    if cell.select_one(
-        ".order-link, [data-order-link], [data-component='order-link'], .order-allocation"
-    ) is not None:
+def _is_allocation_or_non_tx_element(el: Tag) -> bool:
+    """Return True if `el` ITSELF or any descendant is an allocation, return-status link, or summary label."""
+    cls_tokens = {str(c).lower() for c in (el.get("class") or [])}
+    comp = str(el.get("data-component", "")).lower()
+    if (
+        cls_tokens & {"order-link", "order-allocation", "tx-orders"}
+        or el.has_attr("data-order-link")
+        or comp in {"order-link", "tx-orders"}
+    ):
         return True
-    for a in cell.find_all("a"):
-        href = str(a.get("href", "")).strip()
-        try:
-            path = unquote(urlsplit(href).path or "").lower()
-        except ValueError:
-            path = ""
-        if any(path.startswith(prefix) for prefix in _RETURN_LINK_HREF_PREFIXES):
-            return True
-        a_txt = _norm_space(a.get_text(" ", strip=True)).lower()
-        if any(phrase in a_txt for phrase in _RETURN_LINK_PHRASES):
-            return True
-    txt = _norm_space(cell.get_text(" ", strip=True))
+    if el.select_one(".order-link, [data-order-link], [data-component='order-link'], .order-allocation") is not None:
+        return True
+    if _has_return_or_refund_status_link(el):
+        return True
+    txt = _norm_space(el.get_text(" ", strip=True))
     if _NON_TX_SUMMARY_LABEL_RE.search(txt):
         return True
     return False
 
 
 def _has_pagination_controls(soup: BeautifulSoup) -> bool:
-    if soup.select_one(".pagination, .a-pagination, [data-component='pagination'], nav[aria-label*='pagination' i]") is not None:
+    if (
+        soup.select_one(
+            ".pagination, .a-pagination, [data-component='pagination'], nav[aria-label*='pagination' i]"
+        )
+        is not None
+    ):
         return True
     for a in soup.find_all(["a", "button"]):
         txt = _norm_space(a.get_text(" ", strip=True)).lower()
         if txt in {"next", "next page", "previous", "load more", "show more"}:
             return True
     body_text = _norm_space(soup.get_text(" ", strip=True))
-    if re.search(r"\bpage\s+\d+\s+of\s+[2-9]\d*\b", body_text, re.IGNORECASE):
-        return True
+    for m in re.finditer(r"\bpage\s+\d+\s+of\s+(\d+)\b", body_text, re.IGNORECASE):
+        if int(m.group(1)) > 1:
+            return True
     return False
 
 
@@ -2175,6 +2390,7 @@ def _parse_related_transactions(
 ) -> ParsedPage:
     """Parse a `related_transactions` page into signed charge/refund rows and payment coverage."""
     view: PageView = "related_transactions"
+    prefer_dmy = _prefers_dmy_dates(soup)
     body_text = _norm_space(soup.get_text(" ", strip=True))
     body_lower = body_text.lower()
     has_pagination = _has_pagination_controls(soup)
@@ -2197,18 +2413,21 @@ def _parse_related_transactions(
             if oid not in header_order_ids:
                 header_order_ids.append(oid)
 
-    explicit_rows = soup.select(
+    # Collect ALL outermost explicit transaction rows PLUS unmarked tbody rows in transaction tables
+    explicit_rows = _select_outermost(
+        soup,
         ".transaction-row, tr.transaction-row, .apx-transactions-line-item-component-container, "
-        "[data-component='transaction-row']"
+        "[data-component='transaction-row']",
     )
-    if explicit_rows:
-        row_els = explicit_rows
-    else:
-        row_els = [
-            tr
-            for tr in soup.select("table.transactions tbody tr, #transactions-table tbody tr")
-            if tr.find("td") is not None and not _cell_contains_non_tx_markup(tr)
-        ]
+    row_els: list[Tag] = list(explicit_rows)
+    seen_row_ids = {id(el) for el in row_els}
+    for tr in soup.select("table.transactions tbody tr, #transactions-table tbody tr"):
+        if id(tr) in seen_row_ids or any(id(p) in seen_row_ids for p in tr.parents):
+            continue
+        if tr.find("td") is None:
+            continue
+        seen_row_ids.add(id(tr))
+        row_els.append(tr)
 
     if not row_els:
         if (
@@ -2235,7 +2454,16 @@ def _parse_related_transactions(
     covered_order_ids: set[str] = set(header_order_ids)
 
     for row_idx, row_el in enumerate(row_els):
-        # Determine section-level status hint (walk up enclosing table/div/section ancestors)
+        # Never fabricate a charge or refund from a return/refund status-link row!
+        if _has_return_or_refund_status_link(row_el):
+            raise HtmlParseError(
+                "invalid_transaction_row",
+                "Encountered a return/refund status link row inside transactions table; refusing to fabricate a transaction.",
+                source_label=source_label,
+                view=view,
+            ) from None
+
+        # Section-level status hint
         section_status: TransactionStatus = "unknown"
         for parent_sec in row_el.find_parents(["table", "div", "section"]):
             sec_attr = parent_sec.get("data-status")
@@ -2264,29 +2492,38 @@ def _parse_related_transactions(
         # Date
         date_el = row_el.select_one(".tx-date, .transaction-date, td.date, [data-component='tx-date']")
         tx_date = (
-            _parse_date(date_el.get_text(" ", strip=True))
+            _parse_date(date_el.get_text(" ", strip=True), prefer_dmy=prefer_dmy)
             if date_el is not None
-            else _parse_date(row_el.get_text(" ", strip=True))
+            else _parse_date(row_el.get_text(" ", strip=True), prefer_dmy=prefer_dmy)
         )
 
-        # Signed amount (strictly from dedicated amount field or pure money td excluding allocations/summaries/return links)
+        # Signed amount: dedicated amount cell/attr first; else require EXACTLY 1 eligible pure-money cell
         amt_el = row_el.select_one(".tx-amount, .transaction-amount, td.amount, [data-component='tx-amount']")
         amt_text = ""
         if amt_el is not None:
-            if not _cell_contains_non_tx_markup(amt_el):
+            if not _is_allocation_or_non_tx_element(amt_el):
                 amt_text = _norm_space(amt_el.get_text(" ", strip=True))
         if not amt_text:
             attr_amt = row_el.get("data-amount")
             if isinstance(attr_amt, str) and attr_amt.strip():
                 amt_text = attr_amt.strip()
         if not amt_text:
+            eligible_amounts: list[str] = []
             for cell in row_el.find_all(["td", "span", "div"], recursive=False):
-                if _cell_contains_non_tx_markup(cell):
+                if _is_allocation_or_non_tx_element(cell):
                     continue
                 c_txt = _norm_space(cell.get_text(" ", strip=True))
                 if _parse_money(c_txt, full_match_only=True) is not None:
-                    amt_text = c_txt
-                    break
+                    eligible_amounts.append(c_txt)
+            if len(eligible_amounts) == 1:
+                amt_text = eligible_amounts[0]
+            elif len(eligible_amounts) > 1:
+                raise HtmlParseError(
+                    "ambiguous_transaction_amount",
+                    "Transaction row contains multiple ambiguous monetary amount cells.",
+                    source_label=source_label,
+                    view=view,
+                ) from None
 
         parsed_money = _parse_money_with_sign(amt_text, full_match_only=True)
         if parsed_money is None:
@@ -2299,7 +2536,6 @@ def _parse_related_transactions(
 
         dec_amt, currency, explicit_sign = parsed_money
 
-        # If unsigned, check explicit row kind/type markers (never guess!)
         if explicit_sign == "none":
             kind_hint = ""
             attr_kind = row_el.get("data-kind") or row_el.get("data-type")
@@ -2340,7 +2576,7 @@ def _parse_related_transactions(
         )
         tender = _parse_tender_hint(tender_text, source_label=source_label, view=view)
 
-        # Optional transaction source_id (strictly allowlisted, rejects session/token shapes)
+        # Optional transaction source_id
         tx_source_id: str | None = None
         attr_txid = row_el.get("data-transaction-id") or row_el.get("data-tx-id")
         if isinstance(attr_txid, str) and attr_txid.strip():
@@ -2410,18 +2646,14 @@ def _parse_related_transactions(
                 )
             )
 
-    # Determine explicitly scoped order IDs for complete vs partial payment coverage:
-    # - Header-scoped orders are explicitly scoped.
-    # - Otherwise, if this is a "Related Transactions" page with no pagination/disclaimer and
-    #   ALL rows relate to a single order (or a single shared transaction), those orders are scoped.
-    # - Multi-order general transaction lists without explicit order scope remain partial!
+    # Scoped order IDs: header-named orders OR single-order "Related Transactions" view ONLY
+    # (never mark every order in a shared-charge row complete without explicit scope!)
     scoped_ids: set[str] = set(header_order_ids)
     if not scoped_ids and not partial_payment_coverage:
         h1_text = " ".join(
             _norm_space(h.get_text(" ", strip=True)).lower() for h in soup.find_all("h1")
         )
-        is_related_view = "related transactions" in h1_text
-        if is_related_view and (len(covered_order_ids) == 1 or len(rows) == 1):
+        if "related transactions" in h1_text and len(covered_order_ids) == 1:
             scoped_ids.update(covered_order_ids)
 
     return ParsedPage(
