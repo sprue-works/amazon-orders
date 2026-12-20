@@ -50,7 +50,8 @@ _STRIP_TAGS: frozenset[str] = frozenset(
     }
 )
 
-# Lowercase substrings/tokens on id/class/data-testid/data-component that mark private PII blocks.
+# Normalized hyphenated tokens on id/class/data-testid/data-component marking private PII blocks.
+# Underscores are normalized to hyphens before matching, so `gift_message` == `gift-message`.
 _PRIVATE_BLOCK_TOKENS: tuple[str, ...] = (
     "shipping-address",
     "shippingaddress",
@@ -75,6 +76,9 @@ _PRIVATE_BLOCK_TOKENS: tuple[str, ...] = (
     "tracking-id",
     "customer-phone",
     "phone-number",
+    "raw-pan",
+    "full-pan",
+    "card-full-number",
 )
 
 _PRIVATE_HEADING_LABELS: frozenset[str] = frozenset(
@@ -89,6 +93,7 @@ _PRIVATE_HEADING_LABELS: frozenset[str] = frozenset(
     }
 )
 
+_HIDDEN_STYLE_RE = re.compile(r"(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.IGNORECASE)
 _DIGITAL_ORDER_ID_RE = re.compile(r"\bD\d{2}-\d{7}-\d{7}\b", re.ASCII)
 _WS_RE = re.compile(r"\s+")
 
@@ -102,13 +107,42 @@ def _tag_markers(tag: Tag) -> str:
     for attr in ("id", "data-testid", "data-component", "data-view"):
         val = tag.get(attr)
         if isinstance(val, str) and val:
-            parts.append(val.lower())
+            parts.append(val.lower().replace("_", "-"))
     cls = tag.get("class")
     if isinstance(cls, list):
-        parts.extend(str(c).lower() for c in cls if c)
+        parts.extend(str(c).lower().replace("_", "-") for c in cls if c)
     elif isinstance(cls, str) and cls:
-        parts.append(cls.lower())
+        parts.append(cls.lower().replace("_", "-"))
     return " ".join(parts)
+
+
+def _is_hidden_element(tag: Tag) -> bool:
+    if tag.name in {"html", "head", "body", "title"}:
+        return False
+    if tag.has_attr("hidden"):
+        return True
+    aria_hidden = str(tag.get("aria-hidden", "")).strip().lower()
+    if aria_hidden == "true":
+        return True
+    style = tag.get("style")
+    if isinstance(style, str) and _HIDDEN_STYLE_RE.search(style):
+        return True
+    return False
+
+
+def _direct_private_heading_label(tag: Tag) -> str | None:
+    direct = tag.find(["h2", "h3", "h4", "h5", "strong", "b", "dt", "th", "span", "label"], recursive=False)
+    if direct is not None:
+        return _norm_space(direct.get_text(" ", strip=True)).rstrip(":").lower()
+    first_p = tag.find("p", recursive=False)
+    if first_p is not None:
+        inner = first_p.find(["strong", "b"], recursive=False)
+        if inner is not None:
+            p_text = _norm_space(first_p.get_text(" ", strip=True)).rstrip(":").lower()
+            inner_text = _norm_space(inner.get_text(" ", strip=True)).rstrip(":").lower()
+            if p_text == inner_text:
+                return inner_text
+    return None
 
 
 def _is_private_container(tag: Tag) -> bool:
@@ -119,20 +153,23 @@ def _is_private_container(tag: Tag) -> bool:
         for tok in _PRIVATE_BLOCK_TOKENS:
             if tok in markers:
                 return True
-    # Also strip small self-contained section boxes whose direct heading is strictly a private label
-    if tag.name in {"div", "section", "aside", "td"}:
-        direct_heading = tag.find(["h2", "h3", "h4", "h5", "strong", "dt"], recursive=False)
-        if direct_heading is not None:
-            heading_text = _norm_space(direct_heading.get_text(" ", strip=True)).rstrip(":").lower()
-            if heading_text in _PRIVATE_HEADING_LABELS:
-                # Guard: never strip a parent wrapper that also contains order summary / items / totals
-                if tag.find(class_=re.compile(r"order-summary|items|shipment|totals|payment", re.I)) is None:
-                    return True
+    # Strip self-contained section boxes whose direct heading is strictly a private label
+    if tag.name in {"div", "section", "aside", "td", "tr"}:
+        heading_text = _direct_private_heading_label(tag)
+        if heading_text in _PRIVATE_HEADING_LABELS:
+            # Guard: never strip a parent wrapper that also contains order summary / items / totals / payments
+            if (
+                tag.find(
+                    class_=re.compile(r"order-summary|items|shipment|totals|payment|order-header", re.I)
+                )
+                is None
+            ):
+                return True
     return False
 
 
 def strip_private_and_active_nodes(soup: BeautifulSoup) -> BeautifulSoup:
-    """Remove scripts, styles, comments, hidden inputs, addresses, and gift messages in-place."""
+    """Remove scripts, styles, comments, hidden elements, addresses, and gift messages in-place."""
     for node in list(soup.descendants):
         if isinstance(node, (Comment, CData, ProcessingInstruction, Declaration)):
             node.extract()
@@ -148,6 +185,9 @@ def strip_private_and_active_nodes(soup: BeautifulSoup) -> BeautifulSoup:
             if input_type in {"hidden", "password"}:
                 tag.decompose()
                 continue
+        if _is_hidden_element(tag):
+            tag.decompose()
+            continue
         if tag.name == "dt":
             dt_label = _norm_space(tag.get_text(" ", strip=True)).rstrip(":").lower()
             if dt_label in _PRIVATE_HEADING_LABELS:
@@ -214,11 +254,12 @@ def parse_safe_soup(html: str, *, source_label: str | None = None) -> BeautifulS
     return strip_private_and_active_nodes(soup)
 
 
-def _header_and_title_text(soup: BeautifulSoup) -> str:
+def _page_title_and_h1_text(soup: BeautifulSoup) -> str:
+    """Return normalized lowercase text from `<title>` and `<h1>` only (ignoring promo subheadings)."""
     parts: list[str] = []
     if soup.title is not None:
         parts.append(_norm_space(soup.title.get_text(" ", strip=True)))
-    for tag in soup.find_all(["h1", "h2", "h3"]):
+    for tag in soup.find_all("h1"):
         parts.append(_norm_space(tag.get_text(" ", strip=True)))
     return " | ".join(p for p in parts if p).lower()
 
@@ -232,13 +273,28 @@ def _data_view_attr(soup: BeautifulSoup) -> PageView | None:
     return None
 
 
+def _primary_order_id_is_digital(soup: BeautifulSoup) -> bool:
+    """Check whether the primary order ID (in header/.order-id, NOT arbitrary body refs) is D01-."""
+    oid_el = soup.select_one(
+        ".order-id, #order-id, [data-component='order-id'], [data-testid='order-id'], "
+        ".order-header [data-order-id]"
+    )
+    if oid_el is not None:
+        attr_oid = oid_el.get("data-order-id")
+        if isinstance(attr_oid, str) and _DIGITAL_ORDER_ID_RE.search(attr_oid):
+            return True
+        if _DIGITAL_ORDER_ID_RE.search(oid_el.get_text(" ", strip=True)):
+            return True
+    return False
+
+
 def detect_view_from_soup(
     soup: BeautifulSoup,
     *,
     view_hint: PageView | None = None,
     source_label: str | None = None,
 ) -> PageView:
-    """Detect the Amazon page view from a preprocessed BeautifulSoup tree."""
+    """Detect the Amazon page view using root structural markers and `<title>`/`<h1>` headers."""
     if view_hint is not None:
         if view_hint not in KNOWN_PAGE_VIEWS:
             raise HtmlParseError(
@@ -252,86 +308,92 @@ def detect_view_from_soup(
     if explicit_view is not None:
         return explicit_view
 
-    headers = _header_and_title_text(soup)
-    body_text = _norm_space(soup.get_text(" ", strip=True))
-    body_lower = body_text.lower()
+    page_titles = _page_title_and_h1_text(soup)
 
-    # 1. Unsupported grocery layouts (Amazon Fresh / Whole Foods Market / Grocery)
+    # 1. Explicit root structural containers (highest precision — prevents subheading/promo hijacks)
     if (
         soup.select_one(
             "#grocery-order, .grocery-order, .fresh-order, .wfm-order, .ufg-order, "
             "[data-component='grocery-order'], [data-testid='grocery-order']"
         )
         is not None
-        or "amazon fresh" in headers
-        or "whole foods" in headers
-        or "grocery order" in headers
-        or "fresh order" in headers
-        or "amazon fresh order" in body_lower
-        or "whole foods market order" in body_lower
     ):
         return "grocery_order_details"
 
-    # 2. Related transactions / Your Payments - Transactions
-    if (
-        soup.select_one(
-            "#transactions-table, .transactions-container, .related-transactions, "
-            "table.transactions, .apx-transactions-line-item-component-container, "
-            ".pmts-portal-component, [data-component='transactions'], [data-component='transaction-row']"
-        )
-        is not None
-        or "related transactions" in headers
-        or "your payments - transactions" in headers
-        or "payment transactions" in headers
-        or "credit card transactions" in headers
-    ):
-        return "related_transactions"
-
-    # 3. Printable invoice / Final Details
     if (
         soup.select_one(
             "#printable-invoice, .printable-invoice, body.printable-invoice, "
             "[data-component='printable-invoice'], table.invoice-summary"
         )
         is not None
-        or "printable order summary" in headers
-        or "final details for order" in headers
-        or ("invoice" in headers and "order" in body_lower)
-        or "final details for order #" in body_lower
-        or "amazon.com order number:" in body_lower
     ):
         return "printable_invoice"
 
-    # 4. Digital order details vs standard order details
-    has_order_details_marker = (
+    if (
         soup.select_one(
             "#orderDetails, .order-details, #od-subtotals, .od-order-summary, "
             "[data-component='order-details'], .digital-order-details"
         )
         is not None
-        or "order details" in headers
-        or "digital order" in headers
-    )
-    if has_order_details_marker:
+    ):
         if (
             soup.select_one(".digital-order-details, [data-order-type='digital']") is not None
-            or "digital order" in headers
-            or "digital order summary" in body_lower
-            or "no shipping required" in body_lower
-            or _DIGITAL_ORDER_ID_RE.search(body_text) is not None
+            or "digital order" in page_titles
+            or _primary_order_id_is_digital(soup)
         ):
             return "digital_order_details"
         return "order_details"
 
-    # 5. Order history / Your Orders
     if (
         soup.select_one(
             "#ordersContainer, .order-history, .orders-list, "
-            ".order-card, .js-order-card, [data-component='order-history']"
+            "[data-component='order-history']"
         )
         is not None
-        or "your orders" in headers
-        or "order history" in headers
+    ):
+        return "order_history"
+
+    if (
+        soup.select_one(
+            "#transactions-table, .transactions-container, .related-transactions, "
+            "table.transactions, .apx-transactions-line-item-component-container, "
+            "[data-component='transactions'], [data-component='transaction-row']"
+        )
+        is not None
+    ):
+        return "related_transactions"
+
+    # 2. Page-level <title> / <h1> classification (never arbitrary nested subheadings or promo text)
+    if any(tok in page_titles for tok in ("amazon fresh", "whole foods", "grocery order", "fresh order")):
+        return "grocery_order_details"
+
+    if any(
+        tok in page_titles
+        for tok in (
+            "related transactions",
+            "your payments - transactions",
+            "payment transactions",
+            "credit card transactions",
+        )
+    ):
+        return "related_transactions"
+
+    if any(tok in page_titles for tok in ("printable order summary", "final details for order")):
+        return "printable_invoice"
+
+    if "invoice" in page_titles and "order" in page_titles:
+        return "printable_invoice"
+
+    if "digital order" in page_titles:
+        return "digital_order_details"
+
+    if "order details" in page_titles:
+        if _primary_order_id_is_digital(soup):
+            return "digital_order_details"
+        return "order_details"
+
+    if any(tok in page_titles for tok in ("your orders", "order history")) or (
+        soup.select_one(".order-card, .js-order-card, [data-component='order-card']") is not None
     ):
         return "order_history"
 
