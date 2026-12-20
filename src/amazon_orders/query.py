@@ -77,8 +77,10 @@ def validate_order_id(order_id: str) -> str:
     if not isinstance(order_id, str):
         raise QueryArgumentError("invalid_order_id", msg) from None
     _ensure_utf8_no_nul(order_id, error_code="invalid_order_id", message=msg)
-    cleaned = order_id.strip()
-    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in order_id):
+        raise QueryArgumentError("invalid_order_id", msg) from None
+    cleaned = order_id.strip(" ")
+    if not cleaned:
         raise QueryArgumentError("invalid_order_id", msg) from None
     return cleaned
 
@@ -150,7 +152,14 @@ def _coerce_page_documents(raw_docs: Any) -> tuple[PageDocument, ...]:
             "invalid_document",
             "PageFetcher returned an invalid page collection.",
         ) from None
-    return tuple(raw_docs)
+    docs = tuple(raw_docs)
+    for item in docs:
+        if not isinstance(item, PageDocument):
+            raise PageSourceError(
+                "invalid_document",
+                "PageFetcher returned a non-PageDocument item.",
+            ) from None
+    return docs
 
 
 def _charge_connects_to_orders(record: SnapshotRecord, order_ids: set[str]) -> bool:
@@ -253,7 +262,12 @@ def get_order_snapshots(
     cleaned_id = validate_order_id(order_id)
     validated_source = _validate_source_namespace(source)
 
-    docs = _coerce_page_documents(fetcher.fetch_order_pages(cleaned_id))
+    if isinstance(fetcher, LocalHtmlSource):
+        # Load the full local capture set before combining so drifted/malformed inputs
+        # always fail closed and cross-order transaction clustering stays identical to `list`.
+        docs = _coerce_page_documents(fetcher.fetch_pages())
+    else:
+        docs = _coerce_page_documents(fetcher.fetch_order_pages(cleaned_id))
     all_records = parse_pages(docs, source=validated_source) if docs else ()
 
     order_records = [rec for rec in all_records if rec.kind == "order"]

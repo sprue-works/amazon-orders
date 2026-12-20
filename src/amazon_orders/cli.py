@@ -9,13 +9,12 @@ Exit codes:
 from __future__ import annotations
 
 from collections.abc import Sequence
-import errno
 from importlib.metadata import PackageNotFoundError, version as package_version
 import os
 from pathlib import Path
-import stat
 import sys
 from typing import Annotated
+import warnings
 
 import cyclopts
 
@@ -36,6 +35,20 @@ ENV_HTML_DIR = "AMAZON_ORDERS_HTML_DIR"
 EXIT_SUCCESS = 0
 EXIT_RUNTIME_ERROR = 1
 EXIT_USAGE_ERROR = 2
+EXIT_INTERRUPTED = 130
+
+_STANDALONE_HELP_OR_VERSION_INVOCATIONS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("--help",),
+        ("-h",),
+        ("--version",),
+        ("get", "--help"),
+        ("get", "-h"),
+        ("list", "--help"),
+        ("list", "-h"),
+    }
+)
+_SPECIAL_FLAGS: frozenset[str] = frozenset({"--help", "-h", "--version"})
 
 
 def _resolve_version() -> str:
@@ -76,43 +89,6 @@ def _write_stdout_jsonl(records: Sequence[SnapshotRecord]) -> None:
     else:  # pragma: no cover - fallback for StringIO-based unit tests
         sys.stdout.write(stream_text)
         sys.stdout.flush()
-
-
-def _verify_html_directory(dir_path: Path, *, source_flag: str) -> None:
-    """Verify `dir_path` is an existing non-symlink directory without echoing raw paths."""
-    try:
-        st = os.lstat(dir_path)
-    except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            raise PageSourceError(
-                "path_not_found",
-                f"Input HTML directory ({source_flag}) does not exist.",
-            ) from None
-        if exc.errno == errno.EACCES:
-            raise PageSourceError(
-                "read_failed",
-                f"Permission denied accessing input HTML directory ({source_flag}).",
-            ) from None
-        if exc.errno in (errno.ELOOP, errno.EMLINK):
-            raise PageSourceError(
-                "symlink_not_allowed",
-                f"Symlinked input HTML directory ({source_flag}) is not permitted.",
-            ) from None
-        raise PageSourceError(
-            "read_failed",
-            f"Unable to access input HTML directory ({source_flag}).",
-        ) from None
-
-    if stat.S_ISLNK(st.st_mode):
-        raise PageSourceError(
-            "symlink_not_allowed",
-            f"Symlinked input HTML directory ({source_flag}) is not permitted.",
-        ) from None
-    if not stat.S_ISDIR(st.st_mode):
-        raise PageSourceError(
-            "not_directory",
-            f"Input HTML directory ({source_flag}) is not a directory.",
-        ) from None
 
 
 def _validate_and_resolve_source(
@@ -182,9 +158,9 @@ def _validate_and_resolve_source(
             f"{source_flag} cannot be encoded for the local filesystem.",
         ) from None
 
-    dir_path = Path(dir_raw)
-    _verify_html_directory(dir_path, source_flag=source_flag)
-    return LocalHtmlSource(dir_path)
+    # Enforce directory-only open atomically inside LocalHtmlSource (O_DIRECTORY | O_NOFOLLOW)
+    # so directory-to-file swaps between CLI validation and source open cannot bypass checks.
+    return LocalHtmlSource(Path(dir_raw), directories_only=True)
 
 
 def _handle_query_exception(exc: Exception) -> None:
@@ -289,10 +265,33 @@ def list_command(
     _write_stdout_jsonl(records)
 
 
+def _has_misplaced_special_flag(argv: Sequence[str]) -> bool:
+    """Return True if `--help`, `-h`, or `--version` appears before `--` outside standalone usage."""
+    if tuple(argv) in _STANDALONE_HELP_OR_VERSION_INVOCATIONS:
+        return False
+    end_of_opts = argv.index("--") if "--" in argv else len(argv)
+    return any(
+        tok in _SPECIAL_FLAGS
+        or tok.startswith("--help=")
+        or tok.startswith("--version=")
+        for tok in argv[:end_of_opts]
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """CLI entry point for `amazon-orders`."""
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    if _has_misplaced_special_flag(effective_argv):
+        _write_stderr_error(
+            "invalid_arguments",
+            "Invalid CLI arguments (run with --help for usage).",
+        )
+        raise SystemExit(EXIT_USAGE_ERROR) from None
+
     try:
-        app(argv)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            app(effective_argv)
     except cyclopts.CycloptsError:
         # Never echo raw CLI tokens (paths, flags, or order IDs that may contain sensitive values).
         _write_stderr_error(
@@ -310,6 +309,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         except OSError:
             pass
         raise SystemExit(EXIT_RUNTIME_ERROR) from None
+    except KeyboardInterrupt:
+        raise SystemExit(EXIT_INTERRUPTED) from None
     except SystemExit:
         raise
     except Exception:

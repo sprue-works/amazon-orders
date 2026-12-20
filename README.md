@@ -34,9 +34,12 @@ AMAZON_ORDERS_HTML_DIR=/path/to/saved-html uv run --frozen amazon-orders list
 
 ```sh
 uv tool install .
+set -o pipefail
 amazon-orders list --html-dir /path/to/saved-html \
   | amazon-orders-validate --stream - --expect-source amazon
 ```
+
+> Use `set -o pipefail` (Bash/Zsh) when piping into `amazon-orders-validate --stream -`, because an empty `stdout` stream from a failed producer is itself a valid zero-record JSON Lines stream.
 
 ### CLI Hygiene & Exit Codes
 
@@ -49,7 +52,7 @@ amazon-orders list --html-dir /path/to/saved-html \
 
 ### Pluggable `PageFetcher` Interface (for Future Live Fetching `#21`)
 
-All querying, date-range filtering, transaction linking, and contract validation live in [`src/amazon_orders/query.py`](src/amazon_orders/query.py) (independent of Cyclopts) over the [`PageFetcher`](src/amazon_orders/sources.py) protocol (`fetch_pages`, `fetch_order_pages`, `fetch_list_pages`). Today the CLI wires offline local HTML files and directories through `LocalHtmlSource`; a future live browser fetcher (`BrowserPageFetcher`, `#21`) implements `PageFetcher` and plugs straight into `get_order_snapshots` and `list_snapshots` with no changes to parsing, combining, or filtering logic:
+All querying, date-range filtering, transaction linking, and contract validation live in [`src/amazon_orders/query.py`](src/amazon_orders/query.py) (independent of Cyclopts) over the [`PageFetcher`](src/amazon_orders/sources.py) protocol (`fetch_pages`, `fetch_order_pages`, `fetch_list_pages`). Today the CLI reads offline local captures via `LocalHtmlSource` (loading the full local capture set via `fetch_pages()` so saved details, invoices, digital/grocery pages, layout-drift checks, and post-window connected transactions combine identically across `get` and `list`). A future live browser fetcher (`BrowserPageFetcher`, `#21`) implements `PageFetcher`—serving scoped fetches via `fetch_order_pages(order_id)` and `fetch_list_pages(since=..., before=...)` (returning pages covering `[since, before)` orders plus their connected transaction pages)—and plugs directly into `get_order_snapshots` and `list_snapshots`, which enforce authoritative `[since, before)` filtering, deduplication, and `ContractValidator` verification:
 
 ```python
 from amazon_orders.query import get_order_snapshots, list_snapshots

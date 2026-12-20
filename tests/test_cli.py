@@ -206,7 +206,18 @@ def test_query_date_and_order_id_validation_redacted() -> None:
         _dt.date(2026, 1, 2),
     )
 
-    for bad_oid in ("", "   ", "111\x00222", "111\n222", "111\x7f222", "\ud800", 123):  # type: ignore[arg-type]
+    for bad_oid in (
+        "",
+        "   ",
+        "111\x00222",
+        "111\n222",
+        "111-0000001-0000001\n",
+        "111-0000001-0000001\r",
+        "\t111-0000001-0000001",
+        "111\x7f222",
+        "\ud800",
+        123,
+    ):  # type: ignore[arg-type]
         with pytest.raises(QueryArgumentError) as exc_info:
             validate_order_id(bad_oid)  # type: ignore[arg-type]
         assert exc_info.value.code == "invalid_order_id"
@@ -302,6 +313,39 @@ def test_query_layer_with_custom_browser_page_fetcher() -> None:
     with pytest.raises(QueryArgumentError) as exc_info:
         list_snapshots(object())  # type: ignore[arg-type]
     assert exc_info.value.code == "invalid_fetcher"
+
+    # Custom fetcher returning non-PageDocument item raises redacted PageSourceError (not AttributeError)
+    class BadItemFetcher:
+        def fetch_pages(self, *, order_ids=None, since=None, before=None):
+            return (object(),)  # type: ignore[return-value]
+
+        def fetch_order_pages(self, order_id: str):
+            return (object(),)  # type: ignore[return-value]
+
+        def fetch_list_pages(self, *, since=None, before=None):
+            return (object(),)  # type: ignore[return-value]
+
+    with pytest.raises(PageSourceError) as bad_item_exc:
+        get_order_snapshots(BadItemFetcher(), "111-0000001-0000001")  # type: ignore[arg-type]
+    assert bad_item_exc.value.code == "invalid_document"
+
+    # Custom browser fetcher returning an order in [since, before) + a connected payment dated AFTER before
+    class PostWindowBrowserFetcher:
+        def fetch_pages(self, *, order_ids=None, since=None, before=None):
+            return ()
+
+        def fetch_order_pages(self, order_id: str):
+            return ()
+
+        def fetch_list_pages(self, *, since=None, before=None):
+            return (
+                _doc("order_details_shared_a.html"),
+                PageDocument(html=POST_WINDOW_TX_HTML, observed_at=OBS_T1, source_label="page-002"),
+            )
+
+    post_recs = list_snapshots(PostWindowBrowserFetcher(), since="2026-03-10", before="2026-03-11")
+    assert [r.kind for r in post_recs] == ["order", "refund"]
+    assert post_recs[0].id == "111-0000012-0000001"
 
 
 def test_query_get_matches_source_id_and_refunds_linked_via_charge_id(
@@ -695,7 +739,16 @@ def test_cli_get_from_multiple_paths_env_var_and_validator_pipeline(tmp_path: Pa
         ["get"],
         ["get", "111-0000001-0000001"],
         ["get", "   ", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+        ["get", "111-0000001-0000001\n", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+        ["get", "\t111-0000001-0000001", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
         ["get", "111-0000001-0000001", "--from"],
+        ["get", "-h", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+        ["get", "111-0000001-0000001", "--help"],
+        ["list", "--from", "--help"],
+        ["list", "--since", "--version", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+        ["list", "--help", "--from", str(FIXTURES_DIR / "order_details_standard.html")],
+        ["list", "--help=1"],
+        ["list", "--version=1"],
         [
             "get",
             "111-0000001-0000001",
@@ -841,11 +894,31 @@ def test_cli_runtime_errors_exit_1_with_zero_stdout(tmp_path: Path) -> None:
 
 
 def test_cli_help_and_version_exit_0() -> None:
-    for argv in (["--help"], ["get", "--help"], ["list", "--help"], ["--version"]):
+    for argv in (
+        ["--help"],
+        ["-h"],
+        ["get", "--help"],
+        ["get", "-h"],
+        ["list", "--help"],
+        ["list", "-h"],
+        ["--version"],
+    ):
         proc = _run_cli(*argv)
         assert proc.returncode == 0, f"argv={argv} stderr={proc.stderr!r}"
         assert proc.stderr == b""
         assert len(proc.stdout) > 0
+
+    # `--help` after `--` is treated as a literal ORDER_ID (not intercepted as help)
+    proc_after_dd = _run_cli(
+        "get",
+        "--from",
+        str(FIXTURES_DIR / "order_details_standard.html"),
+        "--",
+        "--help",
+    )
+    assert proc_after_dd.returncode == 1
+    assert proc_after_dd.stdout == b""
+    assert "error [order_not_found]" in proc_after_dd.stderr.decode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -981,34 +1054,244 @@ def test_pyproject_script_entrypoint_and_zero_node_execution(tmp_path: Path) -> 
     scripts = pyproject["project"]["scripts"]
     assert scripts["amazon-orders"] == "amazon_orders.cli:main"
 
-    # Verify installed entry point runs cleanly with a minimal PATH (no node/npm) and pipes cleanly
+    # Unconditionally verify installed console scripts exist and execute with a real OS pipe
     bin_dir = Path(sys.executable).parent
     cli_bin = bin_dir / "amazon-orders"
     val_bin = bin_dir / "amazon-orders-validate"
-    if cli_bin.is_file() and val_bin.is_file():
-        minimal_env = {"PATH": str(bin_dir)}
-        prod = subprocess.run(
-            [
-                str(cli_bin),
-                "list",
-                "--from",
-                str(FIXTURES_DIR / "order_details_standard.html"),
-                str(FIXTURES_DIR / "related_transactions_multi_group.html"),
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            env=minimal_env,
-            check=False,
-        )
-        assert prod.returncode == 0, prod.stderr.decode("utf-8", errors="replace")
-        cons = subprocess.run(
-            [str(val_bin), "--stream", "-", "--expect-source", "amazon"],
-            input=prod.stdout,
-            capture_output=True,
-            env=minimal_env,
-            check=False,
-        )
-        assert cons.returncode == 0, cons.stderr.decode("utf-8", errors="replace")
-        summary = json.loads(cons.stdout.decode("utf-8"))
-        assert summary["ok"] is True
-        assert summary["records_validated"] == 2
+    assert cli_bin.is_file(), f"expected installed script at {cli_bin}"
+    assert val_bin.is_file(), f"expected installed script at {val_bin}"
+
+    minimal_env = {"PATH": str(bin_dir)}
+    p_prod = subprocess.Popen(
+        [
+            str(cli_bin),
+            "list",
+            "--from",
+            str(FIXTURES_DIR / "order_details_standard.html"),
+            str(FIXTURES_DIR / "related_transactions_multi_group.html"),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=minimal_env,
+    )
+    assert p_prod.stdout is not None
+    p_cons = subprocess.Popen(
+        [str(val_bin), "--stream", "-", "--expect-source", "amazon"],
+        stdin=p_prod.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=minimal_env,
+    )
+    p_prod.stdout.close()
+    cons_out, cons_err = p_cons.communicate()
+    _, prod_err = p_prod.communicate()
+    assert p_prod.returncode == 0, prod_err.decode("utf-8", errors="replace")
+    assert prod_err == b""
+    assert p_cons.returncode == 0, cons_err.decode("utf-8", errors="replace")
+    summary = json.loads(cons_out.decode("utf-8"))
+    assert summary["ok"] is True
+    assert summary["records_validated"] == 2
+
+    # Failing producer in a real OS pipe: producer exits 2, validator receives empty stream (rc 0),
+    # and `set -o pipefail` propagates producer exit code 2.
+    p_fail = subprocess.Popen(
+        [
+            str(cli_bin),
+            "list",
+            "--since",
+            "bad-date",
+            "--from",
+            str(FIXTURES_DIR / "order_details_standard.html"),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=minimal_env,
+    )
+    assert p_fail.stdout is not None
+    p_val_empty = subprocess.Popen(
+        [str(val_bin), "--stream", "-", "--expect-source", "amazon"],
+        stdin=p_fail.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=minimal_env,
+    )
+    p_fail.stdout.close()
+    empty_out, _ = p_val_empty.communicate()
+    _, fail_err = p_fail.communicate()
+    assert p_fail.returncode == 2
+    assert b"error [invalid_date]" in fail_err
+    assert p_val_empty.returncode == 0
+    assert json.loads(empty_out.decode("utf-8"))["records_validated"] == 0
+
+    pipefail_proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -o pipefail; "$1" list --since bad-date --from "$2" | "$3" --stream - --expect-source amazon',
+            "_",
+            str(cli_bin),
+            str(FIXTURES_DIR / "order_details_standard.html"),
+            str(val_bin),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=_clean_env(),
+        check=False,
+    )
+    assert pipefail_proc.returncode == 2
+
+
+# ---------------------------------------------------------------------------
+# 6. Round 1 Cross-Model Review Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_r1_local_get_fails_on_drifted_sibling_and_matches_list_cross_order_tx(
+    tmp_path: Path,
+) -> None:
+    # 1. Drifted file passed alongside a valid order fails `get` closed with zero stdout
+    proc_drift = _run_cli(
+        "get",
+        "111-0000001-0000001",
+        "--from",
+        str(FIXTURES_DIR / "order_details_standard.html"),
+        str(FIXTURES_DIR / "layout_drift_unrecognized.html"),
+    )
+    assert proc_drift.returncode == 1
+    assert proc_drift.stdout == b""
+    stderr_drift = proc_drift.stderr.decode("utf-8")
+    assert stderr_drift.startswith("error [")
+    assert "CANARY_DRIFT_SECRET_TOKEN_998877" not in stderr_drift
+
+    # 2. Two transaction captures sharing an explicit transaction source_id where each
+    #    capture references a different order must combine identically in `get` and `list`.
+    tx_dir = tmp_path / "cross_tx"
+    tx_dir.mkdir()
+    shutil.copy2(FIXTURES_DIR / "order_details_shared_a.html", tx_dir / "a_order.html")
+    shutil.copy2(FIXTURES_DIR / "order_details_shared_b.html", tx_dir / "b_order.html")
+    tx_a = tx_dir / "c_tx_a.html"
+    tx_b = tx_dir / "d_tx_b.html"
+    tx_a.write_text(
+        """<!DOCTYPE html><html><head><title>Your Payments - Transactions</title></head><body>
+        <main class="transactions-container"><h1>Related Transactions</h1>
+        <section data-status="pending"><h2>Pending</h2><table class="transactions"><tbody>
+        <tr class="transaction-row" data-transaction-id="TX-SHARED-99">
+          <td class="tx-date">March 11, 2026</td>
+          <td class="tx-tender">Visa ending in 8222</td>
+          <td class="tx-orders">Order #111-0000012-0000001</td>
+          <td class="tx-amount">-$30.00</td>
+        </tr></tbody></table></section></main></body></html>""",
+        encoding="utf-8",
+    )
+    tx_b.write_text(
+        """<!DOCTYPE html><html><head><title>Your Payments - Transactions</title></head><body>
+        <main class="transactions-container"><h1>Related Transactions</h1>
+        <section data-status="completed"><h2>Completed</h2><table class="transactions"><tbody>
+        <tr class="transaction-row" data-transaction-id="TX-SHARED-99">
+          <td class="tx-date">March 11, 2026</td>
+          <td class="tx-tender">Visa ending in 8222</td>
+          <td class="tx-orders">Order #111-0000012-0000002</td>
+          <td class="tx-amount">-$30.00</td>
+        </tr></tbody></table></section></main></body></html>""",
+        encoding="utf-8",
+    )
+    # Give tx_b a newer mtime so completed status supersedes pending
+    os.utime(tx_a, (1_773_200_000, 1_773_200_000))
+    os.utime(tx_b, (1_773_300_000, 1_773_300_000))
+
+    proc_list = _run_cli("list", "--html-dir", str(tx_dir))
+    proc_get = _run_cli("get", "111-0000012-0000001", "--html-dir", str(tx_dir))
+    assert proc_list.returncode == 0
+    assert proc_get.returncode == 0
+    list_charge = next(r for r in _parse_jsonl_bytes(proc_list.stdout) if r["kind"] == "charge")
+    get_charge = next(r for r in _parse_jsonl_bytes(proc_get.stdout) if r["kind"] == "charge")
+    assert get_charge == list_charge
+    assert get_charge["data"]["status"] == "completed"
+    assert sorted(ol["order_id"] for ol in get_charge["data"]["links"]["orders"]) == [
+        "111-0000012-0000001",
+        "111-0000012-0000002",
+    ]
+
+
+def test_r1_xml_prolog_warnings_never_leak_to_stderr(tmp_path: Path) -> None:
+    xml_file = tmp_path / "xml_drift.html"
+    xml_file.write_text('<?xml version="1.0"?><root>CANARY_XML_SECRET_42</root>', encoding="utf-8")
+
+    proc = _run_cli("list", "--from", str(xml_file))
+    assert proc.returncode == 1
+    assert proc.stdout == b""
+    stderr_text = proc.stderr.decode("utf-8")
+    lines = stderr_text.splitlines()
+    assert len(lines) == 1, f"expected single redacted error line, got: {stderr_text!r}"
+    assert lines[0].startswith("error [unrecognized_layout]: ")
+    for forbidden in (
+        "XMLParsedAsHTMLWarning",
+        "BeautifulSoup",
+        "detectors.py",
+        "CANARY_XML_SECRET_42",
+        str(REPO_ROOT),
+    ):
+        assert forbidden not in stderr_text
+
+    # Valid XHTML with XML prolog also emits clean stdout and empty stderr
+    xhtml_file = tmp_path / "valid_xhtml.html"
+    xhtml_file.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        + (FIXTURES_DIR / "order_details_digital.html").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    proc_ok = _run_cli("list", "--from", str(xhtml_file))
+    assert proc_ok.returncode == 0
+    assert proc_ok.stderr == b""
+    assert [r["id"] for r in _parse_jsonl_bytes(proc_ok.stdout)] == ["D01-0000005-0000004"]
+
+
+def test_r1_directories_only_enforced_at_open_time_against_dir_to_file_swap(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(PageSourceError) as cfg_exc:
+        LocalHtmlSource(tmp_path, directories_only="yes")  # type: ignore[arg-type]
+    assert cfg_exc.value.code == "invalid_config"
+
+    target = tmp_path / "mutable_input"
+    target.mkdir()
+    src = LocalHtmlSource(target, directories_only=True, observed_at=OBS_T1)
+
+    # Swap the directory to a regular .html file AFTER LocalHtmlSource construction
+    target.rmdir()
+    shutil.copy2(FIXTURES_DIR / "order_details_standard.html", target)
+
+    with pytest.raises(PageSourceError) as exc_info:
+        src.fetch_pages()
+    assert exc_info.value.code == "not_directory"
+
+
+def test_r1_broken_pipe_and_keyboard_interrupt_hygiene(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # 1. Broken pipe exits 1 with clean empty stderr (no BrokenPipeError / Exception ignored)
+    capture_dir = _populate_full_capture_dir(tmp_path / "captures")
+    proc = subprocess.Popen(
+        _cli_cmd() + ["list", "--html-dir", str(capture_dir)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_clean_env(),
+    )
+    assert proc.stdout is not None
+    # Close downstream read end immediately to trigger BrokenPipeError on write
+    proc.stdout.close()
+    _, err = proc.communicate()
+    assert proc.returncode == 1
+    assert err == b""
+
+    # 2. KeyboardInterrupt exits 130 cleanly without traceback
+    import amazon_orders.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "app", lambda _argv: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(SystemExit) as exit_info:
+        cli_mod.main(["list", "--from", "dummy.html"])
+    assert exit_info.value.code == 130
