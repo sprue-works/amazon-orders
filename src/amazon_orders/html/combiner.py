@@ -324,7 +324,10 @@ def _enrich_lines_from_complementary_views(
     base_view: ParsedOrderView,
 ) -> tuple[OrderLine, ...]:
     """Enrich missing unit_price/extended_price/quantity on `base_lines` from compatible views (e.g. invoice)."""
-    if all(ln.unit_price is not None and ln.quantity is not None for ln in base_lines):
+    if all(
+        ln.unit_price is not None and ln.extended_price is not None and ln.quantity is not None
+        for ln in base_lines
+    ):
         return base_lines
 
     enriched = list(base_lines)
@@ -362,8 +365,10 @@ def _enrich_lines_from_complementary_views(
             if cur.extended_price is not None:
                 kwargs["extended_price"] = cur.extended_price
             elif other_ln.extended_price is not None:
-                kwargs["extended_price"] = other_ln.extended_price
-                changed = True
+                # Only import extended_price when quantities match (never import qty=3 extended price onto qty=1!)
+                if cur.quantity is None or other_ln.quantity is None or cur.quantity == other_ln.quantity:
+                    kwargs["extended_price"] = other_ln.extended_price
+                    changed = True
             if cur.product_ids is not None:
                 kwargs["product_ids"] = cur.product_ids
             elif other_ln.product_ids is not None:
@@ -474,6 +479,7 @@ def _merge_planned_tenders(
     for v in ranked_tender_views[1:]:
         assert v.planned_tenders is not None
         used_merged_indices: set[int] = set()
+        newly_priced_keys: set[tuple[str, str | None, str | None]] = set()
         for t in v.planned_tenders:
             key = (t.type, t.network, t.last4)
             matched_idx: int | None = None
@@ -509,13 +515,13 @@ def _merge_planned_tenders(
                         kwargs,
                         context="Enriched planned tender",
                     )
+                    newly_priced_keys.add(key)
             elif key in priced_keys_from_higher:
                 # An older/lower view has a conflicting deduction amount for a tender key already
                 # authoritatively priced by a newer/higher view -> do NOT append stale duplicate!
                 continue
             else:
-                # Complementary tender absent in higher view (e.g. gift card from order_details
-                # when a card-only printable invoice was newer) -> preserve it!
+                # Complementary tender absent in higher view -> preserve it!
                 new_id = _alloc_id(t.id, t.type)
                 scoped_id_remap[(id(v), t.id)] = new_id
                 kwargs = {"id": new_id, "type": t.type, "amount": t.amount}
@@ -525,6 +531,9 @@ def _merge_planned_tenders(
                     kwargs["last4"] = t.last4
                 merged.append(_build_contract(PlannedTender, kwargs, context="Complementary planned tender"))
                 used_merged_indices.add(len(merged) - 1)
+                if t.amount is not None:
+                    newly_priced_keys.add(key)
+        priced_keys_from_higher.update(newly_priced_keys)
 
     all_priced = all(t.amount is not None for t in merged)
     merged_keys = {(t.type, t.network, t.last4) for t in merged}
@@ -576,10 +585,12 @@ def _merge_order_views(
     # Keep dependent sections (lines + delivery_groups) coherent; NEVER cross-wire positional IDs!
     selected_dgs: tuple[DeliveryGroup, ...] | None = dg_winner.delivery_groups
     dg_cov: CoverageEntry = dg_winner.coverage.delivery_groups or CoverageEntry(state="unknown")
+    dgs_source_view: ParsedOrderView = dg_winner
     if dg_winner is not lines_winner and selected_dgs is not None and len(selected_dgs) > 0:
         remapped = _remap_delivery_groups_to_lines(dg_winner.lines, selected_dgs, selected_lines)
         if remapped is not None:
             selected_dgs = remapped
+            dgs_source_view = dg_winner
         elif (
             dg_winner.lines is not None
             and _COVERAGE_RANK[dg_winner.coverage.lines.state] >= _COVERAGE_RANK[lines_cov.state]
@@ -587,9 +598,11 @@ def _merge_order_views(
             lines_winner = dg_winner
             selected_lines = dg_winner.lines
             lines_cov = dg_winner.coverage.lines
+            dgs_source_view = dg_winner
         else:
             selected_dgs = lines_winner.delivery_groups
             dg_cov = lines_winner.coverage.delivery_groups or CoverageEntry(state="unknown")
+            dgs_source_view = lines_winner
 
     # Enrich unpriced lines on details from compatible richer invoice lines
     if selected_lines is not None:
@@ -625,7 +638,7 @@ def _merge_order_views(
     if selected_totals is not None:
         dg_id_remap = (
             {dg.id: dg.id for dg in selected_dgs}
-            if (totals_winner is dg_winner and selected_dgs is not None)
+            if (totals_winner is dgs_source_view and selected_dgs is not None)
             else _remap_delivery_group_id_map(totals_winner, selected_lines, selected_dgs)
         )
         dropped_group_total = False
@@ -768,6 +781,7 @@ def _merge_order_views(
 @dataclass(frozen=True)
 class _TxObservation:
     page_idx: int
+    page_digest: str
     row: ParsedTransactionRow
     sig_key: tuple[Any, ...]
     order_ids: frozenset[str]
@@ -802,10 +816,15 @@ def _tx_sig_key(row: ParsedTransactionRow) -> tuple[Any, ...]:
     )
 
 
-def _obs_alloc_tuple(row: ParsedTransactionRow) -> tuple[tuple[str, int, str], ...]:
+def _obs_alloc_tuple(row: ParsedTransactionRow) -> tuple[tuple[str, int, str, str], ...]:
     return tuple(
         sorted(
-            (ol.order_id, 1 if ol.amount is not None else 0, _canonical_decimal_str(ol.amount.amount) if ol.amount else "")
+            (
+                ol.order_id,
+                1 if ol.amount is not None else 0,
+                _canonical_decimal_str(ol.amount.amount) if ol.amount else "",
+                format(ol.amount.amount, "f") if ol.amount else "",
+            )
             for ol in row.order_links
         )
     )
@@ -823,12 +842,14 @@ def _obs_canonical_sort_key(obs: _TxObservation) -> tuple[Any, ...]:
         obs.sig_key,
         _obs_alloc_tuple(row),
         row.status,
+        format(row.amount.amount, "f"),
         _parse_utc_sort_key(row.observed_at),
+        obs.page_digest,
     )
 
 
 def _obs_recency_key(obs: _TxObservation) -> tuple[Any, ...]:
-    """Sort key picking newest observation first with deterministic full-content tiebreak."""
+    """Sort key picking newest observation first with deterministic full-content & spelling tiebreak."""
     row = obs.row
     return (
         _parse_utc_sort_key(row.observed_at),
@@ -838,7 +859,10 @@ def _obs_recency_key(obs: _TxObservation) -> tuple[Any, ...]:
         tuple(sorted(obs.order_ids)),
         _obs_alloc_tuple(row),
         obs.sig_key,
+        len(format(row.amount.amount, "f")),
+        format(row.amount.amount, "f"),
         row.status,
+        obs.page_digest,
     )
 
 
@@ -869,10 +893,22 @@ def _combine_transactions(
     """
     observations: list[_TxObservation] = []
     for page_idx, page in enumerate(pages):
+        if not page.transactions:
+            continue
+        page_rows_desc = sorted(
+            f"{r.kind}|{r.source_id or ''}|{r.status}|{r.date.isoformat() if r.date else ''}|"
+            f"{format(r.amount.amount, 'f')}|{r.amount.currency}|"
+            f"{','.join(sorted(ol.order_id for ol in r.order_links))}"
+            for r in page.transactions
+        )
+        page_digest = hashlib.sha256(
+            f"{page.observed_at}|{'||'.join(page_rows_desc)}".encode("utf-8")
+        ).hexdigest()[:16]
         for row in page.transactions:
             observations.append(
                 _TxObservation(
                     page_idx=page_idx,
+                    page_digest=page_digest,
                     row=row,
                     sig_key=_tx_sig_key(row),
                     order_ids=frozenset(ol.order_id for ol in row.order_links),

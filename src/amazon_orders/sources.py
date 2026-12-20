@@ -43,6 +43,7 @@ KNOWN_PAGE_VIEWS: frozenset[str] = frozenset(
 DEFAULT_MAX_HTML_BYTES = 20 * 1024 * 1024  # 20 MiB per HTML page
 DEFAULT_MAX_TOTAL_HTML_BYTES = 100 * 1024 * 1024  # 100 MiB aggregate per fetch
 DEFAULT_MAX_FILES = 5_000
+DEFAULT_MAX_DIR_DEPTH = 64
 _HTML_SUFFIXES: frozenset[str] = frozenset({".html", ".htm"})
 _READ_CHUNK_BYTES = 65_536
 # Strict neutral identifier pattern for source_label (rejects URLs, paths, query strings, spaces)
@@ -435,14 +436,14 @@ def _open_file_fd(
 
 
 def _page_matches_order_ids(doc: PageDocument, order_ids: tuple[str, ...]) -> bool:
-    """Match bounded order IDs against stripped visible HTML and allowlisted order-detail hrefs."""
+    """Match bounded order IDs against stripped visible HTML (excluding sensitive contexts) and allowlisted hrefs."""
     from amazon_orders.html.detectors import parse_safe_soup
-    from amazon_orders.html.parsers import _extract_allowlisted_href_order_ids
+    from amazon_orders.html.parsers import _SENSITIVE_OID_CONTEXT_RE, _extract_allowlisted_href_order_ids
 
     soup = parse_safe_soup(doc.html, source_label=doc.source_label)
     oid_set = set(order_ids)
 
-    visible_text = soup.get_text(" ", strip=True)
+    visible_text = _SENSITIVE_OID_CONTEXT_RE.sub(" ", soup.get_text(" ", strip=True))
     for oid in order_ids:
         pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(oid)}(?![A-Za-z0-9])", re.ASCII)
         if pat.search(visible_text):
@@ -467,7 +468,7 @@ def _page_dates_overlap_window(
     since: _dt.date | None,
     before: _dt.date | None,
 ) -> bool:
-    """Return True if parsed orders/transactions in `doc` contain a date within [since, before]."""
+    """Return True if parsed orders/transactions in `doc` contain a date within [since, before] (or are undated)."""
     if since is None and before is None:
         return True
     from amazon_orders.html.parsers import parse_page
@@ -483,7 +484,8 @@ def _page_dates_overlap_window(
         if tx.date is not None:
             dates.append(tx.date)
     if not dates:
-        return False
+        # Preserve undated captures rather than silently dropping them when a date window is active
+        return True
     for d in dates:
         if since is not None and d < since:
             continue
@@ -528,6 +530,7 @@ class LocalHtmlSource:
         max_file_bytes: int = DEFAULT_MAX_HTML_BYTES,
         max_total_bytes: int = DEFAULT_MAX_TOTAL_HTML_BYTES,
         max_files: int = DEFAULT_MAX_FILES,
+        max_depth: int = DEFAULT_MAX_DIR_DEPTH,
     ) -> None:
         if isinstance(paths, (Path, str)):
             raw_paths: list[Path | str] = [paths]
@@ -576,6 +579,7 @@ class LocalHtmlSource:
             ("max_file_bytes", max_file_bytes),
             ("max_total_bytes", max_total_bytes),
             ("max_files", max_files),
+            ("max_depth", max_depth),
         ):
             if isinstance(cfg_val, bool) or not isinstance(cfg_val, int) or cfg_val < 1:
                 raise PageSourceError(
@@ -599,6 +603,7 @@ class LocalHtmlSource:
         self._max_file_bytes: int = max_file_bytes
         self._max_total_bytes: int = max_total_bytes
         self._max_files: int = max_files
+        self._max_depth: int = max_depth
 
     def __repr__(self) -> str:
         return (
@@ -640,6 +645,7 @@ class LocalHtmlSource:
                 seen_inodes=seen_inodes,
                 staged=staged,
                 remaining_bytes=remaining_bytes,
+                depth=0,
             )
         finally:
             try:
@@ -656,7 +662,14 @@ class LocalHtmlSource:
         seen_inodes: set[tuple[int, int]],
         staged: list[tuple[bytes, os.stat_result]],
         remaining_bytes: list[int],
+        depth: int,
     ) -> None:
+        if depth > self._max_depth:
+            raise PageSourceError(
+                "max_depth_exceeded",
+                f"Directory recursion depth exceeds maximum supported limit of {self._max_depth} ({input_label}).",
+                source_label=input_label,
+            ) from None
         # os.scandir(dir_fd) duplicates internally and leaves dir_fd owned by the caller (no os.dup leak!)
         try:
             with os.scandir(dir_fd) as scan_iter:
@@ -708,6 +721,7 @@ class LocalHtmlSource:
                             seen_inodes=seen_inodes,
                             staged=staged,
                             remaining_bytes=remaining_bytes,
+                            depth=depth + 1,
                         )
                 finally:
                     try:
@@ -886,6 +900,7 @@ class LocalHtmlSource:
 
 
 __all__ = [
+    "DEFAULT_MAX_DIR_DEPTH",
     "DEFAULT_MAX_FILES",
     "DEFAULT_MAX_HTML_BYTES",
     "DEFAULT_MAX_TOTAL_HTML_BYTES",
