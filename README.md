@@ -2,6 +2,64 @@
 
 Stateless, retailer-neutral order history snapshot producer and public `v1` JSON Lines data contract for independently replaceable consumers such as `orders-ynab`.
 
+## Stateless CLI (`amazon-orders`)
+
+Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/) (zero Node/npm dependencies, zero local database or persistent state).
+
+### Development Usage (`uv run`)
+
+```sh
+# Emit all current order, charge, and refund snapshots from saved HTML files
+uv run --frozen amazon-orders list \
+  --from tests/fixtures/html/order_details_shared_a.html \
+         tests/fixtures/html/order_details_shared_b.html \
+         tests/fixtures/html/related_transactions_shared_charge.html
+
+# Filter orders by placement date in half-open [since, before) (inclusive start, exclusive end)
+uv run --frozen amazon-orders list \
+  --since 2026-02-01 \
+  --before 2026-03-01 \
+  --html-dir /path/to/saved-html
+
+# Retrieve one order snapshot plus all connected charge and refund snapshots
+uv run --frozen amazon-orders get 111-0000001-0000001 \
+  --from tests/fixtures/html/order_details_standard.html \
+         tests/fixtures/html/related_transactions_multi_group.html
+
+# Or point AMAZON_ORDERS_HTML_DIR at a local directory when --from / --html-dir are omitted
+AMAZON_ORDERS_HTML_DIR=/path/to/saved-html uv run --frozen amazon-orders list
+```
+
+### Installed Tool Usage (`uv tool install`) & Unix Pipeline Validation
+
+```sh
+uv tool install .
+amazon-orders list --html-dir /path/to/saved-html \
+  | amazon-orders-validate --stream - --expect-source amazon
+```
+
+### CLI Hygiene & Exit Codes
+
+- **Streams:** Validated UTF-8 LF-terminated v1 JSON Lines are written exclusively to `stdout`; strictly redacted diagnostics are written exclusively to `stderr` (never echoing raw HTML, filesystem paths, raw user tokens, or Python tracebacks).
+- **Upfront validation:** Invalid RFC 3339 calendar dates, reversed/empty ranges (`--since >= --before`), missing input sources, unreadable paths, and layout drift fail before writing any bytes to `stdout`.
+- **Exit codes:**
+  - `0` — success
+  - `1` — runtime, source I/O, HTML parse/layout drift, or order-not-found error
+  - `2` — CLI usage or argument validation error
+
+### Pluggable `PageFetcher` Interface (for Future Live Fetching `#21`)
+
+All querying, date-range filtering, transaction linking, and contract validation live in [`src/amazon_orders/query.py`](src/amazon_orders/query.py) (independent of Cyclopts) over the [`PageFetcher`](src/amazon_orders/sources.py) protocol (`fetch_pages`, `fetch_order_pages`, `fetch_list_pages`). Today the CLI wires offline local HTML files and directories through `LocalHtmlSource`; a future live browser fetcher (`BrowserPageFetcher`, `#21`) implements `PageFetcher` and plugs straight into `get_order_snapshots` and `list_snapshots` with no changes to parsing, combining, or filtering logic:
+
+```python
+from amazon_orders.query import get_order_snapshots, list_snapshots
+from amazon_orders.sources import LocalHtmlSource
+
+source = LocalHtmlSource("/path/to/saved-html")
+records = list_snapshots(source, since="2026-01-01", before="2026-02-01")
+one_order = get_order_snapshots(source, "111-0000001-0000001")
+```
+
 ## Local Offline Validation
 
 Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/). Once dependencies are synced (`uv sync`), all schema compilation, contract validation, Pydantic model round-trips, and tests run completely offline with synthetic data and no account or network access:
@@ -93,9 +151,15 @@ result = sanitize_files(
 - [`docs/contract-v1.md`](docs/contract-v1.md) — Normative v1 stateless snapshot contract specification, compatibility rules, and semantic checks beyond JSON Schema.
 - [`docs/fixtures-v1.md`](docs/fixtures-v1.md) — Offline synthetic snapshot fixture suite layout, evidence classification, and per-case assertions.
 - [`src/amazon_orders/contract/`](src/amazon_orders/contract/) — Reusable Python contract library (`models.py`, `validator.py`, `currencies.py`) and Cyclopts offline validation CLI (`cli.py`).
+- [`src/amazon_orders/sources.py`](src/amazon_orders/sources.py) — Pluggable `PageFetcher` protocol, `PageDocument`, and offline `LocalHtmlSource`.
+- [`src/amazon_orders/html/`](src/amazon_orders/html/) — Stateless offline Amazon HTML view detectors, parsers, and single-invocation view combiner (`combiner.py`, `parsers.py`, `detectors.py`, `errors.py`, `types.py`).
+- [`src/amazon_orders/query.py`](src/amazon_orders/query.py) — Pure Python stateless snapshot query layer (`get_order_snapshots`, `list_snapshots`) over any `PageFetcher`.
+- [`src/amazon_orders/cli.py`](src/amazon_orders/cli.py) — Stateless Cyclopts `amazon-orders` CLI (`get`, `list`).
 - [`src/amazon_orders/fixtures/`](src/amazon_orders/fixtures/) — Reusable Python loader and offline validator for the synthetic snapshot fixture suite (`suite.py`).
 - [`src/amazon_orders/sanitize/`](src/amazon_orders/sanitize/) — Reusable offline HTML sanitizer and fail-closed audit library (`sanitizer.py`) and Cyclopts CLI wrapper (`cli.py`).
 - [`tests/test_contract.py`](tests/test_contract.py) — Executable pytest suite covering schema compilation, Pydantic model round-trips, wire framing, semantic checks, snapshot-set validation, and CLI behavior (including stdin `-`).
 - [`tests/test_fixtures.py`](tests/test_fixtures.py) — Executable pytest suite validating all positive snapshot cases, negative vectors, CLI checks, and privacy canary redaction.
 - [`tests/test_sanitize.py`](tests/test_sanitize.py) — Executable offline pytest suite covering HTML DOM preservation, multi-file deterministic pseudonymization, planted privacy canary redaction, fail-closed auditing, non-in-place path safety, and subprocess CLI behavior.
+- [`tests/test_html.py`](tests/test_html.py) — Executable offline pytest suite covering `PageFetcher`/`LocalHtmlSource`, HTML view detection/parsing, multi-view combining, transaction deduplication, layout drift, and privacy canary redaction.
+- [`tests/test_cli.py`](tests/test_cli.py) — Executable unit and subprocess pytest suite covering `query.py`, `amazon-orders get`/`list`, `[since, before)` boundary semantics, shared-payment deduplication, Unix piping into `amazon-orders-validate`, exit codes `0`/`1`/`2`, and privacy canary redaction on `stderr`.
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Minimal GitHub Actions CI running `uv run --frozen pytest` on pull requests and pushes to `main`.
