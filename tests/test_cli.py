@@ -1276,11 +1276,25 @@ def test_r1_directories_only_enforced_at_open_time_against_dir_to_file_swap(
 
     # 2. Simulate the exact lstat -> os.open race window: lstat reports a directory,
     #    then kernel O_DIRECTORY open encounters the regular file and fails with ENOTDIR.
+    import amazon_orders.sources as sources_mod
+
     dir_stat = os.lstat(tmp_path)
-    monkeypatch.setattr("amazon_orders.sources._lstat_safe", lambda _p, *, source_label: dir_stat)
+    monkeypatch.setattr(sources_mod, "_lstat_safe", lambda _p, *, source_label: dir_stat)
+    open_dir_raised: list[str] = []
+    real_open_dir_fd = sources_mod._open_dir_fd
+
+    def _spy_open_dir_fd(*args: Any, **kwargs: Any) -> int:
+        try:
+            return real_open_dir_fd(*args, **kwargs)
+        except PageSourceError as exc:
+            open_dir_raised.append(exc.code)
+            raise
+
+    monkeypatch.setattr(sources_mod, "_open_dir_fd", _spy_open_dir_fd)
     with pytest.raises(PageSourceError) as race_exc:
         src.fetch_pages()
     assert race_exc.value.code == "not_directory"
+    assert open_dir_raised == ["not_directory"]
 
 
 def test_r2_nonblocking_stdout_and_short_writes_handled_cleanly(
@@ -1316,7 +1330,7 @@ def test_r2_nonblocking_stdout_and_short_writes_handled_cleanly(
     # 2. Full non-blocking stdout pipe fails cleanly with exit 1 (both buffered & unbuffered),
     #    never silently exiting 0 or failing with exit 120 on interpreter shutdown.
     if hasattr(os, "set_blocking"):
-        for extra_env in ({"PYTHONUNBUFFERED": "1"}, {}):
+        for buffered in (False, True):
             r_fd, w_fd = os.pipe()
             try:
                 os.set_blocking(w_fd, False)
@@ -1328,6 +1342,12 @@ def test_r2_nonblocking_stdout_and_short_writes_handled_cleanly(
                     except BlockingIOError:
                         break
 
+                run_env = _clean_env()
+                if buffered:
+                    run_env.pop("PYTHONUNBUFFERED", None)
+                else:
+                    run_env["PYTHONUNBUFFERED"] = "1"
+
                 proc = subprocess.run(
                     _cli_cmd()
                     + [
@@ -1338,10 +1358,10 @@ def test_r2_nonblocking_stdout_and_short_writes_handled_cleanly(
                     stdin=subprocess.DEVNULL,
                     stdout=w_fd,
                     stderr=subprocess.PIPE,
-                    env=_clean_env(extra_env),
+                    env=run_env,
                     check=False,
                 )
-                assert proc.returncode == 1, f"env={extra_env} rc={proc.returncode} err={proc.stderr!r}"
+                assert proc.returncode == 1, f"buffered={buffered} rc={proc.returncode} err={proc.stderr!r}"
                 stderr_text = proc.stderr.decode("utf-8")
                 assert stderr_text == "error [io_error]: Unable to write complete output to stdout.\n"
             finally:
@@ -1369,10 +1389,52 @@ def test_r1_broken_pipe_and_keyboard_interrupt_hygiene(
     assert proc.returncode == 1
     assert err == b""
 
-    # 2. KeyboardInterrupt exits 130 cleanly without traceback
+    # 2. KeyboardInterrupt redirects stdout to /dev/null and exits 130 cleanly without traceback
     import amazon_orders.cli as cli_mod
 
+    redirected: list[bool] = []
+    monkeypatch.setattr(cli_mod, "_redirect_stdout_to_devnull", lambda: redirected.append(True))
     monkeypatch.setattr(cli_mod, "app", lambda _argv: (_ for _ in ()).throw(KeyboardInterrupt()))
     with pytest.raises(SystemExit) as exit_info:
         cli_mod.main(["list", "--from", "dummy.html"])
     assert exit_info.value.code == 130
+    assert redirected == [True]
+
+    # 3. Subprocess SIGINT while stdout is blocked on a full pipe exits 130 (not 120) with empty stderr
+    import signal
+    import time
+
+    r_fd, w_fd = os.pipe()
+    try:
+        os.set_blocking(w_fd, False)
+        while True:
+            try:
+                os.write(w_fd, b"x" * 4096)
+            except BlockingIOError:
+                break
+        os.set_blocking(w_fd, True)
+
+        run_env = _clean_env()
+        run_env.pop("PYTHONUNBUFFERED", None)
+        proc_sig = subprocess.Popen(
+            _cli_cmd() + ["list", "--html-dir", str(capture_dir)],
+            stdin=subprocess.DEVNULL,
+            stdout=w_fd,
+            stderr=subprocess.PIPE,
+            env=run_env,
+        )
+        os.close(w_fd)
+        w_fd = -1
+        # Wait briefly for child to block writing to the full pipe, then send SIGINT and close reader
+        time.sleep(0.4)
+        proc_sig.send_signal(signal.SIGINT)
+        os.close(r_fd)
+        r_fd = -1
+        _, sig_err = proc_sig.communicate(timeout=5)
+        assert proc_sig.returncode == 130, f"rc={proc_sig.returncode} err={sig_err!r}"
+        assert sig_err == b""
+    finally:
+        if r_fd >= 0:
+            os.close(r_fd)
+        if w_fd >= 0:
+            os.close(w_fd)
