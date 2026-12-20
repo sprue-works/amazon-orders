@@ -47,6 +47,15 @@ _HTML_SUFFIXES: frozenset[str] = frozenset({".html", ".htm"})
 _READ_CHUNK_BYTES = 65_536
 # Strict neutral identifier pattern for source_label (rejects URLs, paths, query strings, spaces)
 _SAFE_SOURCE_LABEL_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z", re.ASCII)
+_FORBIDDEN_LABEL_WORDS: tuple[str, ...] = (
+    "session",
+    "token",
+    "cookie",
+    "secret",
+    "password",
+    "auth",
+    "csrf",
+)
 
 
 class PageSourceError(Exception):
@@ -179,6 +188,12 @@ def _validate_source_label(label: str) -> str:
             "source_label must be a neutral identifier matching ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$ "
             "(no paths, URLs, query parameters, or whitespace).",
         ) from None
+    low = label.lower()
+    if any(word in low for word in _FORBIDDEN_LABEL_WORDS):
+        raise PageSourceError(
+            "invalid_document",
+            "source_label must be a neutral identifier without session or credential markers.",
+        ) from None
     return label
 
 
@@ -214,7 +229,6 @@ class PageDocument:
         return (
             f"PageDocument(observed_at={self.observed_at!r}, "
             f"view_hint={self.view_hint!r}, "
-            f"source_label={self.source_label!r}, "
             f"html_length={len(self.html)})"
         )
 
@@ -421,31 +435,30 @@ def _open_file_fd(
 
 
 def _page_matches_order_ids(doc: PageDocument, order_ids: tuple[str, ...]) -> bool:
-    """Match bounded order IDs against stripped visible HTML (ignoring scripts/styles/comments)."""
+    """Match bounded order IDs against stripped visible HTML and allowlisted order-detail hrefs."""
     from amazon_orders.html.detectors import parse_safe_soup
-    from amazon_orders.html.errors import HtmlParseError
+    from amazon_orders.html.parsers import _extract_allowlisted_href_order_ids
 
-    try:
-        soup = parse_safe_soup(doc.html, source_label=doc.source_label)
-    except HtmlParseError:
-        return False
+    soup = parse_safe_soup(doc.html, source_label=doc.source_label)
+    oid_set = set(order_ids)
 
     visible_text = soup.get_text(" ", strip=True)
     for oid in order_ids:
         pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(oid)}(?![A-Za-z0-9])", re.ASCII)
         if pat.search(visible_text):
             return True
-    # Also check explicit data-order-id / data-order-scope attributes on remaining non-private elements
     for tag in soup.find_all(attrs={"data-order-id": True}):
-        val = str(tag.get("data-order-id", ""))
-        for oid in order_ids:
-            if val.strip() == oid:
-                return True
+        val = str(tag.get("data-order-id", "")).strip()
+        if val in oid_set:
+            return True
     for tag in soup.find_all(attrs={"data-order-scope": True}):
-        val = str(tag.get("data-order-scope", ""))
-        for oid in order_ids:
-            if val.strip() == oid:
-                return True
+        val = str(tag.get("data-order-scope", "")).strip()
+        if val in oid_set:
+            return True
+    for a in soup.find_all("a", href=True):
+        href_oids = _extract_allowlisted_href_order_ids(a)
+        if any(h_oid in oid_set for h_oid in href_oids):
+            return True
     return False
 
 
@@ -457,13 +470,10 @@ def _page_dates_overlap_window(
     """Return True if parsed orders/transactions in `doc` contain a date within [since, before]."""
     if since is None and before is None:
         return True
-    from amazon_orders.html.errors import HtmlParseError
     from amazon_orders.html.parsers import parse_page
 
-    try:
-        parsed = parse_page(doc)
-    except HtmlParseError:
-        return False
+    # Let HtmlParseError propagate so malformed/drifted captures fail visibly even under date filters
+    parsed = parse_page(doc)
 
     dates: list[_dt.date] = []
     for order in parsed.orders:
@@ -488,12 +498,9 @@ def _is_list_view_doc(doc: PageDocument) -> bool:
     if doc.view_hint is not None:
         return doc.view_hint in {"order_history", "related_transactions"}
     from amazon_orders.html.detectors import detect_view
-    from amazon_orders.html.errors import HtmlParseError
 
-    try:
-        view = detect_view(doc.html, source_label=doc.source_label)
-    except HtmlParseError:
-        return False
+    # Let HtmlParseError propagate so unrecognized/drifted markup fails visibly
+    view = detect_view(doc.html, source_label=doc.source_label)
     return view in {"order_history", "related_transactions"}
 
 
@@ -650,27 +657,14 @@ class LocalHtmlSource:
         staged: list[tuple[bytes, os.stat_result]],
         remaining_bytes: list[int],
     ) -> None:
-        # Duplicate fd for os.scandir(fd) because scandir takes ownership/closes the passed fd on exit
+        # os.scandir(dir_fd) duplicates internally and leaves dir_fd owned by the caller (no os.dup leak!)
         try:
-            scan_fd = os.dup(dir_fd)
-        except OSError:
-            raise PageSourceError(
-                "read_failed",
-                f"Unable to list input directory ({input_label}).",
-                source_label=input_label,
-            ) from None
-
-        try:
-            with os.scandir(scan_fd) as scan_iter:
+            with os.scandir(dir_fd) as scan_iter:
                 entry_names = sorted(
                     ((e.name, e.is_symlink()) for e in scan_iter),
                     key=lambda pair: pair[0],
                 )
         except OSError:
-            try:
-                os.close(scan_fd)
-            except OSError:
-                pass
             raise PageSourceError(
                 "read_failed",
                 f"Unable to list input directory ({input_label}).",

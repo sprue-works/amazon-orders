@@ -8,7 +8,7 @@ import datetime as _dt
 from decimal import Decimal
 import hashlib
 import re
-from typing import Any
+from typing import Any, TypeVar
 
 from pydantic import ValidationError
 
@@ -42,6 +42,8 @@ from .errors import HtmlParseError
 from .parsers import parse_page
 from .types import ParsedOrderView, ParsedPage, ParsedTransactionRow
 
+_TModel = TypeVar("_TModel")
+
 _VIEW_PRECEDENCE: dict[PageView, int] = {
     "order_details": 3,
     "digital_order_details": 3,
@@ -72,6 +74,17 @@ def _get_validator() -> ContractValidator:
     return _VALIDATOR
 
 
+def _build_contract(model_cls: type[_TModel], payload: Any, *, context: str) -> _TModel:
+    """Validate and build a contract model inside the redacted HtmlParseError boundary."""
+    try:
+        return model_cls.model_validate(payload)  # type: ignore[attr-defined]
+    except ValidationError as exc:
+        raise HtmlParseError(
+            "contract_validation_failed",
+            f"{context} failed contract validation: {format_model_validation_error(exc)}",
+        ) from None
+
+
 def _parse_utc_sort_key(ts: str) -> tuple[int, int, int, int, int, int, Decimal, str]:
     """Exact chronological sort key for RFC 3339 UTC timestamps (leap-second and arbitrary-fraction safe)."""
     m = _UTC_TS_RE.fullmatch(ts)
@@ -96,18 +109,19 @@ def _max_timestamp(timestamps: Iterable[str]) -> str:
 
 
 def _canonical_decimal_str(dec: Decimal) -> str:
-    """Return a numerically canonical string (e.g. 10 and 10.00 -> '10') without scientific notation."""
+    """Context-independent numerically canonical string (e.g. -10.00 -> '-10', -0.00 -> '0')."""
     if dec == 0:
         return "0"
-    norm = dec.normalize()
-    rendered = format(norm, "f")
+    rendered = format(dec, "f")
     if "." in rendered:
         rendered = rendered.rstrip("0").rstrip(".")
+    if rendered in {"-0", ""}:
+        return "0"
     return rendered
 
 
 def _order_view_tiebreak_key(view: ParsedOrderView) -> tuple[int, int, int, int, int, int, str]:
-    """Deterministic, input-order-independent richness & content digest tiebreaker."""
+    """Deterministic, input-order-independent richness & full content digest tiebreaker."""
     line_count = len(view.lines) if view.lines is not None else -1
     priced_lines = (
         sum(1 for ln in view.lines if ln.unit_price is not None or ln.extended_price is not None)
@@ -118,8 +132,8 @@ def _order_view_tiebreak_key(view: ParsedOrderView) -> tuple[int, int, int, int,
     adj_count = len(view.adjustments) if view.adjustments is not None else -1
     tender_count = len(view.planned_tenders) if view.planned_tenders is not None else -1
     total_count = len(view.totals) if view.totals is not None else -1
-    # Canonical content digest for deterministic tiebreak when richness counts are equal
-    parts = [
+
+    parts: list[str] = [
         view.order_id,
         view.view,
         view.placed.isoformat() if view.placed else "",
@@ -136,12 +150,34 @@ def _order_view_tiebreak_key(view: ParsedOrderView) -> tuple[int, int, int, int,
         for ln in view.lines:
             pids = ",".join(f"{p.namespace}:{p.value}" for p in (ln.product_ids or ()))
             parts.append(
-                f"{ln.title or ''}|{ln.quantity}|{ln.cancelled_quantity}|"
-                f"{ln.unit_price.amount if ln.unit_price else ''}|{pids}"
+                f"L:{ln.title or ''}|{ln.quantity}|{ln.cancelled_quantity}|"
+                f"{format(ln.unit_price.amount, 'f') if ln.unit_price else ''}|"
+                f"{format(ln.extended_price.amount, 'f') if ln.extended_price else ''}|{pids}"
+            )
+    if view.delivery_groups:
+        for dg in view.delivery_groups:
+            dgls = ",".join(f"{gl.line_id}:{gl.quantity}" for gl in (dg.lines or ()))
+            parts.append(f"DG:{dg.id}|{dg.status}|{dgls}")
+    if view.adjustments:
+        for adj in view.adjustments:
+            parts.append(
+                f"A:{adj.type}|{format(adj.amount.amount, 'f')}|{adj.amount.currency}|"
+                f"{adj.line_id or ''}|{adj.delivery_group_id or ''}"
+            )
+    if view.planned_tenders:
+        for pt in view.planned_tenders:
+            parts.append(
+                f"PT:{pt.type}|{pt.network or ''}|{pt.last4 or ''}|"
+                f"{format(pt.amount.amount, 'f') if pt.amount else ''}|"
+                f"{pt.amount.currency if pt.amount else ''}"
             )
     if view.totals:
         for tot in view.totals:
-            parts.append(f"{tot.label}|{tot.value.amount}|{tot.value.currency}|{tot.basis}")
+            atids = ",".join(tot.applied_tender_ids or ())
+            parts.append(
+                f"T:{tot.label}|{format(tot.value.amount, 'f')}|{tot.value.currency}|"
+                f"{tot.scope}|{tot.delivery_group_id or ''}|{tot.basis}|{atids}"
+            )
     digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
     return (line_count, priced_lines, dg_count, adj_count, tender_count, total_count, digest)
 
@@ -168,20 +204,18 @@ def _pick_best_view_for_section(
     )
 
 
-def _remap_delivery_groups_to_lines(
+def _build_injective_line_map(
     src_lines: tuple[OrderLine, ...] | None,
-    src_dgs: tuple[DeliveryGroup, ...],
     dst_lines: tuple[OrderLine, ...] | None,
-) -> tuple[DeliveryGroup, ...] | None:
-    """Unambiguously remap delivery-group line IDs from `src_lines` onto `dst_lines`, or return None."""
-    if not src_dgs:
-        return ()
-    if src_lines is None or dst_lines is None:
-        return None
+) -> dict[str, str]:
+    """Build a strictly injective 1-to-1 line_id mapping (`src_id -> dst_id`).
 
-    src_by_id = {ln.id: ln for ln in src_lines}
+    When explicit ASINs exist on a line, ONLY ASIN matching is allowed (never falls back to
+    title when explicit ASINs conflict!). Duplicate ASINs/titles are never matched ambiguously.
+    """
+    if not src_lines or not dst_lines:
+        return {}
 
-    # Build unambiguous identity keys (exact ASIN tuple first, else exact normalized title)
     def _asin_key(ln: OrderLine) -> tuple[str, ...] | None:
         if not ln.product_ids:
             return None
@@ -191,16 +225,6 @@ def _remap_delivery_groups_to_lines(
         if not ln.title:
             return None
         return ln.title.strip().casefold()
-
-    dst_by_asin: dict[tuple[str, ...], list[str]] = {}
-    dst_by_title: dict[str, list[str]] = {}
-    for ln in dst_lines:
-        ak = _asin_key(ln)
-        if ak is not None:
-            dst_by_asin.setdefault(ak, []).append(ln.id)
-        tk = _title_key(ln)
-        if tk is not None:
-            dst_by_title.setdefault(tk, []).append(ln.id)
 
     src_asin_counts: dict[tuple[str, ...], int] = {}
     src_title_counts: dict[str, int] = {}
@@ -212,16 +236,59 @@ def _remap_delivery_groups_to_lines(
         if tk is not None:
             src_title_counts[tk] = src_title_counts.get(tk, 0) + 1
 
+    dst_by_asin: dict[tuple[str, ...], list[str]] = {}
+    dst_by_title: dict[str, list[str]] = {}
+    dst_has_asin: dict[str, bool] = {}
+    for ln in dst_lines:
+        ak = _asin_key(ln)
+        dst_has_asin[ln.id] = ak is not None
+        if ak is not None:
+            dst_by_asin.setdefault(ak, []).append(ln.id)
+        tk = _title_key(ln)
+        if tk is not None:
+            dst_by_title.setdefault(tk, []).append(ln.id)
+
     id_map: dict[str, str] = {}
-    for src_id, src_ln in src_by_id.items():
+    used_dst: set[str] = set()
+
+    # Pass 1: Match lines with explicit ASINs strictly by unique ASIN
+    for src_ln in src_lines:
         ak = _asin_key(src_ln)
-        if ak is not None and src_asin_counts.get(ak) == 1 and len(dst_by_asin.get(ak, ())) == 1:
-            id_map[src_id] = dst_by_asin[ak][0]
+        if ak is None:
+            continue
+        if src_asin_counts.get(ak) == 1 and len(dst_by_asin.get(ak, ())) == 1:
+            target = dst_by_asin[ak][0]
+            if target not in used_dst:
+                id_map[src_ln.id] = target
+                used_dst.add(target)
+
+    # Pass 2: Match lines WITHOUT explicit ASINs by unique title (only to unmatched dst lines)
+    for src_ln in src_lines:
+        if src_ln.id in id_map or _asin_key(src_ln) is not None:
             continue
         tk = _title_key(src_ln)
-        if tk is not None and src_title_counts.get(tk) == 1 and len(dst_by_title.get(tk, ())) == 1:
-            id_map[src_id] = dst_by_title[tk][0]
+        if tk is None:
             continue
+        if src_title_counts.get(tk) == 1 and len(dst_by_title.get(tk, ())) == 1:
+            target = dst_by_title[tk][0]
+            if target not in used_dst:
+                id_map[src_ln.id] = target
+                used_dst.add(target)
+
+    return id_map
+
+
+def _remap_delivery_groups_to_lines(
+    src_lines: tuple[OrderLine, ...] | None,
+    src_dgs: tuple[DeliveryGroup, ...],
+    dst_lines: tuple[OrderLine, ...] | None,
+) -> tuple[DeliveryGroup, ...] | None:
+    """Unambiguously and injectively remap delivery-group line IDs onto `dst_lines`, or return None."""
+    if not src_dgs:
+        return ()
+    id_map = _build_injective_line_map(src_lines, dst_lines)
+    if not id_map:
+        return None
 
     remapped_groups: list[DeliveryGroup] = []
     for dg in src_dgs:
@@ -232,29 +299,147 @@ def _remap_delivery_groups_to_lines(
         for gl in dg.lines:
             target_id = id_map.get(gl.line_id)
             if target_id is None:
-                return None  # Ambiguous or unmappable line reference -> fail safe (do NOT cross-wire!)
-            new_dg_lines.append(DeliveryGroupLine(line_id=target_id, quantity=gl.quantity))
+                return None
+            new_dg_lines.append(
+                _build_contract(
+                    DeliveryGroupLine,
+                    {"line_id": target_id, "quantity": gl.quantity},
+                    context="Remapped delivery group line",
+                )
+            )
         remapped_groups.append(
-            DeliveryGroup(id=dg.id, status=dg.status, lines=tuple(new_dg_lines))
+            _build_contract(
+                DeliveryGroup,
+                {"id": dg.id, "status": dg.status, "lines": tuple(new_dg_lines)},
+                context="Remapped delivery group",
+            )
         )
     return tuple(remapped_groups)
+
+
+def _enrich_lines_from_complementary_views(
+    base_lines: tuple[OrderLine, ...],
+    ordered_views: list[ParsedOrderView],
+    *,
+    base_view: ParsedOrderView,
+) -> tuple[OrderLine, ...]:
+    """Enrich missing unit_price/extended_price/quantity on `base_lines` from compatible views (e.g. invoice)."""
+    if all(ln.unit_price is not None and ln.quantity is not None for ln in base_lines):
+        return base_lines
+
+    enriched = list(base_lines)
+    idx_by_id = {ln.id: idx for idx, ln in enumerate(enriched)}
+
+    for other in ordered_views:
+        if other is base_view or not other.lines:
+            continue
+        other_to_base = _build_injective_line_map(other.lines, base_lines)
+        for other_ln in other.lines:
+            dst_id = other_to_base.get(other_ln.id)
+            if dst_id is None:
+                continue
+            dst_idx = idx_by_id[dst_id]
+            cur = enriched[dst_idx]
+            changed = False
+            kwargs: dict[str, Any] = {
+                "id": cur.id,
+                "title": cur.title or other_ln.title,
+                "quantity": cur.quantity if cur.quantity is not None else other_ln.quantity,
+            }
+            if kwargs["title"] != cur.title or kwargs["quantity"] != cur.quantity:
+                changed = True
+            if cur.cancelled_quantity is not None:
+                kwargs["cancelled_quantity"] = cur.cancelled_quantity
+            elif other_ln.cancelled_quantity is not None:
+                if kwargs["quantity"] is None or other_ln.cancelled_quantity <= kwargs["quantity"]:
+                    kwargs["cancelled_quantity"] = other_ln.cancelled_quantity
+                    changed = True
+            if cur.unit_price is not None:
+                kwargs["unit_price"] = cur.unit_price
+            elif other_ln.unit_price is not None:
+                kwargs["unit_price"] = other_ln.unit_price
+                changed = True
+            if cur.extended_price is not None:
+                kwargs["extended_price"] = cur.extended_price
+            elif other_ln.extended_price is not None:
+                kwargs["extended_price"] = other_ln.extended_price
+                changed = True
+            if cur.product_ids is not None:
+                kwargs["product_ids"] = cur.product_ids
+            elif other_ln.product_ids is not None:
+                kwargs["product_ids"] = other_ln.product_ids
+                changed = True
+            if changed:
+                enriched[dst_idx] = _build_contract(OrderLine, kwargs, context="Enriched order line")
+    return tuple(enriched)
+
+
+def _remap_delivery_group_id_map(
+    src_view: ParsedOrderView,
+    dst_lines: tuple[OrderLine, ...] | None,
+    dst_dgs: tuple[DeliveryGroup, ...] | None,
+) -> dict[str, str]:
+    """Map `src_view`'s delivery_group IDs to `dst_dgs` IDs strictly by matched line-membership sets."""
+    if not src_view.delivery_groups or not dst_dgs:
+        return {}
+    line_map = _build_injective_line_map(src_view.lines, dst_lines)
+
+    dst_by_lineset: dict[frozenset[str], list[str]] = {}
+    for dg in dst_dgs:
+        if dg.lines:
+            lset = frozenset(gl.line_id for gl in dg.lines)
+            dst_by_lineset.setdefault(lset, []).append(dg.id)
+
+    dg_map: dict[str, str] = {}
+    used_dst: set[str] = set()
+    for src_dg in src_view.delivery_groups:
+        if not src_dg.lines:
+            continue
+        mapped_lids = [line_map.get(gl.line_id) for gl in src_dg.lines]
+        if any(lid is None for lid in mapped_lids):
+            continue
+        lset = frozenset(lid for lid in mapped_lids if lid is not None)
+        candidates = dst_by_lineset.get(lset, ())
+        if len(candidates) == 1 and candidates[0] not in used_dst:
+            dg_map[src_dg.id] = candidates[0]
+            used_dst.add(candidates[0])
+    return dg_map
 
 
 def _merge_planned_tenders(
     order_id: str,
     ordered_views: list[ParsedOrderView],
-) -> tuple[tuple[PlannedTender, ...] | None, CoverageEntry, dict[str, str]]:
-    """Merge planned tenders across views without erasing gift cards/rewards when an invoice adds card amount.
+) -> tuple[tuple[PlannedTender, ...] | None, CoverageEntry, dict[tuple[int, str], str]]:
+    """Merge planned tenders across views preserving same-view multiplicity and per-view ID provenance.
 
-    Returns (merged_tenders, coverage_entry, old_id_to_new_id_map_for_totals).
+    - Within the primary tender view, identical-type/value deductions (e.g. two -$10 gift cards)
+      stay distinct.
+    - Across views, matching is strictly 1-to-1 per tender key `(type, network, last4)`.
+    - If a secondary view carries a DIFFERENT amount for a funding type already present with a
+      concrete amount in a higher-precedence / newer view, the authoritative view's amount wins
+      rather than duplicating both old and new deductions.
+    - Returns `(merged_tenders, coverage_entry, {(id(view), old_tid): new_tid})`.
     """
     views_with_tenders = [v for v in ordered_views if v.planned_tenders is not None]
     if not views_with_tenders:
         return None, CoverageEntry(state="unknown"), {}
 
+    # Order tender views by (observed_at desc, view_precedence desc, richness desc) so newer
+    # changed deductions supersede older deductions cleanly, while ties keep view precedence.
+    ranked_tender_views = sorted(
+        views_with_tenders,
+        key=lambda v: (
+            _parse_utc_sort_key(v.observed_at),
+            _VIEW_PRECEDENCE.get(v.view, 0),
+            _order_view_tiebreak_key(v),
+        ),
+        reverse=True,
+    )
+
     merged: list[PlannedTender] = []
-    id_remap: dict[str, str] = {}
-    contributing_views: list[ParsedOrderView] = []
+    # Track which tender keys already had concrete amounts established by a higher-ranked view
+    priced_keys_from_higher: set[tuple[str, str | None, str | None]] = set()
+    scoped_id_remap: dict[tuple[int, str], str] = {}
 
     def _alloc_id(preferred: str, tender_type: str) -> str:
         used = {t.id for t in merged}
@@ -270,48 +455,78 @@ def _merge_planned_tenders(
             n += 1
         return f"{base}_{n}"
 
-    # Start from highest-precedence / richest view with planned tenders, then enrich from others
-    for v in views_with_tenders:
+    # Seed from highest-ranked view preserving its FULL multiplicity verbatim!
+    first_view = ranked_tender_views[0]
+    assert first_view.planned_tenders is not None
+    for t in first_view.planned_tenders:
+        new_id = _alloc_id(t.id, t.type)
+        scoped_id_remap[(id(first_view), t.id)] = new_id
+        kwargs: dict[str, Any] = {"id": new_id, "type": t.type, "amount": t.amount}
+        if t.network is not None:
+            kwargs["network"] = t.network
+        if t.last4 is not None:
+            kwargs["last4"] = t.last4
+        merged.append(_build_contract(PlannedTender, kwargs, context="Merged planned tender"))
+        if t.amount is not None:
+            priced_keys_from_higher.add((t.type, t.network, t.last4))
+
+    # Enrich from complementary views strictly 1-to-1 (never collapsing same-view multiplicity!)
+    for v in ranked_tender_views[1:]:
         assert v.planned_tenders is not None
-        contributing_views.append(v)
+        used_merged_indices: set[int] = set()
         for t in v.planned_tenders:
+            key = (t.type, t.network, t.last4)
             matched_idx: int | None = None
+            # Prefer exact-amount match first, then unpriced match
             for idx, existing in enumerate(merged):
-                if (existing.type, existing.network, existing.last4) == (t.type, t.network, t.last4):
-                    if existing.amount is None or t.amount is None or existing.amount == t.amount:
+                if idx in used_merged_indices:
+                    continue
+                if (existing.type, existing.network, existing.last4) == key and existing.amount == t.amount:
+                    matched_idx = idx
+                    break
+            if matched_idx is None:
+                for idx, existing in enumerate(merged):
+                    if idx in used_merged_indices:
+                        continue
+                    if (existing.type, existing.network, existing.last4) == key and (
+                        existing.amount is None or t.amount is None
+                    ):
                         matched_idx = idx
                         break
+
             if matched_idx is not None:
+                used_merged_indices.add(matched_idx)
                 existing = merged[matched_idx]
-                id_remap[t.id] = existing.id
+                scoped_id_remap[(id(v), t.id)] = existing.id
                 if existing.amount is None and t.amount is not None:
-                    kwargs: dict[str, Any] = {
-                        "id": existing.id,
-                        "type": existing.type,
-                        "amount": t.amount,
-                    }
+                    kwargs = {"id": existing.id, "type": existing.type, "amount": t.amount}
                     if existing.network is not None:
                         kwargs["network"] = existing.network
                     if existing.last4 is not None:
                         kwargs["last4"] = existing.last4
-                    merged[matched_idx] = PlannedTender.model_validate(kwargs)
+                    merged[matched_idx] = _build_contract(
+                        PlannedTender,
+                        kwargs,
+                        context="Enriched planned tender",
+                    )
+            elif key in priced_keys_from_higher:
+                # An older/lower view has a conflicting deduction amount for a tender key already
+                # authoritatively priced by a newer/higher view -> do NOT append stale duplicate!
+                continue
             else:
+                # Complementary tender absent in higher view (e.g. gift card from order_details
+                # when a card-only printable invoice was newer) -> preserve it!
                 new_id = _alloc_id(t.id, t.type)
-                id_remap[t.id] = new_id
-                kwargs = {
-                    "id": new_id,
-                    "type": t.type,
-                    "amount": t.amount,
-                }
+                scoped_id_remap[(id(v), t.id)] = new_id
+                kwargs = {"id": new_id, "type": t.type, "amount": t.amount}
                 if t.network is not None:
                     kwargs["network"] = t.network
                 if t.last4 is not None:
                     kwargs["last4"] = t.last4
-                merged.append(PlannedTender.model_validate(kwargs))
+                merged.append(_build_contract(PlannedTender, kwargs, context="Complementary planned tender"))
+                used_merged_indices.add(len(merged) - 1)
 
     all_priced = all(t.amount is not None for t in merged)
-    # Coverage is "complete" ONLY if every merged tender is priced AND at least one view
-    # with "complete" planned_tenders coverage covered all merged tenders (not a partial enrichment).
     merged_keys = {(t.type, t.network, t.last4) for t in merged}
     any_full_complete_view = any(
         v.coverage.planned_tenders.state == "complete"
@@ -319,7 +534,6 @@ def _merge_planned_tenders(
         and {(t.type, t.network, t.last4) for t in v.planned_tenders} >= merged_keys
         for v in views_with_tenders
     )
-    # Pick provenance from the highest-ranked view that contributed pricing (or primary tender view)
     best_tender_view = _pick_best_view_for_section(views_with_tenders, "planned_tenders")
     cov_state = "complete" if (all_priced and any_full_complete_view) else "partial"
     cov = CoverageEntry(
@@ -328,7 +542,7 @@ def _merge_planned_tenders(
         view=best_tender_view.coverage.planned_tenders.view or best_tender_view.view,
         observed_at=best_tender_view.coverage.planned_tenders.observed_at or best_tender_view.observed_at,
     )
-    return tuple(merged), cov, id_remap
+    return tuple(merged), cov, scoped_id_remap
 
 
 def _merge_order_views(
@@ -337,7 +551,7 @@ def _merge_order_views(
     *,
     source: str,
     payments_coverage: CoverageEntry | None,
-    has_non_card_tx_for_order: bool,
+    observed_debit_tender_types: set[str],
 ) -> SnapshotRecord:
     """Merge complementary views of the same order using explicit, order-independent precedence."""
     ordered_views = sorted(
@@ -359,7 +573,7 @@ def _merge_order_views(
     selected_lines: tuple[OrderLine, ...] | None = lines_winner.lines
     lines_cov: CoverageEntry = lines_winner.coverage.lines
 
-    # Keep dependent sections (lines + delivery_groups) consistent: NEVER cross-wire positional IDs!
+    # Keep dependent sections (lines + delivery_groups) coherent; NEVER cross-wire positional IDs!
     selected_dgs: tuple[DeliveryGroup, ...] | None = dg_winner.delivery_groups
     dg_cov: CoverageEntry = dg_winner.coverage.delivery_groups or CoverageEntry(state="unknown")
     if dg_winner is not lines_winner and selected_dgs is not None and len(selected_dgs) > 0:
@@ -370,13 +584,20 @@ def _merge_order_views(
             dg_winner.lines is not None
             and _COVERAGE_RANK[dg_winner.coverage.lines.state] >= _COVERAGE_RANK[lines_cov.state]
         ):
-            # Prefer keeping complete lines + delivery_groups coherent from the same view
             lines_winner = dg_winner
             selected_lines = dg_winner.lines
             lines_cov = dg_winner.coverage.lines
         else:
             selected_dgs = lines_winner.delivery_groups
             dg_cov = lines_winner.coverage.delivery_groups or CoverageEntry(state="unknown")
+
+    # Enrich unpriced lines on details from compatible richer invoice lines
+    if selected_lines is not None:
+        selected_lines = _enrich_lines_from_complementary_views(
+            selected_lines,
+            ordered_views,
+            base_view=lines_winner,
+        )
 
     line_ids = {ln.id for ln in selected_lines} if selected_lines is not None else set()
     group_ids = {dg.id for dg in selected_dgs} if selected_dgs is not None else set()
@@ -394,67 +615,93 @@ def _merge_order_views(
             selected_adjs = lines_winner.adjustments
             adj_cov = lines_winner.coverage.adjustments or CoverageEntry(state="unknown")
 
-    # Field-level merged planned tenders (preserves gift card/rewards when invoice enriches card amount)
-    selected_tenders, tenders_cov, tender_id_remap = _merge_planned_tenders(order_id, ordered_views)
+    # Field-level merged planned tenders with per-view scoped ID remapping
+    selected_tenders, tenders_cov, scoped_tender_id_remap = _merge_planned_tenders(order_id, ordered_views)
     tender_ids = {t.id for t in selected_tenders} if selected_tenders is not None else set()
 
-    # Maintain same-snapshot referential integrity for totals -> delivery_groups / planned_tenders
+    # Remap delivery_group totals through matched shipment membership (NEVER positional dg1 == dg1!)
     selected_totals: tuple[OrderTotal, ...] | None = totals_winner.totals
     totals_cov: CoverageEntry = totals_winner.coverage.totals or CoverageEntry(state="unknown")
     if selected_totals is not None:
+        dg_id_remap = (
+            {dg.id: dg.id for dg in selected_dgs}
+            if (totals_winner is dg_winner and selected_dgs is not None)
+            else _remap_delivery_group_id_map(totals_winner, selected_lines, selected_dgs)
+        )
+        dropped_group_total = False
         cleaned_totals: list[OrderTotal] = []
         for tot in selected_totals:
-            if tot.scope == "delivery_group" and tot.delivery_group_id not in group_ids:
-                continue
+            target_dg_id = tot.delivery_group_id
+            if tot.scope == "delivery_group":
+                mapped_dg = dg_id_remap.get(tot.delivery_group_id or "")
+                if mapped_dg is None or mapped_dg not in group_ids:
+                    dropped_group_total = True
+                    continue
+                target_dg_id = mapped_dg
+
+            target_atids = tot.applied_tender_ids
             if tot.applied_tender_ids is not None:
-                remapped_tids = tuple(tender_id_remap.get(tid, tid) for tid in tot.applied_tender_ids)
-                if all(tid in tender_ids for tid in remapped_tids):
-                    if remapped_tids != tot.applied_tender_ids:
-                        tot_kwargs: dict[str, Any] = {
-                            "label": tot.label,
-                            "value": tot.value,
-                            "scope": tot.scope,
-                            "basis": tot.basis,
-                            "applied_tender_ids": remapped_tids,
-                        }
-                        if tot.delivery_group_id is not None:
-                            tot_kwargs["delivery_group_id"] = tot.delivery_group_id
-                        tot = OrderTotal.model_validate(tot_kwargs)
+                remapped_tids = tuple(
+                    scoped_tender_id_remap.get((id(totals_winner), tid), "")
+                    for tid in tot.applied_tender_ids
+                )
+                if all(tid and tid in tender_ids for tid in remapped_tids):
+                    target_atids = remapped_tids
                 else:
-                    tot_kwargs = {
-                        "label": tot.label,
-                        "value": tot.value,
-                        "scope": tot.scope,
-                        "basis": tot.basis,
-                        "applied_tender_ids": None,
-                    }
-                    if tot.delivery_group_id is not None:
-                        tot_kwargs["delivery_group_id"] = tot.delivery_group_id
-                    tot = OrderTotal.model_validate(tot_kwargs)
+                    target_atids = None
+
+            if target_dg_id != tot.delivery_group_id or target_atids != tot.applied_tender_ids:
+                tot_kwargs: dict[str, Any] = {
+                    "label": tot.label,
+                    "value": tot.value,
+                    "scope": tot.scope,
+                    "basis": tot.basis,
+                }
+                if target_dg_id is not None:
+                    tot_kwargs["delivery_group_id"] = target_dg_id
+                if tot.basis == "remaining_due" or target_atids is not None:
+                    tot_kwargs["applied_tender_ids"] = target_atids
+                tot = _build_contract(OrderTotal, tot_kwargs, context="Remapped order total")
             cleaned_totals.append(tot)
+
         selected_totals = tuple(cleaned_totals) if cleaned_totals else None
         if selected_totals is None:
             totals_cov = CoverageEntry(state="unknown")
+        elif dropped_group_total and totals_cov.state == "complete":
+            totals_cov = CoverageEntry(
+                state="partial",
+                scope=totals_cov.scope,
+                view=totals_cov.view,
+                observed_at=totals_cov.observed_at,
+            )
 
-    # Downgrade payments coverage from complete -> partial if order uses gift card/rewards
-    # and no gift-card/rewards payment transaction was observed in related_transactions!
+    # Downgrade payments coverage from complete -> partial if ANY non-card planned tender type
+    # (e.g. gift_card or rewards_points) lacks a matching observed DEBIT (charge) tender type!
     pay_cov = payments_coverage if payments_coverage is not None else CoverageEntry(state="unknown")
-    if (
-        pay_cov.state == "complete"
-        and selected_tenders is not None
-        and any(t.type in {"gift_card", "rewards_points"} for t in selected_tenders)
-        and not has_non_card_tx_for_order
-    ):
-        pay_cov = CoverageEntry(
-            state="partial",
-            scope=pay_cov.scope,
-            view=pay_cov.view,
-            observed_at=pay_cov.observed_at,
-        )
+    if pay_cov.state == "complete" and selected_tenders is not None:
+        required_non_card_types = {
+            t.type for t in selected_tenders if t.type in {"gift_card", "rewards_points"}
+        }
+        if not required_non_card_types.issubset(observed_debit_tender_types):
+            pay_cov = CoverageEntry(
+                state="partial",
+                scope=pay_cov.scope,
+                view=pay_cov.view,
+                observed_at=pay_cov.observed_at,
+            )
 
-    # Scalars by view precedence (filling missing/unknown values from complementary views)
+    # Time-varying `status` picks newest non-unknown observation across views; other scalars follow precedence
     placed = next((v.placed for v in ordered_views if v.placed is not None), None)
-    status = next((v.status for v in ordered_views if v.status != "unknown"), primary.status)
+    views_newest_first = sorted(
+        ordered_views,
+        key=lambda v: (
+            _parse_utc_sort_key(v.observed_at),
+            _VIEW_PRECEDENCE.get(v.view, 0),
+            _order_view_tiebreak_key(v),
+        ),
+        reverse=True,
+    )
+    status = next((v.status for v in views_newest_first if v.status != "unknown"), primary.status)
     merchant = next((v.merchant for v in ordered_views if v.merchant is not None), None)
     currency = primary.currency
 
@@ -471,47 +718,46 @@ def _merge_order_views(
         ts_candidates.append(pay_cov.observed_at)
     record_observed_at = _max_timestamp(ts_candidates)
 
-    coverage = OrderCoverage(
-        lines=lines_cov,
-        payments=pay_cov,
-        planned_tenders=tenders_cov,
-        delivery_groups=dg_cov,
-        adjustments=adj_cov,
-        totals=totals_cov,
+    coverage = _build_contract(
+        OrderCoverage,
+        {
+            "lines": lines_cov,
+            "payments": pay_cov,
+            "planned_tenders": tenders_cov,
+            "delivery_groups": dg_cov,
+            "adjustments": adj_cov,
+            "totals": totals_cov,
+        },
+        context="Merged order coverage",
     )
 
-    try:
-        order_data_kwargs: dict[str, Any] = {
-            "placed": placed,
-            "status": status,
-            "currency": currency,
-            "lines": selected_lines,
-            "delivery_groups": selected_dgs,
-            "adjustments": selected_adjs,
-            "planned_tenders": selected_tenders,
-            "totals": selected_totals,
-            "coverage": coverage,
-        }
-        if merchant is not None:
-            order_data_kwargs["merchant"] = merchant
-        order_data = OrderData.model_validate(order_data_kwargs)
-        record_kwargs: dict[str, Any] = {
-            "v": 1,
-            "source": source,
-            "kind": "order",
-            "id": order_id,
-            "source_id": order_id,
-            "observed_at": record_observed_at,
-            "data": order_data,
-        }
-        if ext_amazon:
-            record_kwargs["extensions"] = {"amazon": ext_amazon}
-        return SnapshotRecord.model_validate(record_kwargs)
-    except ValidationError as exc:
-        raise HtmlParseError(
-            "contract_validation_failed",
-            f"Merged order snapshot failed contract validation: {format_model_validation_error(exc)}",
-        ) from None
+    order_data_kwargs: dict[str, Any] = {
+        "placed": placed,
+        "status": status,
+        "currency": currency,
+        "lines": selected_lines,
+        "delivery_groups": selected_dgs,
+        "adjustments": selected_adjs,
+        "planned_tenders": selected_tenders,
+        "totals": selected_totals,
+        "coverage": coverage,
+    }
+    if merchant is not None:
+        order_data_kwargs["merchant"] = merchant
+    order_data = _build_contract(OrderData, order_data_kwargs, context="Merged order snapshot")
+
+    record_kwargs: dict[str, Any] = {
+        "v": 1,
+        "source": source,
+        "kind": "order",
+        "id": order_id,
+        "source_id": order_id,
+        "observed_at": record_observed_at,
+        "data": order_data,
+    }
+    if ext_amazon:
+        record_kwargs["extensions"] = {"amazon": ext_amazon}
+    return _build_contract(SnapshotRecord, record_kwargs, context="Merged order record")
 
 
 # ---------------------------------------------------------------------------
@@ -530,31 +776,43 @@ class _TxObservation:
 @dataclass
 class _TransactionCluster:
     kind: str
-    sig_key: tuple[Any, ...]
+    sig_keys: set[tuple[Any, ...]]
     source_id: str | None
     observations: list[_TxObservation] = field(default_factory=list)
     page_indices: set[int] = field(default_factory=set)
     order_ids: set[str] = field(default_factory=set)
 
 
+def _comparable_tender_key(tender: TenderHint | None) -> tuple[int, str, str, str]:
+    """Fully comparable tagged tuple for optional TenderHint (never mixes None with str/tuple)."""
+    if tender is None:
+        return (0, "", "", "")
+    return (1, tender.type, tender.network or "", tender.last4 or "")
+
+
 def _tx_sig_key(row: ParsedTransactionRow) -> tuple[Any, ...]:
-    """Status-independent, numerically normalized matching signature for a transaction row."""
-    tender_key = (
-        (row.tender.type, row.tender.network, row.tender.last4)
-        if row.tender is not None
-        else None
-    )
+    """Status-independent, context-independent, fully comparable matching signature."""
+    date_tag = (1, row.date.isoformat()) if row.date is not None else (0, "")
     return (
         row.kind,
-        row.date.isoformat() if row.date is not None else None,
+        date_tag,
         _canonical_decimal_str(row.amount.amount),
         row.amount.currency,
-        tender_key,
+        _comparable_tender_key(row.tender),
+    )
+
+
+def _obs_alloc_tuple(row: ParsedTransactionRow) -> tuple[tuple[str, int, str], ...]:
+    return tuple(
+        sorted(
+            (ol.order_id, 1 if ol.amount is not None else 0, _canonical_decimal_str(ol.amount.amount) if ol.amount else "")
+            for ol in row.order_links
+        )
     )
 
 
 def _obs_canonical_sort_key(obs: _TxObservation) -> tuple[Any, ...]:
-    """Input-order-independent canonical ordering for transaction observations."""
+    """Input-order-independent, fully comparable canonical ordering for transaction observations."""
     row = obs.row
     sorted_oids = tuple(sorted(obs.order_ids))
     return (
@@ -563,13 +821,14 @@ def _obs_canonical_sort_key(obs: _TxObservation) -> tuple[Any, ...]:
         row.source_id or "",
         sorted_oids,
         obs.sig_key,
+        _obs_alloc_tuple(row),
         row.status,
         _parse_utc_sort_key(row.observed_at),
     )
 
 
 def _obs_recency_key(obs: _TxObservation) -> tuple[Any, ...]:
-    """Sort key picking newest observation first with deterministic tiebreak."""
+    """Sort key picking newest observation first with deterministic full-content tiebreak."""
     row = obs.row
     return (
         _parse_utc_sort_key(row.observed_at),
@@ -577,6 +836,8 @@ def _obs_recency_key(obs: _TxObservation) -> tuple[Any, ...]:
         1 if row.source_id is not None else 0,
         len(obs.order_ids),
         tuple(sorted(obs.order_ids)),
+        _obs_alloc_tuple(row),
+        obs.sig_key,
         row.status,
     )
 
@@ -584,15 +845,12 @@ def _obs_recency_key(obs: _TxObservation) -> tuple[Any, ...]:
 def _clusters_compatible_for_merge(c1: _TransactionCluster, c2: _TransactionCluster) -> bool:
     if c1.kind != c2.kind:
         return False
-    # Authoritative explicit source_id: two different non-null IDs never merge; same ID always merges
     if c1.source_id is not None and c2.source_id is not None:
         return c1.source_id == c2.source_id
-    # Never collapse two distinct observations from the SAME page without matching source_id
     if not c1.page_indices.isdisjoint(c2.page_indices):
         return False
-    if c1.sig_key != c2.sig_key:
+    if not (c1.sig_keys & c2.sig_keys):
         return False
-    # Overlapping order links (or one side unlinked) bridge compatible observations across pages
     if c1.order_ids & c2.order_ids:
         return True
     if not c1.order_ids or not c2.order_ids:
@@ -604,41 +862,35 @@ def _combine_transactions(
     pages: list[ParsedPage],
     *,
     source: str,
-) -> tuple[list[SnapshotRecord], set[str]]:
+) -> tuple[list[SnapshotRecord], dict[str, set[str]]]:
     """Combine transaction rows order-independently while preserving same-page twin debits.
 
-    Returns (transaction_records, orders_with_non_card_transactions).
+    Returns `(transaction_records, debit_tender_types_by_order)`.
     """
     observations: list[_TxObservation] = []
-
     for page_idx, page in enumerate(pages):
-        if not page.transactions:
-            continue
-        # Within a single page, deduplicate rows carrying the exact same explicit source_id
-        seen_same_page_sid: dict[tuple[str, str], _TxObservation] = {}
         for row in page.transactions:
-            obs = _TxObservation(
-                page_idx=page_idx,
-                row=row,
-                sig_key=_tx_sig_key(row),
-                order_ids=frozenset(ol.order_id for ol in row.order_links),
+            observations.append(
+                _TxObservation(
+                    page_idx=page_idx,
+                    row=row,
+                    sig_key=_tx_sig_key(row),
+                    order_ids=frozenset(ol.order_id for ol in row.order_links),
+                )
             )
-            if row.source_id is not None:
-                sid_k = (row.kind, row.source_id)
-                if sid_k in seen_same_page_sid:
-                    # Merge duplicate same-page explicit source_id row by keeping both in observations
-                    # (the cluster step merges all matching source_ids cleanly!)
-                    pass
-                else:
-                    seen_same_page_sid[sid_k] = obs
-            observations.append(obs)
 
-    # Sort canonically so clustering is 100% invariant to input page order & row order
     observations.sort(key=_obs_canonical_sort_key)
 
     clusters: list[_TransactionCluster] = []
     clusters_by_sid: dict[tuple[str, str], _TransactionCluster] = {}
     clusters_by_sig: dict[tuple[Any, ...], list[_TransactionCluster]] = {}
+
+    def _register_cluster_sig(cluster: _TransactionCluster, sig_key: tuple[Any, ...]) -> None:
+        if sig_key not in cluster.sig_keys:
+            cluster.sig_keys.add(sig_key)
+        bucket = clusters_by_sig.setdefault(sig_key, [])
+        if cluster not in bucket:
+            bucket.append(cluster)
 
     for obs in observations:
         row = obs.row
@@ -648,7 +900,7 @@ def _combine_transactions(
         if row.source_id is not None:
             matched = clusters_by_sid.get((row.kind, row.source_id))
 
-        # 2. Indexed signature-bucket match (O(bucket) rather than O(N^2))
+        # 2. Indexed signature-bucket match (covers updated-date sid clusters registered under all observed sigs!)
         if matched is None:
             bucket = clusters_by_sig.get(obs.sig_key, ())
             best_score: tuple[int, int, int] | None = None
@@ -656,7 +908,6 @@ def _combine_transactions(
                 if row.source_id is not None and cand.source_id is not None and cand.source_id != row.source_id:
                     continue
                 if obs.page_idx in cand.page_indices:
-                    # NEVER collapse two distinct rows from the SAME transactions page!
                     continue
                 overlap = len(cand.order_ids & obs.order_ids)
                 if overlap > 0:
@@ -673,13 +924,14 @@ def _combine_transactions(
             matched.observations.append(obs)
             matched.page_indices.add(obs.page_idx)
             matched.order_ids.update(obs.order_ids)
+            _register_cluster_sig(matched, obs.sig_key)
             if matched.source_id is None and row.source_id is not None:
                 matched.source_id = row.source_id
                 clusters_by_sid[(row.kind, row.source_id)] = matched
         else:
             new_cluster = _TransactionCluster(
                 kind=row.kind,
-                sig_key=obs.sig_key,
+                sig_keys={obs.sig_key},
                 source_id=row.source_id,
                 observations=[obs],
                 page_indices={obs.page_idx},
@@ -688,9 +940,9 @@ def _combine_transactions(
             clusters.append(new_cluster)
             if row.source_id is not None:
                 clusters_by_sid[(row.kind, row.source_id)] = new_cluster
-            clusters_by_sig.setdefault(obs.sig_key, []).append(new_cluster)
+            _register_cluster_sig(new_cluster, obs.sig_key)
 
-    # 3. Fixed-point transitive cluster reconciliation within each signature bucket
+    # 3. Fixed-point transitive cluster reconciliation within signature buckets
     for bucket in clusters_by_sig.values():
         if len(bucket) < 2:
             continue
@@ -700,10 +952,15 @@ def _combine_transactions(
             i = 0
             while i < len(bucket):
                 c1 = bucket[i]
+                if c1 not in clusters:
+                    bucket.pop(i)
+                    continue
                 j = i + 1
                 while j < len(bucket):
                     c2 = bucket[j]
-                    # Only bridge transitively on explicit order overlap or shared source_id
+                    if c2 not in clusters or c1 is c2:
+                        bucket.pop(j)
+                        continue
                     can_bridge = (
                         (c1.source_id is not None and c1.source_id == c2.source_id)
                         or (
@@ -715,6 +972,8 @@ def _combine_transactions(
                         c1.observations.extend(c2.observations)
                         c1.page_indices.update(c2.page_indices)
                         c1.order_ids.update(c2.order_ids)
+                        for sk in c2.sig_keys:
+                            _register_cluster_sig(c1, sk)
                         if c1.source_id is None and c2.source_id is not None:
                             c1.source_id = c2.source_id
                         bucket.pop(j)
@@ -739,7 +998,7 @@ def _combine_transactions(
         base_id_key: str
 
     resolved_list: list[_ResolvedTx] = []
-    orders_with_non_card_tx: set[str] = set()
+    debit_tender_types_by_order: dict[str, set[str]] = {}
 
     for cluster in clusters:
         obs_newest_first = sorted(cluster.observations, key=_obs_recency_key, reverse=True)
@@ -754,7 +1013,6 @@ def _combine_transactions(
         source_id = next((o.row.source_id for o in obs_newest_first if o.row.source_id is not None), None)
         observed_at = _max_timestamp(o.row.observed_at for o in obs_newest_first)
 
-        # Per-order allocation amount: newest observation with non-null amount wins!
         sorted_oids = sorted(cluster.order_ids)
         resolved_links: list[tuple[str, MoneyMagnitude | None]] = []
         for oid in sorted_oids:
@@ -768,10 +1026,12 @@ def _combine_transactions(
                     break
             resolved_links.append((oid, amt_for_oid))
 
-        if tender is not None and tender.type in {"gift_card", "rewards_points"}:
-            orders_with_non_card_tx.update(sorted_oids)
+        if cluster.kind == "charge" and tender is not None:
+            for oid in sorted_oids:
+                debit_tender_types_by_order.setdefault(oid, set()).add(tender.type)
 
-        # Stable, status-free base ID material (so pending -> completed preserves entity ID!)
+        # Stable, status-free, order-scoped fallback entity key so unrelated orders never collide
+        # across separate vs combined invocations (while preserving pending -> completed stability).
         if source_id is not None:
             base_id_key = f"{source}|{cluster.kind}|sid|{source_id}"
         else:
@@ -780,11 +1040,12 @@ def _combine_transactions(
                 if tender is not None
                 else "none"
             )
+            orders_str = ",".join(sorted_oids)
             base_id_key = (
                 f"{source}|{cluster.kind}|"
                 f"{tx_date.isoformat() if tx_date else 'none'}|"
                 f"{_canonical_decimal_str(newest.amount.amount)}|{newest.amount.currency}|"
-                f"{tender_str}"
+                f"{tender_str}|{orders_str}"
             )
 
         resolved_list.append(
@@ -802,11 +1063,10 @@ def _combine_transactions(
             )
         )
 
-    # Sort canonically so twin ranks are 100% deterministic & order-independent
     resolved_list.sort(
         key=lambda r: (
             r.base_id_key,
-            tuple((oid, format(amt.amount, "f") if amt else "") for oid, amt in r.order_links),
+            tuple((oid, _canonical_decimal_str(amt.amount) if amt else "") for oid, amt in r.order_links),
             r.status,
             r.observed_at,
         )
@@ -835,11 +1095,15 @@ def _combine_transactions(
 
         order_link_models: tuple[OrderLink, ...] | None = (
             tuple(
-                OrderLink(
-                    order_id=oid,
-                    state="confirmed",
-                    basis=rtx.view,
-                    amount=amt,
+                _build_contract(
+                    OrderLink,
+                    {
+                        "order_id": oid,
+                        "state": "confirmed",
+                        "basis": rtx.view,
+                        "amount": amt,
+                    },
+                    context="Transaction order link",
                 )
                 for oid, amt in rtx.order_links
             )
@@ -847,51 +1111,57 @@ def _combine_transactions(
             else None
         )
 
-        try:
-            if rtx.kind == "charge":
-                data: ChargeData | RefundData = ChargeData(
-                    status=rtx.status,  # type: ignore[arg-type]
-                    date=rtx.date,
-                    amount=rtx.amount,
-                    tender=rtx.tender,
-                    view=rtx.view,
-                    links=ChargeLinks(
-                        orders=order_link_models,
-                        lines=None,
-                        delivery_groups=None,
-                    ),
-                )
-            else:
-                data = RefundData(
-                    status=rtx.status,  # type: ignore[arg-type]
-                    date=rtx.date,
-                    amount=rtx.amount,
-                    tender=rtx.tender,
-                    view=rtx.view,
-                    links=RefundLinks(
-                        orders=order_link_models,
-                        lines=None,
-                        delivery_groups=None,
-                        charges=None,
-                    ),
-                )
-            rec = SnapshotRecord(
-                v=1,
-                source=source,
-                kind=rtx.kind,  # type: ignore[arg-type]
-                id=entity_id,
-                source_id=rtx.source_id,
-                observed_at=rtx.observed_at,
-                data=data,
+        if rtx.kind == "charge":
+            data: ChargeData | RefundData = _build_contract(
+                ChargeData,
+                {
+                    "status": rtx.status,
+                    "date": rtx.date,
+                    "amount": rtx.amount,
+                    "tender": rtx.tender,
+                    "view": rtx.view,
+                    "links": {
+                        "orders": order_link_models,
+                        "lines": None,
+                        "delivery_groups": None,
+                    },
+                },
+                context="Charge snapshot",
             )
-            records.append(rec)
-        except ValidationError as exc:
-            raise HtmlParseError(
-                "contract_validation_failed",
-                f"Transaction snapshot failed contract validation: {format_model_validation_error(exc)}",
-            ) from None
+        else:
+            data = _build_contract(
+                RefundData,
+                {
+                    "status": rtx.status,
+                    "date": rtx.date,
+                    "amount": rtx.amount,
+                    "tender": rtx.tender,
+                    "view": rtx.view,
+                    "links": {
+                        "orders": order_link_models,
+                        "lines": None,
+                        "delivery_groups": None,
+                        "charges": None,
+                    },
+                },
+                context="Refund snapshot",
+            )
+        rec = _build_contract(
+            SnapshotRecord,
+            {
+                "v": 1,
+                "source": source,
+                "kind": rtx.kind,
+                "id": entity_id,
+                "source_id": rtx.source_id,
+                "observed_at": rtx.observed_at,
+                "data": data,
+            },
+            context="Transaction record",
+        )
+        records.append(rec)
 
-    return records, orders_with_non_card_tx
+    return records, debit_tender_types_by_order
 
 
 def combine_views(
@@ -919,15 +1189,13 @@ def combine_views(
     if not parsed_pages:
         return ()
 
-    tx_records, orders_with_non_card_tx = _combine_transactions(parsed_pages, source=source)
+    tx_records, debit_tender_types_by_order = _combine_transactions(parsed_pages, source=source)
 
-    # Group order views by Amazon order ID
     orders_by_id: dict[str, list[ParsedOrderView]] = {}
     for page in parsed_pages:
         for order_view in page.orders:
             orders_by_id.setdefault(order_view.order_id, []).append(order_view)
 
-    # Determine per-order payment coverage from related_transactions pages
     tx_pages_by_order: dict[str, list[ParsedPage]] = {}
     for page in parsed_pages:
         if page.view == "related_transactions":
@@ -958,11 +1226,10 @@ def combine_views(
                 order_views,
                 source=source,
                 payments_coverage=pay_cov,
-                has_non_card_tx_for_order=(order_id in orders_with_non_card_tx),
+                observed_debit_tender_types=debit_tender_types_by_order.get(order_id, set()),
             )
         )
 
-    # Deterministic emission ordering: orders, then charges, then refunds
     order_records.sort(
         key=lambda r: (
             r.data.placed.isoformat() if isinstance(r.data, OrderData) and r.data.placed is not None else "",
