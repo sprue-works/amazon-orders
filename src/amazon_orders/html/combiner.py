@@ -578,6 +578,17 @@ def _merge_order_views(
     lines_winner = _pick_best_view_for_section(ordered_views, "lines")
     dg_winner = _pick_best_view_for_section(ordered_views, "delivery_groups")
     adj_winner = _pick_best_view_for_section(ordered_views, "adjustments")
+    if adj_winner.coverage.adjustments is not None and adj_winner.coverage.adjustments.state == "partial":
+        # No view has a complete breakdown: prefer the one that shows the most adjustment rows, so a
+        # view that omits a deduction never hides a view that has it.
+        adj_winner = max(
+            (
+                v
+                for v in ordered_views
+                if v.coverage.adjustments is not None and v.coverage.adjustments.state == "partial"
+            ),
+            key=lambda v: (len(v.adjustments or ()), _section_rank(v, v.coverage.adjustments)),
+        )
     totals_winner = _pick_best_view_for_section(ordered_views, "totals")
 
     selected_lines: tuple[OrderLine, ...] | None = lines_winner.lines

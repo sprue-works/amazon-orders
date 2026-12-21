@@ -404,6 +404,78 @@ def test_2026_subscription_saving_label_reconciles_to_grand_total() -> None:
     assert order.extensions["amazon"]["subscribe_and_save"] is True
 
 
+def _summary_page(rows: list[tuple[str, str]], *, invoice: bool = False) -> PageDocument:
+    body = "".join(
+        f'<div class="summary-row"><span class="summary-label">{label}:</span>'
+        f'<span class="summary-value">{amount}</span></div>'
+        for label, amount in rows
+    )
+    root = (
+        '<div id="orderDetails"><h1>Order Summary</h1><span class="printOD-hide-print">Print</span>'
+        if invoice
+        else '<div id="orderDetails" class="order-details"><h1>Order Details</h1>'
+    )
+    return PageDocument(
+        html=f"""<html><body>{root}<span class="order-id">111-0000064-0000064</span>
+        <div id="od-subtotals" class="order-summary">{body}</div></div></body></html>""",
+        observed_at=OBS_T1,
+    )
+
+
+@pytest.mark.parametrize(
+    "label", ["Refund Amount", "Gift Cards", "Visa ending in 1234", "Total Savings", "Mystery"]
+)
+def test_unrecognized_negative_rows_that_are_not_discounts_are_not_adjustments(label: str) -> None:
+    order = parse_pages(
+        [_summary_page([("Item(s) Subtotal", "$10.00"), (label, "-$1.00"), ("Grand Total", "$9.00")])]
+    )[0]
+    assert isinstance(order.data, OrderData)
+    assert not order.data.adjustments
+    assert order.data.coverage.adjustments is not None
+    assert order.data.coverage.adjustments.state == "partial"
+
+
+def test_unrelated_subscription_discount_is_not_subscribe_and_save() -> None:
+    order = parse_pages(
+        [
+            _summary_page(
+                [
+                    ("Item(s) Subtotal", "$10.00"),
+                    ("Prime subscription discount", "-$1.00"),
+                    ("Grand Total", "$9.00"),
+                ]
+            )
+        ]
+    )[0]
+    assert isinstance(order.data, OrderData)
+    assert [a.type for a in order.data.adjustments or ()] == ["discount"]
+    assert "subscribe_and_save" not in ((order.extensions or {}).get("amazon") or {})
+
+
+@pytest.mark.parametrize("deduction_on_invoice", [False, True])
+@pytest.mark.parametrize(
+    ("label", "adj_type"),
+    [("Prime Savings", "other"), ("Subscription saving", "subscribe_and_save_discount")],
+)
+def test_view_missing_a_deduction_never_hides_it(
+    label: str, adj_type: str, deduction_on_invoice: bool
+) -> None:
+    full = [("Item(s) Subtotal", "$10.00"), (label, "-$1.00"), ("Grand Total", "$9.00")]
+    sparse = [full[0], full[2]]
+    pages = [
+        _summary_page(sparse if deduction_on_invoice else full),
+        _summary_page(full if deduction_on_invoice else sparse, invoice=True),
+    ]
+    for docs in (pages, pages[::-1]):
+        order = parse_pages(docs)[0]
+        assert isinstance(order.data, OrderData)
+        assert [(a.type, a.amount.amount) for a in order.data.adjustments or ()] == [
+            (adj_type, Decimal("-1.00"))
+        ]
+        assert order.data.coverage.adjustments is not None
+        assert order.data.coverage.adjustments.state == ("partial" if adj_type == "other" else "complete")
+
+
 def test_replacement_status_link_never_fabricates_refund_vs_issued_refund() -> None:
     # Replacement order alone MUST emit 0 refunds even though it has /spr/returns/status link
     replace_only = parse_pages([_doc("order_details_replacement_link.html", observed_at=OBS_T1)])

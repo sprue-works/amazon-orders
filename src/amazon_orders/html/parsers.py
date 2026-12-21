@@ -1755,8 +1755,20 @@ def _is_subscription_discount_label(label: str) -> bool:
     return (
         "subscribe & save" in low
         or "subscribe and save" in low
-        or re.search(r"\bsubscription\s+(?:savings?|discount)\b", low) is not None
+        or re.fullmatch(r"(?:your\s+)?subscription\s+savings?", low.strip()) is not None
     )
+
+
+_OTHER_DEDUCTION_RE = re.compile(r"\b(?:savings?|offer|deal|rebate|markdown)\b", re.IGNORECASE)
+_NOT_A_DEDUCTION_RE = re.compile(
+    r"\b(?:total|refund(?:s|ed)?|cards?|gift|points|balance|payments?|paid|ending|account)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_other_deduction_label(label: str) -> bool:
+    """Match discount wording only, so refunds, tenders, and aggregates never become adjustments."""
+    return _OTHER_DEDUCTION_RE.search(label) is not None and _NOT_A_DEDUCTION_RE.search(label) is None
 
 
 def _classify_summary_and_tenders(
@@ -1937,10 +1949,10 @@ def _classify_summary_and_tenders(
         ) or low == "total"
 
         if not is_known_total_label or dec < 0:
-            # Coverage stays "partial" and the basis stays conservative, but an unrecognized deduction
+            # Coverage stays "partial" and the basis stays conservative, but an unfamiliar discount
             # keeps its amount so consumers can still see it. The raw label is never emitted.
             unclassified_rows += 1
-            if not is_known_total_label and dec < 0:
+            if dec < 0 and _is_other_deduction_label(label):
                 adjustments.append(
                     _build(
                         OrderAdjustment,
@@ -2072,8 +2084,23 @@ def _classify_summary_and_tenders(
                 tot_kwargs["applied_tender_ids"] = applied_ids
             totals.append(_build(OrderTotal, tot_kwargs, source_label=source_label, view=view))
 
+        # A breakdown that does not add up to the page's own grand total is missing a row, so it must
+        # not claim complete coverage and outrank another view that has the row.
+        breakdown_mismatch = False
+        if subtotal_amount is not None and unclassified_rows == 0:
+            tender_sum = sum((amt for _, amt, _ in applied_deduction_tenders), Decimal("0"))
+            currencies = {subtotal_currency, *(c for _, c in adjustment_items)}
+            currencies.update(c for _, _, c in applied_deduction_tenders)
+            gross = subtotal_amount + sum((a for a, _ in adjustment_items), Decimal("0"))
+            for label, dec, cur, _ in raw_totals:
+                low = label.lower()
+                if not ("grand total" in low or "order total" in low or low == "total"):
+                    continue
+                if currencies == {cur} and dec not in (gross, gross - tender_sum):
+                    breakdown_mismatch = True
+
     has_breakdown = subtotal_amount is not None or explicit_gross_total is not None or bool(adjustments)
-    if unclassified_rows > 0:
+    if unclassified_rows > 0 or breakdown_mismatch:
         out_adjustments: tuple[OrderAdjustment, ...] | None = tuple(adjustments)
         adj_cov_state: Literal["unknown", "partial", "complete"] = "partial"
     elif has_breakdown:
@@ -2085,7 +2112,7 @@ def _classify_summary_and_tenders(
 
     if not totals:
         totals_cov_state: Literal["unknown", "partial", "complete"] = "unknown"
-    elif has_breakdown and unclassified_rows == 0:
+    elif has_breakdown and unclassified_rows == 0 and not breakdown_mismatch:
         totals_cov_state = "complete"
     else:
         # Sparse totals (e.g. only Grand Total with no subtotal/breakdown) stay partial so richer invoices win!

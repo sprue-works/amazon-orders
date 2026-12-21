@@ -997,7 +997,7 @@ def test_cli_warns_on_unrecognized_summary_deduction_without_leaking_label(tmp_p
         <span class="order-id">111-0000062-0000062</span><span class="order-date">Ordered on January 5, 2026</span>
         <div id="od-subtotals" class="order-summary">
           <div class="summary-row"><span class="summary-label">Item(s) Subtotal:</span><span class="summary-value">$10.00</span></div>
-          <div class="summary-row"><span class="summary-label">CANARY_LABEL:</span><span class="summary-value">-$1.00</span></div>
+          <div class="summary-row"><span class="summary-label">CANARY_LABEL Savings:</span><span class="summary-value">-$1.00</span></div>
           <div class="summary-row"><span class="summary-label">Grand Total:</span><span class="summary-value">$9.00</span></div>
         </div>
         <div class="order-item"><a class="item-title" href="/dp/B000WRN001">Item</a><span class="unit-price">$10.00</span></div>
@@ -1015,6 +1015,32 @@ def test_cli_warns_on_unrecognized_summary_deduction_without_leaking_label(tmp_p
         assert _parse_jsonl_bytes(proc.stdout)[0]["data"]["adjustments"] == [
             {"type": "other", "amount": {"amount": "-1.00", "currency": "USD"}}
         ]
+
+
+def test_cli_closed_stderr_does_not_fail_successful_warning_run(tmp_path: Path) -> None:
+    page = tmp_path / "order.html"
+    page.write_text(
+        """<html><body><main id="orderDetails" class="order-details"><h1>Order Details</h1>
+        <span class="order-id">111-0000063-0000063</span>
+        <div id="od-subtotals" class="order-summary">
+          <div class="summary-row"><span class="summary-label">Item(s) Subtotal:</span><span class="summary-value">$10.00</span></div>
+          <div class="summary-row"><span class="summary-label">Grand Total:</span><span class="summary-value">$9.00</span></div>
+        </div></main></body></html>""",
+        encoding="utf-8",
+    )
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "amazon_orders.cli", "get", "111-0000063-0000063", "--from", str(page)],
+            stdout=subprocess.PIPE,
+            stderr=write_fd,
+            timeout=60,
+        )
+    finally:
+        os.close(write_fd)
+    assert proc.returncode == 0
+    assert len(_parse_jsonl_bytes(proc.stdout)) == 1
 
 
 def test_cli_privacy_canaries_never_leak_on_stdout_or_stderr(tmp_path: Path) -> None:
