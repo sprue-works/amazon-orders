@@ -2257,3 +2257,132 @@ def test_2026_dom_adversarial_regressions_fail_closed() -> None:
     assert det_multi.orders[0].lines[1].unit_price is not None
     assert det_multi.orders[0].lines[1].unit_price.amount == Decimal("12.00")
 
+    # 7. Round 2 regressions (GPT H1-H4, M1-M6 + Claude M1, L1-L2):
+    # - Nested Replacement wrapper still rejected
+    with pytest.raises(HtmlParseError) as exc_nested_repl:
+        parse_page(
+            PageDocument(
+                html="""<html lang="en-us"><body><div class="order-card">
+                <div>111-0000001-0000001</div>
+                <div>Replacement <div><div>Order #</div><div>111-0000002-0000002</div></div></div>
+                </div></body></html>""",
+                observed_at=OBS_T1,
+            )
+        )
+    assert exc_nested_repl.value.code == "ambiguous_order_id"
+
+    # - Promo link containing date+card prose in same leaf does NOT fabricate refund
+    with pytest.raises(HtmlParseError) as exc_promo_prose:
+        parse_page(
+            PageDocument(
+                html="""<html><head><title>Your Payments</title></head><body>
+                <div id="cpefront-mpo-widget">
+                  <a href="/promo"><span>Apply for Prime Visa by December 31, 2026</span><span>+$50.00</span></a>
+                </div></body></html>""",
+                observed_at=OBS_T1,
+            )
+        )
+    assert exc_promo_prose.value.code == "layout_drift"
+
+    # - Empty inline span inside money cell preserves ambiguity & sign
+    with pytest.raises(HtmlParseError) as exc_empty_span_amt:
+        parse_page(
+            PageDocument(
+                html="""<html><body><table class="transactions">
+                <tr class="transaction-row"><td>2026-01-05</td><td>Order #111-0000001-0000001</td>
+                <td>-$25.00<span></span></td><td>-$2.00</td></tr>
+                </table></body></html>""",
+                observed_at=OBS_T1,
+            )
+        )
+    assert exc_empty_span_amt.value.code == "ambiguous_transaction_amount"
+
+    split_sign_tx = parse_page(
+        PageDocument(
+            html="""<html><body><table class="transactions">
+            <tr class="transaction-row"><td>2026-01-05</td><td>Order #111-0000001-0000001</td>
+            <td>-<span>$25.00</span></td></tr>
+            </table></body></html>""",
+            observed_at=OBS_T1,
+        )
+    )
+    assert split_sign_tx.transactions[0].kind == "charge"
+    assert split_sign_tx.transactions[0].amount.amount == Decimal("-25.00")
+
+    # - Contact phone after card network does NOT become last4; Next.js <!--$--> comment skipped; <li><p> not doubled; <br> splits tenders
+    det_r2_tenders = parse_page(
+        PageDocument(
+            html="""<html><body><div id="orderDetails"><h1>Order Details</h1>
+              <span class="order-id">111-0000001-0000001</span>
+              <div class="payment-method"><ul><li><p>Visa — contact phone ending in 9876</p></li></ul></div>
+              <h5>Payment Method</h5><!--$--><div><span>Prime Visa</span> <span>ending in 4242</span><br/><span>Amazon Gift Card</span></div>
+              <div class="order-item"><a href="/dp/B000SYN001">Item</a>
+                <span class="a-color-price a-price a-text-strike">$99.00</span>
+                <span class="unit-price">$7.99</span>
+              </div>
+            </div></body></html>""",
+            observed_at=OBS_T1,
+        )
+    )
+    tenders = det_r2_tenders.orders[0].planned_tenders or ()
+    assert len(tenders) == 3
+    assert tenders[0].network == "Visa" and tenders[0].last4 is None
+    assert tenders[1].network == "Prime Visa" and tenders[1].last4 == "4242"
+    assert tenders[2].type == "gift_card"
+    assert det_r2_tenders.orders[0].lines is not None
+    assert det_r2_tenders.orders[0].lines[0].unit_price is not None
+    assert det_r2_tenders.orders[0].lines[0].unit_price.amount == Decimal("7.99")
+
+    # - Physical .order-id is NOT flipped to digital by a later Related Order # D01-...
+    assert detect_view(
+        '<html><body><div id="orderDetails"><h1>Order Details</h1><span class="order-id">111-0000001-0000001</span><p>Related Order # D01-0000009-0000009</p></div></body></html>'
+    ) == "order_details"
+
+    # - Wrapper containing heading stops date/total walk
+    hist_wrap_h = parse_page(
+        PageDocument(
+            html="""<html lang="en-us"><body><div class="order-card">
+            <span class="order-id">111-0000001-0000001</span>
+            <div>Order Placed</div><div><h5>Delivery Date</h5><span>December 12, 2026</span></div>
+            <div>Total</div><div><h5>Discount</h5><span>$5.00</span></div>
+            </div></body></html>""",
+            observed_at=OBS_T1,
+        )
+    )
+    assert hist_wrap_h.orders[0].placed is None
+    assert hist_wrap_h.orders[0].totals is None
+
+    # - Mixed classic + 2026 shipment + standalone Cancelled Items grid + trailing Buy-it-again heading preserved cleanly
+    det_mixed = parse_page(
+        PageDocument(
+            html="""<html><body><div id="orderDetails"><h1>Order Details</h1>
+              <span class="order-id">111-0000001-0000001</span>
+              <section class="shipment"><h3>Delivered</h3>
+                <div class="order-item"><a href="/dp/B000CLS001">Classic Item</a><span class="unit-price">$5.00</span></div>
+              </section>
+              <div class="a-box"><div class="a-box-inner">
+                <div class="a-box"><div id="shipment-top-row"><h4 class="od-status-message">Shipped</h4></div></div>
+                <div class="a-fixed-left-grid"><a href="/dp/B000MOD002">Modern Item</a><span class="a-price"><span class="a-offscreen">$6.00</span></span></div>
+                <h3>Buy it again</h3>
+                <div class="a-fixed-left-grid"><a href="/dp/B000UPS003">Upsell Item</a><span class="a-price"><span class="a-offscreen">$9.00</span></span></div>
+              </div></div>
+              <div class="a-box"><div class="a-box-inner">
+                <h4>Cancelled Items</h4>
+                <div class="a-fixed-left-grid"><a href="/dp/B000CAN004">Cancelled Thing</a><span class="a-price"><span class="a-offscreen">$4.00</span></span></div>
+              </div></div>
+              <div class="a-box"><div><h3>Buy it again</h3></div>
+                <div class="a-fixed-left-grid"><a href="/dp/B000UPS005">Wrapped Upsell</a><span class="a-price"><span class="a-offscreen">$11.00</span></span></div>
+              </div>
+            </div></body></html>""",
+            observed_at=OBS_T1,
+        )
+    )
+    assert det_mixed.orders[0].delivery_groups is not None
+    assert len(det_mixed.orders[0].delivery_groups) == 2
+    assert det_mixed.orders[0].lines is not None
+    assert [ln.title for ln in det_mixed.orders[0].lines] == [
+        "Classic Item",
+        "Modern Item",
+        "Cancelled Thing",
+    ]
+

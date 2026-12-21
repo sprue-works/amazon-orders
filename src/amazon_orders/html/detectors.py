@@ -335,6 +335,9 @@ def _data_view_attr(soup: BeautifulSoup) -> PageView | None:
     return None
 
 
+_ORDER_ID_ANY_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7}(?![A-Za-z0-9])", re.ASCII)
+
+
 def _primary_order_id_is_digital(root: Tag) -> bool:
     """Check whether the primary order ID (in header/.order-id or Order # sibling, NOT arbitrary body refs) is D01-."""
     oid_el = root.select_one(
@@ -343,21 +346,30 @@ def _primary_order_id_is_digital(root: Tag) -> bool:
     )
     if oid_el is not None:
         attr_oid = oid_el.get("data-order-id")
-        if isinstance(attr_oid, str) and _DIGITAL_ORDER_ID_RE.search(attr_oid):
-            return True
-        if _DIGITAL_ORDER_ID_RE.search(oid_el.get_text(" ", strip=True)):
-            return True
+        if isinstance(attr_oid, str) and _ORDER_ID_ANY_RE.search(attr_oid):
+            return _DIGITAL_ORDER_ID_RE.search(attr_oid) is not None
+        el_txt = oid_el.get_text(" ", strip=True)
+        if _ORDER_ID_ANY_RE.search(el_txt):
+            return _DIGITAL_ORDER_ID_RE.search(el_txt) is not None
     for tag in root.find_all(["span", "div", "p", "td", "th", "dt", "dd", "li", "b", "strong"]):
         if tag.find(["div", "section", "article", "table", "ul", "ol"]) is not None:
             continue
         txt = _norm_space(tag.get_text(" ", strip=True))
-        if re.search(r"\border\s*(?:#|number|id)\s*:?\s*D\d{2}-\d{7}-\d{7}\b", txt, re.IGNORECASE | re.ASCII):
-            return True
+        m_inline = re.search(
+            r"(?<!replacement\s)(?<!related\s)\border\s*(?:#|number|id)\s*:?\s*((?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7})\b",
+            txt,
+            re.IGNORECASE | re.ASCII,
+        )
+        if m_inline is not None:
+            return _DIGITAL_ORDER_ID_RE.fullmatch(m_inline.group(1)) is not None
         if re.fullmatch(r"(?:amazon\.com\s+)?order\s*(?:#|number|id)\s*:?", txt, re.IGNORECASE | re.ASCII):
             cur: Tag = tag
             for _ in range(4):
                 sib = cur.next_sibling
                 while sib is not None and not isinstance(sib, Tag):
+                    if isinstance(sib, (Comment, CData, ProcessingInstruction, Declaration)):
+                        sib = sib.next_sibling
+                        continue
                     if str(sib).strip():
                         sib = None
                         break
@@ -365,8 +377,8 @@ def _primary_order_id_is_digital(root: Tag) -> bool:
                 if isinstance(sib, Tag):
                     sib_txt = _norm_space(sib.get_text(" ", strip=True))
                     if sib_txt:
-                        if _DIGITAL_ORDER_ID_RE.fullmatch(sib_txt):
-                            return True
+                        if _ORDER_ID_ANY_RE.fullmatch(sib_txt):
+                            return _DIGITAL_ORDER_ID_RE.fullmatch(sib_txt) is not None
                         break
                 parent = cur.parent
                 if not isinstance(parent, Tag) or parent is root or _norm_space(parent.get_text(" ", strip=True)) != txt:

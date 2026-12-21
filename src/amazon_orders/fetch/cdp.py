@@ -27,8 +27,18 @@ from typing import Any
 from urllib.parse import urlsplit
 import warnings
 
-from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, Tag, XMLParsedAsHTMLWarning
+from bs4 import (
+    BeautifulSoup,
+    CData,
+    Comment,
+    Declaration,
+    MarkupResemblesLocatorWarning,
+    ProcessingInstruction,
+    Tag,
+    XMLParsedAsHTMLWarning,
+)
 
+from amazon_orders.html.detectors import _is_hidden_element
 from amazon_orders.sources import DEFAULT_MAX_HTML_BYTES
 
 from .errors import BrowserFetchError
@@ -887,26 +897,35 @@ def _needs_hydration_wait(html: str) -> bool:
     except Exception:
         return False
 
-    for tag in soup.find_all(["script", "style", "noscript", "template"]):
-        tag.decompose()
+    for node in list(soup.descendants):
+        if isinstance(node, (Comment, CData, ProcessingInstruction, Declaration)):
+            node.extract()
+
+    for tag in list(soup.find_all(True)):
+        if tag.decomposed:
+            continue
+        if tag.name in {"script", "style", "noscript", "template"} or _is_hidden_element(tag):
+            tag.decompose()
 
     # 1. Order-history `.csd-encrypted-sensitive` placeholders inside order cards
     for csd in soup.select(".order-card .csd-encrypted-sensitive, .js-order-card .csd-encrypted-sensitive, .csd-encrypted-sensitive"):
         if not csd.get_text(" ", strip=True):
             return True
 
-    # 2. 2026 Your Payments widget (`#cpefront-mpo-widget`): require an actual rendered tx row
-    #    (anchor with BOTH a money leaf AND order ID / date+tender) or an explicit empty state
+    # 2. 2026 Your Payments widget (`#cpefront-mpo-widget`):
+    #    - Wait if NO visible rendered tx row (or explicit empty state) exists yet, OR
+    #    - Wait if any visible anchor row carries an order ID without a rendered monetary leaf yet!
     tx_widget = soup.select_one("#cpefront-mpo-widget")
     if tx_widget is not None:
         w_text = " ".join(tx_widget.get_text(" ", strip=True).split())
         if _EMPTY_TX_HINT_RE.search(w_text) is None:
             has_rendered_row = False
+            has_loading_order_row = False
             for cand_a in tx_widget.find_all("a"):
                 has_money = False
                 has_oid = False
-                has_date = False
-                has_tender = False
+                date_ids: set[int] = set()
+                tender_ids: set[int] = set()
                 for leaf in cand_a.find_all(["div", "span"]):
                     if leaf.find(["div", "span", "table", "tr", "td"]) is not None:
                         continue
@@ -917,14 +936,15 @@ def _needs_hydration_wait(html: str) -> bool:
                         has_money = True
                     if not has_oid and _ORDER_ID_HINT_RE.search(l_txt) is not None:
                         has_oid = True
-                    if not has_date and _DATE_HINT_RE.search(l_txt) is not None:
-                        has_date = True
-                    if not has_tender and _TENDER_HINT_RE.search(l_txt) is not None:
-                        has_tender = True
-                if has_money and (has_oid or (has_date and has_tender)):
+                    if len(l_txt) <= 28 and _DATE_HINT_RE.search(l_txt) is not None:
+                        date_ids.add(id(leaf))
+                    if len(l_txt) <= 48 and _TENDER_HINT_RE.search(l_txt) is not None:
+                        tender_ids.add(id(leaf))
+                if has_oid and not has_money:
+                    has_loading_order_row = True
+                if has_money and (has_oid or any(d != t for d in date_ids for t in tender_ids)):
                     has_rendered_row = True
-                    break
-            if not has_rendered_row:
+            if has_loading_order_row or not has_rendered_row:
                 return True
 
     # 3. 2026 Order Details Payment Method Next.js widget (scoped strictly to the Payment Method section!)
@@ -936,6 +956,9 @@ def _needs_hydration_wait(html: str) -> bool:
                 continue
             sib = heading.next_sibling
             while sib is not None and not isinstance(sib, Tag):
+                if isinstance(sib, (Comment, CData, ProcessingInstruction, Declaration)):
+                    sib = sib.next_sibling
+                    continue
                 if str(sib).strip():
                     sib = None
                     break
@@ -1297,13 +1320,29 @@ class CdpBrowserTransport:
                     return True
                 return False
 
+            def _validate_html_utf8_and_size(raw_html: str) -> None:
+                try:
+                    byte_len = len(raw_html.encode("utf-8", errors="strict"))
+                except UnicodeEncodeError:
+                    raise BrowserFetchError(
+                        "dom_extract_failed",
+                        "Extracted DOM HTML contains invalid UTF-8 surrogates.",
+                    ) from None
+                if byte_len > self._max_html_bytes:
+                    raise BrowserFetchError(
+                        "page_too_large",
+                        f"Fetched HTML page exceeds maximum supported size of {self._max_html_bytes} bytes.",
+                    ) from None
+
             _check_pending_terminal_events()
+            _validate_html_utf8_and_size(html_text)
             if not _is_gate_or_redirect(final_url, html_text) and _needs_hydration_wait(html_text):
                 hydration_deadline = min(
                     deadline,
                     time.monotonic() + _DEFAULT_HYDRATION_WAIT_SECONDS,
                 )
                 while _needs_hydration_wait(html_text):
+                    _check_pending_terminal_events()
                     now = time.monotonic()
                     if now >= deadline:
                         raise BrowserFetchError(
@@ -1331,6 +1370,7 @@ class CdpBrowserTransport:
                             event_sink=pending_events,
                         )
                     except BrowserFetchError as poll_exc:
+                        _check_pending_terminal_events()
                         if (
                             poll_exc.code == "browser_timeout"
                             and hydration_deadline < deadline
@@ -1339,22 +1379,12 @@ class CdpBrowserTransport:
                             break
                         raise
                     _check_pending_terminal_events()
+                    _validate_html_utf8_and_size(html_text)
                     if _is_gate_or_redirect(final_url, html_text):
                         break
 
-            try:
-                html_byte_len = len(html_text.encode("utf-8", errors="strict"))
-            except UnicodeEncodeError:
-                raise BrowserFetchError(
-                    "dom_extract_failed",
-                    "Extracted DOM HTML contains invalid UTF-8 surrogates.",
-                ) from None
-
-            if html_byte_len > self._max_html_bytes:
-                raise BrowserFetchError(
-                    "page_too_large",
-                    f"Fetched HTML page exceeds maximum supported size of {self._max_html_bytes} bytes.",
-                ) from None
+            _check_pending_terminal_events()
+            _validate_html_utf8_and_size(html_text)
 
             return FetchedPage(
                 url=final_url,
