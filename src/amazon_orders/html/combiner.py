@@ -39,7 +39,7 @@ from amazon_orders.contract.models import _validate_namespace
 from amazon_orders.sources import PageDocument, PageFetcher, PageView
 
 from .errors import HtmlParseError
-from .parsers import parse_page
+from .parsers import breakdown_reconciles, parse_page
 from .types import ParsedOrderView, ParsedPage, ParsedTransactionRow
 
 _TModel = TypeVar("_TModel")
@@ -579,15 +579,18 @@ def _merge_order_views(
     dg_winner = _pick_best_view_for_section(ordered_views, "delivery_groups")
     adj_winner = _pick_best_view_for_section(ordered_views, "adjustments")
     if adj_winner.coverage.adjustments is not None and adj_winner.coverage.adjustments.state == "partial":
-        # No view has a complete breakdown: prefer the one that shows the most adjustment rows, so a
-        # view that omits a deduction never hides a view that has it.
+        # No view has a complete breakdown: prefer one whose rows add up to its own final total, so a
+        # view that omits a deduction never hides a view that has it. Ties keep the normal precedence.
         adj_winner = max(
             (
                 v
                 for v in ordered_views
                 if v.coverage.adjustments is not None and v.coverage.adjustments.state == "partial"
             ),
-            key=lambda v: (len(v.adjustments or ()), _section_rank(v, v.coverage.adjustments)),
+            key=lambda v: (
+                breakdown_reconciles(v.adjustments, v.totals, v.planned_tenders) is True,
+                _section_rank(v, v.coverage.adjustments),
+            ),
         )
     totals_winner = _pick_best_view_for_section(ordered_views, "totals")
 
@@ -699,6 +702,18 @@ def _merge_order_views(
                 view=totals_cov.view,
                 observed_at=totals_cov.observed_at,
             )
+
+    # Adjustments and totals can come from different views: never call a mismatched pair complete.
+    if (
+        adj_cov.state == "complete"
+        and breakdown_reconciles(selected_adjs, selected_totals, selected_tenders) is False
+    ):
+        adj_cov = CoverageEntry(
+            state="partial",
+            scope=adj_cov.scope,
+            view=adj_cov.view,
+            observed_at=adj_cov.observed_at,
+        )
 
     # Downgrade payments coverage from complete -> partial if ANY non-card planned tender type
     # (e.g. gift_card or rewards_points) lacks a matching observed DEBIT (charge) tender type!

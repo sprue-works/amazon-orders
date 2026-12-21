@@ -476,6 +476,62 @@ def test_view_missing_a_deduction_never_hides_it(
         assert order.data.coverage.adjustments.state == ("partial" if adj_type == "other" else "complete")
 
 
+_SUB, _GRAND = ("Item(s) Subtotal", "$10.00"), ("Grand Total", "$9.00")
+_PRIME = ("Prime Savings", "-$1.00")
+
+
+@pytest.mark.parametrize("deduction_on_invoice", [False, True])
+@pytest.mark.parametrize(
+    "other_view",
+    [
+        [_SUB, ("Shipping", "$0.00"), ("Tax", "$0.00"), _GRAND],
+        [("Gross Total", "$9.00"), _GRAND],
+        [("Tax", "$0.00"), _GRAND],
+    ],
+)
+def test_unbalanced_or_sparse_view_never_hides_unfamiliar_discount(
+    other_view: list[tuple[str, str]], deduction_on_invoice: bool
+) -> None:
+    full = [_SUB, _PRIME, _GRAND]
+    order = parse_pages(
+        [
+            _summary_page(other_view if deduction_on_invoice else full),
+            _summary_page(full if deduction_on_invoice else other_view, invoice=True),
+        ]
+    )[0]
+    assert isinstance(order.data, OrderData)
+    assert [(a.type, a.amount.amount) for a in order.data.adjustments or ()] == [("other", Decimal("-1.00"))]
+    assert order.data.coverage.adjustments is not None
+    assert order.data.coverage.adjustments.state == "partial"
+
+
+def test_stale_invoice_with_more_rows_does_not_replace_newer_discount() -> None:
+    stale = _summary_page(
+        [_SUB, ("Shipping", "$0.00"), ("Prime Savings", "-$2.00"), ("Grand Total", "$8.00")], invoice=True
+    )
+    newer = PageDocument(html=_summary_page([_SUB, _PRIME, _GRAND]).html, observed_at=OBS_T2)
+    order = parse_pages([stale, newer])[0]
+    assert isinstance(order.data, OrderData)
+    assert [a.amount.amount for a in order.data.adjustments or ()] == [Decimal("-1.00")]
+    assert [t.value.amount for t in order.data.totals or () if t.label == "Grand Total"] == [Decimal("9.00")]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [_SUB, ("Order Total Before Tax", "$10.00"), ("Tax", "$1.00"), ("Grand Total", "$11.00")],
+        [_SUB, ("Item(s) Subtotal", "$5.00"), ("Grand Total", "$15.00")],
+        [_SUB, ("Gift Card", "-$4.00"), ("Grand Total", "$6.00")],
+    ],
+)
+def test_balanced_summaries_keep_complete_coverage(rows: list[tuple[str, str]]) -> None:
+    order = parse_pages([_summary_page(rows)])[0]
+    assert isinstance(order.data, OrderData)
+    assert order.data.coverage.adjustments is not None and order.data.coverage.totals is not None
+    assert order.data.coverage.adjustments.state == "complete"
+    assert order.data.coverage.totals.state == "complete"
+
+
 def test_replacement_status_link_never_fabricates_refund_vs_issued_refund() -> None:
     # Replacement order alone MUST emit 0 refunds even though it has /spr/returns/status link
     replace_only = parse_pages([_doc("order_details_replacement_link.html", observed_at=OBS_T1)])
