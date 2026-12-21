@@ -68,13 +68,14 @@ _PAYMENT_HEADING_LABELS: frozenset[str] = frozenset(
 )
 _QUALIFIER_BEFORE_ORDER_LABEL_RE = re.compile(r"\b(?:replacement|related)\b", re.IGNORECASE)
 _PROMO_PROSE_RE = re.compile(
-    r"\b(?:apply\s+for|get\s+a\s+bonus|bonus|sign\s+up|earn\s+\$|limited[- ]time\s+offer|promo(?:tion)?|approved|instant\s+gift)\b",
+    r"\b(?:apply\s+for|get\s+a\s+bonus|offer\s+ends|sign\s+up|earn\s+\$|limited[- ]time\s+offer|instant\s+gift|get\s+approved)\b",
     re.IGNORECASE,
 )
 _WIDGET_ALLOWED_HREF_PREFIXES: tuple[str, ...] = (
     "/cpe/yourpayments",
     "/gp/your-account/order-details",
     "/your-orders/order-details",
+    "/gp/css/summary/print.html",
     "/gp/digital/your-account/order-summary.html",
     "/spr/returns",
     "/returns",
@@ -303,6 +304,13 @@ _DATE_DMY_TEXT_RE = re.compile(
 _DATE_SLASH_RE = re.compile(
     r"\b(?P<a>0?[1-9]|[12]\d|3[01])/(?P<b>0?[1-9]|[12]\d|3[01])/(?P<y>(?:19|20)\d{2})\b",
     re.ASCII,
+)
+_EXACT_DATE_ONLY_RE = re.compile(
+    rf"\A(?:(?:19|20)\d{{2}}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])|"
+    rf"(?:{_MONTH_ALT})\.?\s+(?:0?[1-9]|[12]\d|3[01]),?\s+(?:19|20)\d{{2}}|"
+    rf"(?:0?[1-9]|[12]\d|3[01])\s+(?:{_MONTH_ALT})\.?\s+(?:19|20)\d{{2}}|"
+    rf"(?:0?[1-9]|[12]\d|3[01])/(?:0?[1-9]|[12]\d|3[01])/(?:19|20)\d{{2}})\Z",
+    re.IGNORECASE | re.ASCII,
 )
 _PLACED_DATE_LABEL_RE = re.compile(
     r"(?:order\s+placed|ordered\s+on|placed\s+on|order\s+date)\s*:?\s*",
@@ -1001,12 +1009,10 @@ def _find_label_value_sibling(
 
     def _has_disallowed_ancestor_context(el: Tag) -> bool:
         anc: Tag | None = el
-        steps = 0
-        while isinstance(anc, Tag) and anc is not stop_at and steps < 4:
+        while isinstance(anc, Tag) and anc is not stop_at:
             if _has_disallowed_preceding_context(anc):
                 return True
             anc = anc.parent if isinstance(anc.parent, Tag) else None
-            steps += 1
         return False
 
     def _immediate_next_value(el: Tag) -> Tag | None:
@@ -1315,6 +1321,8 @@ def _extract_item_line(
             return True
         if el.find_parent(class_=re.compile(r"\ba-text-strike\b", re.IGNORECASE)) is not None:
             return True
+        if el.find_parent(attrs={"data-a-strike": re.compile(r"\Atrue\Z", re.IGNORECASE)}) is not None:
+            return True
         return False
 
     def _extract_price_text(el: Tag) -> str:
@@ -1566,28 +1574,85 @@ def _extract_payment_section_tenders(
     if not payment_containers:
         return results
 
-    def _segments_from_entry(entry_tag: Tag) -> list[str]:
-        """Split a single inline entry on `<br>` boundaries so two `<br>`-separated tenders don't collapse."""
+    def _br_segment_pairs(entry_tag: Tag) -> list[tuple[str, MoneyMagnitude | None]]:
+        """Split an entry on `<br>` boundaries, scoping amount extraction strictly to each segment."""
         if entry_tag.find("br") is None:
             t = _norm_space(entry_tag.get_text(" ", strip=True))
-            return [t] if t else []
-        segs: list[str] = []
-        buf: list[str] = []
-        for node in entry_tag.descendants:
-            if isinstance(node, Tag):
-                if node.name == "br":
-                    part = _norm_space(" ".join(buf))
-                    if part:
-                        segs.append(part)
-                    buf.clear()
-            elif not isinstance(node, (Comment, CData, ProcessingInstruction, Declaration)):
-                s = str(node).strip()
-                if s:
-                    buf.append(s)
-        tail = _norm_space(" ".join(buf))
-        if tail:
-            segs.append(tail)
-        return segs
+            if not t:
+                return []
+            mag = _extract_planned_tender_amount(
+                entry_tag,
+                entry_text=t,
+                source_label=source_label,
+                view=view,
+            )
+            return [(t, mag)]
+
+        # Group direct children into `<br>`-delimited slices so each tender keeps ONLY its own amount!
+        slices: list[list[Any]] = [[]]
+        for child in entry_tag.children:
+            if isinstance(child, Tag) and child.name == "br":
+                slices.append([])
+            else:
+                slices[-1].append(child)
+
+        pairs: list[tuple[str, MoneyMagnitude | None]] = []
+        for sl in slices:
+            text_parts: list[str] = []
+            seg_mag: MoneyMagnitude | None = None
+            for node in sl:
+                if isinstance(node, (Comment, CData, ProcessingInstruction, Declaration)):
+                    continue
+                if isinstance(node, Tag):
+                    nt = _norm_space(node.get_text(" ", strip=True))
+                    if nt:
+                        text_parts.append(nt)
+                    if seg_mag is None:
+                        node_cls = {str(c).lower() for c in (node.get("class") or [])}
+                        is_direct_amt_node = (
+                            bool(node_cls & {"tender-amount", "payment-amount"})
+                            or str(node.get("data-component", "")).lower() == "tender-amount"
+                        )
+                        if is_direct_amt_node:
+                            parsed_direct = _parse_money(nt, full_match_only=True)
+                            if parsed_direct is not None:
+                                seg_mag = _build(
+                                    MoneyMagnitude,
+                                    {"amount": parsed_direct[0].copy_abs(), "currency": parsed_direct[1]},
+                                    source_label=source_label,
+                                    view=view,
+                                )
+                        elif (
+                            node.select_one(".tender-amount, .payment-amount, [data-component='tender-amount']")
+                            is not None
+                            or (isinstance(node.get("data-amount"), str) and str(node.get("data-amount")).strip())
+                        ):
+                            seg_mag = _extract_planned_tender_amount(
+                                node,
+                                entry_text=nt,
+                                source_label=source_label,
+                                view=view,
+                            )
+                else:
+                    s = _norm_space(str(node))
+                    if s:
+                        text_parts.append(s)
+            seg_text = _norm_space(" ".join(text_parts))
+            if not seg_text:
+                continue
+            if seg_mag is None and ":" in seg_text and not _TENDER_LIMIT_PROSE_RE.search(seg_text):
+                left, right = seg_text.rsplit(":", 1)
+                if "," not in left and not _TENDER_LIMIT_PROSE_RE.search(left):
+                    parsed = _parse_money(right.strip(), full_match_only=True)
+                    if parsed is not None:
+                        seg_mag = _build(
+                            MoneyMagnitude,
+                            {"amount": parsed[0].copy_abs(), "currency": parsed[1]},
+                            source_label=source_label,
+                            view=view,
+                        )
+            pairs.append((seg_text, seg_mag))
+        return pairs
 
     seen_elem_ids: set[int] = set()
     for pc in payment_containers:
@@ -1608,27 +1673,56 @@ def _extract_payment_section_tenders(
             entries = leaf_divs if leaf_divs else [pc]
 
         pc_tenders: list[tuple[TenderHint, MoneyMagnitude | None]] = []
+        # Track whether the IMMEDIATELY preceding non-empty segment was a bare network-only card tender
+        # or a contact-prose label (e.g. `<div>Contact phone</div>` preceding `<div>ending in 9876</div>`).
+        prev_was_bare_network = False
+        prev_was_contact_prose = False
         for entry in entries:
             if id(entry) in seen_elem_ids:
                 continue
             seen_elem_ids.add(id(entry))
-            for text in _segments_from_entry(entry):
+            seg_pairs = _br_segment_pairs(entry)
+            if not seg_pairs:
+                continue
+            # If an innermost `<p>` inside a single-tender `<li>`/`<tr>` has no amount, allow inheriting
+            # a sibling `.tender-amount`/`.payment-amount` on that immediate `<li>`/`<tr>` container.
+            parent_fallback_mag: MoneyMagnitude | None = None
+            if len(seg_pairs) == 1 and seg_pairs[0][1] is None and isinstance(entry.parent, Tag) and entry.parent.name in {"li", "tr"}:
+                parent_inner = [e for e in entries if e.parent is entry.parent]
+                if len(parent_inner) == 1:
+                    parent_fallback_mag = _extract_planned_tender_amount(
+                        entry.parent,
+                        entry_text=_norm_space(entry.parent.get_text(" ", strip=True)),
+                        source_label=source_label,
+                        view=view,
+                    )
+
+            for text, mag in seg_pairs:
+                if mag is None and parent_fallback_mag is not None:
+                    mag = parent_fallback_mag
+                has_contact = _CONTACT_PROSE_RE.search(text) is not None
+                if has_contact:
+                    prev_was_bare_network = False
                 hint = _parse_tender_hint(text, source_label=source_label, view=view)
                 if hint is None:
+                    prev_was_bare_network = False
+                    prev_was_contact_prose = has_contact
                     continue
-                mag = _extract_planned_tender_amount(
-                    entry,
-                    entry_text=text,
-                    source_label=source_label,
-                    view=view,
-                )
-                # Coalesce split sibling divs `<div>Prime Visa</div><div>ending in 4242</div>` into 1 card tender
+                # Reject a bare `ending in 9876` (no network/card keyword) immediately after contact prose!
                 if (
-                    pc_tenders
-                    and pc_tenders[-1][0].type == "card"
-                    and pc_tenders[-1][0].network is not None
-                    and pc_tenders[-1][0].last4 is None
-                    and pc_tenders[-1][1] is None
+                    prev_was_contact_prose
+                    and hint.type == "card"
+                    and hint.network is None
+                    and not _CARD_GENERIC_RE.search(text.lower())
+                ):
+                    prev_was_bare_network = False
+                    prev_was_contact_prose = False
+                    continue
+                prev_was_contact_prose = False
+                # Coalesce IMMEDIATELY adjacent split divs `<div>Prime Visa</div><div>ending in 4242</div>`
+                if (
+                    prev_was_bare_network
+                    and pc_tenders
                     and hint.type == "card"
                     and hint.network is None
                     and hint.last4 is not None
@@ -1641,8 +1735,15 @@ def _extract_payment_section_tenders(
                         view=view,
                     )
                     pc_tenders[-1] = (merged_hint, mag)
+                    prev_was_bare_network = False
                 else:
                     pc_tenders.append((hint, mag))
+                    prev_was_bare_network = (
+                        hint.type == "card"
+                        and hint.network is not None
+                        and hint.last4 is None
+                        and mag is None
+                    )
         results.extend(pc_tenders)
 
     return results
@@ -2049,8 +2150,9 @@ _ITEM_SELECTOR = (
 def _is_inside_upsell_section(el: Tag, *, stop_at: Tag) -> bool:
     """Return True if `el` sits inside a recommendation / carousel / 'Buy it again' upsell region.
 
-    Checks class markers on ancestors up to `stop_at` and ONLY headings that precede `el` within
-    the same ancestor box (never headings appearing AFTER `el` and never sibling sections on `stop_at`).
+    Checks class markers on ancestors up to `stop_at`, and inspects ONLY the nearest preceding
+    section heading within each ancestor (including direct siblings inside `stop_at`), stopping
+    as soon as a non-upsell heading (e.g. `<h4>Cancelled Items</h4>` or `<h3>Delivered</h3>`) is seen.
     """
     child_branch: Tag = el
     cur: Tag | None = el
@@ -2058,23 +2160,24 @@ def _is_inside_upsell_section(el: Tag, *, stop_at: Tag) -> bool:
         cls_tokens = {str(c).lower() for c in (cur.get("class") or [])}
         if cls_tokens & _UPSELL_CLASS_TOKENS:
             return True
-        if cur is stop_at:
-            break
-        # Check preceding siblings of `child_branch` inside `cur` for upsell section headings
         if cur is not el:
             prev = child_branch.previous_sibling
             while prev is not None:
                 if isinstance(prev, Tag):
                     if prev.name in _HEADING_TAGS:
-                        if _UPSELL_SECTION_RE.search(_norm_space(prev.get_text(" ", strip=True))):
-                            return True
-                    else:
-                        # A preceding header wrapper (e.g. `<div><h3>Buy it again</h3></div>`) with no item grids
-                        if prev.select_one(".a-fixed-left-grid, .order-item, .item-row") is None:
-                            for h in prev.find_all(list(_HEADING_TAGS)):
-                                if _UPSELL_SECTION_RE.search(_norm_space(h.get_text(" ", strip=True))):
-                                    return True
+                        h_txt = _norm_space(prev.get_text(" ", strip=True))
+                        if h_txt:
+                            return _UPSELL_SECTION_RE.search(h_txt) is not None
+                    elif prev.select_one(".a-fixed-left-grid, .order-item, .item-row") is None:
+                        headings = prev.find_all(list(_HEADING_TAGS))
+                        if headings:
+                            # Inspect nearest heading (last heading in this preceding header wrapper)
+                            h_txt = _norm_space(headings[-1].get_text(" ", strip=True))
+                            if h_txt:
+                                return _UPSELL_SECTION_RE.search(h_txt) is not None
                 prev = prev.previous_sibling
+        if cur is stop_at:
+            break
         child_branch = cur
         cur = cur.parent if isinstance(cur.parent, Tag) else None
     return False
@@ -3107,9 +3210,12 @@ def _parse_related_transactions(
             row_els.append(tr)
 
     # 2026 React/Next.js Your Payments widget (`#cpefront-mpo-widget`) renders transaction rows as `<a role="link">`.
-    # Require a full-match monetary leaf (signed OR unsigned so unsigned rows fail closed rather than vanishing!)
-    # PLUS corroborating transaction evidence (order ID, OR distinct non-promotional standalone date & tender leaves)
-    # and reject promotional destinations/prose so banners never fabricate refunds.
+    # Order-ID-first discovery:
+    # - Any anchor with a full-match monetary element (including wrapped `<div>-$25.00<span></span></div>`) AND an
+    #   order ID is ALWAYS recognized as a transaction row (so real rows with "Promotion applied", "Refund approved",
+    #   or arbitrary order hrefs are never dropped, while `/spr/returns` rows still fail closed cleanly!).
+    # - For unlinked rows (no order ID), require non-promotional href + non-promotional prose + an exact standalone
+    #   date leaf AND a distinct concise tender leaf so promo banners never fabricate refunds.
     widget_row_ids: set[int] = set()
     for widget in soup.select("#cpefront-mpo-widget"):
         for cand_a in widget.find_all("a"):
@@ -3119,6 +3225,35 @@ def _parse_related_transactions(
                 id(desc) in seen_row_ids for desc in cand_a.find_all(True)
             ):
                 continue
+
+            has_money_el = False
+            for cell in cand_a.find_all(["div", "span"]):
+                if _is_allocation_or_non_tx_element(cell, stop_at=cand_a):
+                    continue
+                c_txt = _norm_space(cell.get_text(" ", strip=True))
+                if c_txt and _parse_money(c_txt, full_match_only=True) is not None:
+                    has_money_el = True
+                    break
+            if not has_money_el:
+                continue
+
+            has_order_id = bool(_extract_allowlisted_href_order_ids(cand_a))
+            if not has_order_id:
+                for cell in cand_a.find_all(["div", "span"]):
+                    if cell.find(["table", "tr", "td"]) is not None:
+                        continue
+                    c_txt = _norm_space(cell.get_text(" ", strip=True))
+                    if c_txt and not _SENSITIVE_TOKEN_RE.search(c_txt) and _extract_order_ids(c_txt):
+                        has_order_id = True
+                        break
+
+            if has_order_id:
+                seen_row_ids.add(id(cand_a))
+                widget_row_ids.add(id(cand_a))
+                row_els.append(cand_a)
+                continue
+
+            # Unlinked anchor (no order ID): strict anti-promo checks + exact standalone date & distinct tender leaves
             href = str(cand_a.get("href", "")).strip()
             if href and href != "#":
                 try:
@@ -3130,8 +3265,7 @@ def _parse_related_transactions(
             cand_text = _norm_space(cand_a.get_text(" ", strip=True))
             if _PROMO_PROSE_RE.search(cand_text):
                 continue
-            has_money_leaf = False
-            has_order_id = bool(_extract_allowlisted_href_order_ids(cand_a))
+
             date_leaf_ids: set[int] = set()
             tender_leaf_ids: set[int] = set()
             for leaf in cand_a.find_all(["div", "span"]):
@@ -3140,20 +3274,13 @@ def _parse_related_transactions(
                 l_txt = _norm_space(leaf.get_text(" ", strip=True))
                 if not l_txt:
                     continue
-                if not has_money_leaf and _parse_money(l_txt, full_match_only=True) is not None:
-                    has_money_leaf = True
-                if not has_order_id and _extract_order_ids(l_txt):
-                    has_order_id = True
-                # Standalone date leaf (concise date token, never promotional sentence!)
-                if len(l_txt) <= 28 and _parse_date(l_txt, prefer_dmy=prefer_dmy) is not None:
+                # Strict exact standalone date leaf (rejects `"Offer ends Dec 31, 2026"`)
+                if _EXACT_DATE_ONLY_RE.fullmatch(l_txt) and _parse_date(l_txt, prefer_dmy=prefer_dmy) is not None:
                     date_leaf_ids.add(id(leaf))
-                # Standalone tender leaf (concise tender label, distinct from date leaf)
+                # Standalone tender leaf distinct from date leaf
                 if len(l_txt) <= 48 and _parse_tender_hint(l_txt, source_label=source_label, view=view) is not None:
                     tender_leaf_ids.add(id(leaf))
-            has_distinct_date_and_tender = any(
-                d_id != t_id for d_id in date_leaf_ids for t_id in tender_leaf_ids
-            )
-            if has_money_leaf and (has_order_id or has_distinct_date_and_tender):
+            if any(d_id != t_id for d_id in date_leaf_ids for t_id in tender_leaf_ids):
                 seen_row_ids.add(id(cand_a))
                 widget_row_ids.add(id(cand_a))
                 row_els.append(cand_a)

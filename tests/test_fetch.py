@@ -2027,6 +2027,9 @@ def test_cdp_hydration_wait_and_2026_max_pages_defaults() -> None:
     assert _needs_hydration_wait('<div id="orderDetails"><h5>Payment method</h5><!--$--><div><div id="upx-nextjs-scripts"></div><span hidden>Prime Visa ending in 4242</span></div></div>') is True
     assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><a hidden><div>Order # 111-0000001-0000001</div><div>-$9.77</div></a></div>') is True
     assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><a><div>Order # 111-0000001-0000001</div><div>-$9.77</div></a><a><div>Order # 111-0000002-0000002</div><div>Loading...</div></a></div>') is True
+    assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><a href="/promo"><span>Dec 18, 2026</span><span>Prime Visa</span><span>+$50.00</span></a></div>') is True
+    assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><a><div>Order # 111-0000001-0000001</div><div>-$9.77</div></a><a href="/gp/your-account/order-details?orderID=111-0000002-0000002"><div>Loading...</div></a></div>') is True
+    assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><a><div>Order # 111-0000001-0000001</div><div>-$25.00<span></span></div></a></div>') is False
     assert _needs_hydration_wait('<div id="orderDetails"><h5>Payment method</h5><div><div id="upx-nextjs-scripts"></div><span>Prime Visa ending in 4242</span></div></div>') is False
     assert _needs_hydration_wait(_fixture_html("order_details_standard.html")) is False
 

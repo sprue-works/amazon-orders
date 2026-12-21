@@ -340,9 +340,13 @@ _ORDER_ID_ANY_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7}
 
 def _primary_order_id_is_digital(root: Tag) -> bool:
     """Check whether the primary order ID (in header/.order-id or Order # sibling, NOT arbitrary body refs) is D01-."""
+    root_attr_oid = root.get("data-order-id")
+    if isinstance(root_attr_oid, str) and _ORDER_ID_ANY_RE.search(root_attr_oid):
+        return _DIGITAL_ORDER_ID_RE.search(root_attr_oid) is not None
     oid_el = root.select_one(
         ".order-id, #order-id, [data-component='order-id'], [data-component='orderId'], "
-        "[data-testid='order-id'], .order-header [data-order-id]"
+        "[data-testid='order-id'], .order-header [data-order-id], "
+        "#orderDetails[data-order-id], #printable-invoice[data-order-id]"
     )
     if oid_el is not None:
         attr_oid = oid_el.get("data-order-id")
@@ -363,6 +367,26 @@ def _primary_order_id_is_digital(root: Tag) -> bool:
         if m_inline is not None:
             return _DIGITAL_ORDER_ID_RE.fullmatch(m_inline.group(1)) is not None
         if re.fullmatch(r"(?:amazon\.com\s+)?order\s*(?:#|number|id)\s*:?", txt, re.IGNORECASE | re.ASCII):
+            # Reject when an enclosing ancestor is preceded by `related` / `replacement`
+            disqualified = False
+            anc: Tag | None = tag
+            while isinstance(anc, Tag) and anc is not root:
+                prev = anc.previous_sibling
+                while prev is not None:
+                    if isinstance(prev, (Comment, CData, ProcessingInstruction, Declaration)):
+                        prev = prev.previous_sibling
+                        continue
+                    p_txt = _norm_space(prev.get_text(" ", strip=True) if isinstance(prev, Tag) else str(prev))
+                    if p_txt:
+                        if re.search(r"\b(?:replacement|related)\b", p_txt, re.IGNORECASE):
+                            disqualified = True
+                        break
+                    prev = prev.previous_sibling
+                if disqualified:
+                    break
+                anc = anc.parent if isinstance(anc.parent, Tag) else None
+            if disqualified:
+                continue
             cur: Tag = tag
             for _ in range(4):
                 sib = cur.next_sibling
