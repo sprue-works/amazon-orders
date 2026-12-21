@@ -19,6 +19,7 @@ import hmac
 import json
 import math
 import os
+import re
 import socket
 import struct
 import time
@@ -843,6 +844,42 @@ class _LoopbackWebSocket:
         self._mark_closed()
 
 
+_DEFAULT_HYDRATION_WAIT_SECONDS = 5.0
+_HYDRATION_POLL_INTERVAL_SECONDS = 0.15
+_EMPTY_CSD_SENSITIVE_RE = re.compile(
+    r'class=["\'][^"\']*\bcsd-encrypted-sensitive\b[^"\']*["\'][^>]*>\s*</',
+    re.IGNORECASE,
+)
+_SIGNED_MONEY_HINT_RE = re.compile(r"[+\u2212-]\s*(?:US\$|CA\$|AU\$|CDN\$|NZ\$|C\$|A\$|[$£€¥])\s*\d")
+_ORDER_ID_HINT_RE = re.compile(r"\b(?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7}\b", re.ASCII)
+_EMPTY_TX_HINT_RE = re.compile(r"\b(?:0\s+transactions|no\s+(?:payment\s+|credit\s+card\s+)?transactions)\b", re.IGNORECASE)
+_TENDER_HINT_RE = re.compile(
+    r"\b(?:ending\s+in|gift\s+card|visa|mastercard|discover|american\s+express|amex|jcb|bank\s+account|rewards?\s+points)\b",
+    re.IGNORECASE,
+)
+
+
+def _needs_hydration_wait(html: str) -> bool:
+    """Return True when Amazon client-side widgets appear unhydrated immediately after load."""
+    if "csd-encrypted-sensitive" in html and _EMPTY_CSD_SENSITIVE_RE.search(html) is not None:
+        return True
+    if 'id="cpefront-mpo-widget"' in html or "id='cpefront-mpo-widget'" in html:
+        if (
+            _SIGNED_MONEY_HINT_RE.search(html) is None
+            and _ORDER_ID_HINT_RE.search(html) is None
+            and _EMPTY_TX_HINT_RE.search(html) is None
+        ):
+            return True
+    if (
+        ('id="orderDetails"' in html or "id='orderDetails'" in html)
+        and ('id="upx-nextjs-scripts"' in html or "id='upx-nextjs-scripts'" in html)
+        and "Payment Method" in html
+        and _TENDER_HINT_RE.search(html) is None
+    ):
+        return True
+    return False
+
+
 class CdpBrowserTransport:
     """Loopback-only Chrome DevTools Protocol transport implementing `BrowserTransport`."""
 
@@ -1158,6 +1195,25 @@ class CdpBrowserTransport:
                     "navigation_failed",
                     "Ephemeral browser tab did not leave about:blank after navigation.",
                 ) from None
+
+            if _needs_hydration_wait(html_text):
+                hydration_deadline = min(
+                    deadline,
+                    time.monotonic() + _DEFAULT_HYDRATION_WAIT_SECONDS,
+                )
+                while _needs_hydration_wait(html_text):
+                    remaining = hydration_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(_HYDRATION_POLL_INTERVAL_SECONDS, remaining))
+                    if time.monotonic() >= deadline:
+                        break
+                    final_url, html_text = self._extract_dom(
+                        ws,
+                        session_id=session_id,
+                        deadline=deadline,
+                        event_sink=pending_events,
+                    )
 
             try:
                 html_byte_len = len(html_text.encode("utf-8", errors="strict"))

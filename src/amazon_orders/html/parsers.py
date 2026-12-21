@@ -55,6 +55,17 @@ _LABELED_ORDER_ID_RE = re.compile(
     r"(?<!replacement\s)(?<!related\s)\b(?:amazon\.com\s+)?order\s*(?:#|number|id)\s*:?\s*((?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7})\b",
     re.IGNORECASE | re.ASCII,
 )
+_ORDER_ID_LABEL_ONLY_RE = re.compile(
+    r"\A(?:amazon\.com\s+)?order\s*(?:#|number|id)\s*:?\Z",
+    re.IGNORECASE | re.ASCII,
+)
+_PAYMENT_HEADING_LABELS: frozenset[str] = frozenset(
+    {
+        "payment method",
+        "payment methods",
+        "payment information",
+    }
+)
 _ASIN_RE = re.compile(r"\A(?:B0[A-Z0-9]{8}|\d{9}[\dX])\Z", re.ASCII)
 _PRODUCT_PATH_RE = re.compile(
     r"\A(?:/[^/?#]+)*/(?:dp|gp/product|gp/aw/d|exec/obidos/ASIN|o/ASIN)/([A-Za-z0-9]{10})(?:/.*)?\Z",
@@ -273,8 +284,8 @@ _TENDER_LIMIT_PROSE_RE = re.compile(
 _MASKED_LAST4_RE = re.compile(
     r"(?:"
     r"(?:\|\s*)?(?:ending\s+(?:in|with)|last\s+(?:4\s+)?digits\s*[:#]?|last\s+4\s*[:#]?)\s*|"
-    r"(?:[•*]{4}[\s-]*){1,3}|"
-    r"(?:\*{2,12}|•{2,12}|[xX]{2,12})[\s-]*"
+    r"(?:[•·●*]{4}[\s-]*){1,3}|"
+    r"(?:\*{2,12}|[•·●]{2,12}|[xX]{2,12})[\s-]*"
     r")(?P<digits>\d{4})(?!\d)",
     re.IGNORECASE | re.ASCII,
 )
@@ -863,12 +874,50 @@ def _extract_merchant(soup: BeautifulSoup | Tag, *, source_label: str | None, vi
     return None
 
 
+def _find_label_value_sibling(
+    tag: Tag,
+    *,
+    label_text: str,
+    value_tags: tuple[str, ...],
+) -> Tag | None:
+    """Find the value sibling for a label element, climbing pure single-label wrappers (e.g. `<div><span>Order #</span></div>`)."""
+    def _next_nonempty(el: Tag) -> Tag | None:
+        skipped_empty = 0
+        sib = el.find_next_sibling(list(value_tags))
+        while sib is not None:
+            if _norm_space(sib.get_text(" ", strip=True)):
+                return sib
+            skipped_empty += 1
+            if skipped_empty > 2:
+                return None
+            sib = sib.find_next_sibling(list(value_tags))
+        return None
+
+    direct = _next_nonempty(tag)
+    if direct is not None:
+        return direct
+
+    cur: Tag = tag
+    for _ in range(3):
+        parent = cur.parent
+        if not isinstance(parent, Tag) or parent.name not in {"div", "td", "th", "dt", "li", "span", "p"}:
+            break
+        if _norm_space(parent.get_text(" ", strip=True)) != label_text:
+            break
+        cur = parent
+        sib = _next_nonempty(cur)
+        if sib is not None:
+            return sib
+    return None
+
+
 def _extract_order_id_from_page(soup: BeautifulSoup, *, source_label: str | None, view: str) -> str:
     # 1. Explicit selectors in strict priority order (prevents an unrelated early [data-order-id] hijacking)
     for selector in (
         "#order-id",
         ".order-id",
         "[data-component='order-id']",
+        "[data-component='orderId']",
         "[data-testid='order-id']",
         ".order-header [data-order-id]",
         "#orderDetails[data-order-id]",
@@ -887,17 +936,33 @@ def _extract_order_id_from_page(soup: BeautifulSoup, *, source_label: str | None
             return ids[0]
 
     # 2. Leaf-only elements matching strict adjacent label pattern "Order #: <ID>" / "Order Number: <ID>"
+    #    OR a pure label wrapper ("Order #") immediately followed by a sibling containing the order ID.
     labeled_candidates: list[str] = []
-    for tag in soup.find_all(["h1", "h2", "span", "div", "p", "td", "th", "dd", "li", "b", "strong"]):
+    for tag in soup.find_all(["h1", "h2", "span", "div", "p", "td", "th", "dt", "dd", "li", "b", "strong"]):
         if tag.find(_BLOCK_TAGS) is not None:
             continue
         txt = _norm_space(tag.get_text(" ", strip=True))
         if _SENSITIVE_TOKEN_RE.search(txt):
             continue
+        matched_inline = False
         for m in _LABELED_ORDER_ID_RE.finditer(txt):
+            matched_inline = True
             oid = m.group(1)
             if oid not in labeled_candidates:
                 labeled_candidates.append(oid)
+        if not matched_inline and _ORDER_ID_LABEL_ONLY_RE.fullmatch(txt):
+            sib = _find_label_value_sibling(
+                tag,
+                label_text=txt,
+                value_tags=("span", "bdi", "div", "td", "dd", "li", "p", "b", "strong"),
+            )
+            if sib is not None and sib.find(_BLOCK_TAGS) is None:
+                sib_txt = _norm_space(sib.get_text(" ", strip=True))
+                if not _SENSITIVE_TOKEN_RE.search(sib_txt):
+                    sib_ids = _extract_order_ids(sib_txt)
+                    if len(sib_ids) == 1 and _ORDER_ID_EXACT_RE.fullmatch(sib_txt):
+                        if sib_ids[0] not in labeled_candidates:
+                            labeled_candidates.append(sib_ids[0])
 
     if len(labeled_candidates) == 1:
         return labeled_candidates[0]
@@ -933,7 +998,7 @@ def _extract_placed_date(container: Tag, *, prefer_dmy: bool = False) -> _dt.dat
         if dt is not None:
             return dt
 
-    # Leaf-only scan parsing strictly from text AFTER the placed-date label (or next sibling)
+    # Leaf-only scan parsing strictly from text AFTER the placed-date label (or next sibling / wrapper sibling)
     for tag in container.find_all(["span", "div", "p", "td", "th", "dt", "dd", "li"]):
         if tag.find(_BLOCK_TAGS) is not None:
             continue
@@ -949,7 +1014,11 @@ def _extract_placed_date(container: Tag, *, prefer_dmy: bool = False) -> _dt.dat
             # First element carried non-empty unparseable text (e.g. "Order placed: TBD");
             # do NOT fall through to an unrelated sibling like "Delivered January 7, 2026"!
             continue
-        nxt = tag.find_next_sibling(["td", "dd", "span", "div"])
+        nxt = _find_label_value_sibling(
+            tag,
+            label_text=txt,
+            value_tags=("td", "dd", "span", "div", "li", "p"),
+        )
         if nxt is not None and nxt.find(_BLOCK_TAGS) is None:
             sib_txt = _norm_space(nxt.get_text(" ", strip=True))
             if not re.search(r"\b(?:delivered|shipped|arriving|return|refund)\b", sib_txt, re.IGNORECASE):
@@ -1015,7 +1084,9 @@ def _extract_item_line(
         if _ASCII_POS_INT_RE.fullmatch(q_raw):
             qty = int(q_raw)
     if qty is None:
-        qty_el = item_el.select_one(".item-qty, .qty, .quantity, [data-component='item-qty']")
+        qty_el = item_el.select_one(
+            ".item-qty, .qty, .quantity, .item-view-qty, .product-image__qty, [data-component='item-qty']"
+        )
         if qty_el is not None:
             q_txt = _norm_space(qty_el.get_text(" ", strip=True))
             if _ASCII_POS_INT_RE.fullmatch(q_txt):
@@ -1080,10 +1151,16 @@ def _extract_item_line(
     extended_price: MoneyMagnitude | None = None
 
     unit_el = item_el.select_one(
-        ".unit-price, .item-price, .a-color-price, [data-component='unit-price'], td.price"
+        ".unit-price, .item-price, .a-price, .a-color-price, [data-component='unit-price'], td.price"
     )
     if unit_el is not None:
-        parsed_money = _parse_money(unit_el.get_text(" ", strip=True))
+        offscreen_el = unit_el.select_one(".a-offscreen")
+        unit_raw = (
+            offscreen_el.get_text(" ", strip=True)
+            if offscreen_el is not None
+            else unit_el.get_text(" ", strip=True)
+        )
+        parsed_money = _parse_money(unit_raw)
         if parsed_money is not None and parsed_money[0] >= 0:
             unit_price = _build(
                 MoneyMagnitude,
@@ -1161,8 +1238,8 @@ def _extract_summary_rows(
                     label_text = _norm_space(cells[0].get_text(" ", strip=True)).rstrip(":")
                     amount_text = _norm_space(cells[-1].get_text(" ", strip=True))
             else:
-                label_el = row_el.select_one(".summary-label, .label")
-                value_el = row_el.select_one(".summary-value, .value, .amount")
+                label_el = row_el.select_one(".summary-label, .od-line-item-row-label, .label")
+                value_el = row_el.select_one(".summary-value, .od-line-item-row-content, .value, .amount")
                 if label_el is None or value_el is None:
                     direct_cols = row_el.find_all(["div", "span"], recursive=False)
                     if len(direct_cols) >= 2:
@@ -1255,22 +1332,60 @@ def _extract_payment_section_tenders(
 ) -> list[tuple[TenderHint, MoneyMagnitude | None]]:
     """Extract planned tenders from payment-method sections on order details / printable invoices."""
     results: list[tuple[TenderHint, MoneyMagnitude | None]] = []
-    payment_containers = container.select(
-        "#paymentMethod, .payment-method, .payment-methods, .payment-info, "
-        "[data-component='payment-method'], [data-component='planned-tenders'], .pmts-instrument"
+    payment_containers: list[Tag] = list(
+        container.select(
+            "#paymentMethod, .payment-method, .payment-methods, .payment-info, "
+            "[data-component='payment-method'], [data-component='planned-tenders'], .pmts-instrument"
+        )
     )
+    seen_container_ids = {id(pc) for pc in payment_containers}
+    for heading in container.find_all(["h2", "h3", "h4", "h5", "h6"]):
+        h_txt = _norm_space(heading.get_text(" ", strip=True)).rstrip(":").lower()
+        if h_txt not in _PAYMENT_HEADING_LABELS:
+            continue
+        sib = heading.find_next_sibling(["div", "section", "ul", "ol", "p", "table"])
+        if sib is not None and id(sib) not in seen_container_ids:
+            seen_container_ids.add(id(sib))
+            payment_containers.append(sib)
+
     if not payment_containers:
         return results
 
     seen_elem_ids: set[int] = set()
     for pc in payment_containers:
         entries = pc.select(".planned-tender, .tender-row, .payment-row, li, tr, p, div.method")
+        used_leaf_fallback = False
         if not entries:
-            entries = [pc]
+            # Prefer leaf block divs (keeps sibling <span>Prime Visa</span><span>ending in 4242</span> together)
+            leaf_divs = [
+                el
+                for el in pc.find_all("div")
+                if el.find(["div", "li", "tr", "p", "table", "section"]) is None
+                and _norm_space(el.get_text(" ", strip=True))
+            ]
+            if leaf_divs:
+                entries = leaf_divs
+                used_leaf_fallback = True
+            else:
+                leaf_spans = [
+                    el
+                    for el in pc.find_all("span")
+                    if el.find(["span", "div", "li", "tr", "p"]) is None
+                    and _norm_space(el.get_text(" ", strip=True))
+                ]
+                if leaf_spans:
+                    entries = leaf_spans
+                    used_leaf_fallback = True
+                else:
+                    entries = [pc]
         for entry in entries:
             if id(entry) in seen_elem_ids:
                 continue
-            if entry is not pc and entry.select_one(".planned-tender, .tender-row, .payment-row, li, tr"):
+            if (
+                not used_leaf_fallback
+                and entry is not pc
+                and entry.select_one(".planned-tender, .tender-row, .payment-row, li, tr")
+            ):
                 continue
             seen_elem_ids.add(id(entry))
             text = _norm_space(entry.get_text(" ", strip=True))
@@ -1688,6 +1803,39 @@ _ITEM_SELECTOR = (
 )
 
 
+def _select_order_detail_shipments(root: Tag) -> list[Tag]:
+    """Select outermost shipment containers, supporting both classic `.shipment` and 2026 `#shipment-top-row` boxes."""
+    explicit = _select_outermost(root, _SHIPMENT_SELECTOR)
+    if explicit:
+        return explicit
+    boxes = [
+        box
+        for box in root.select(".a-box")
+        if box.select_one("#shipment-top-row, .od-status-message") is not None
+    ]
+    if len(boxes) <= 1:
+        return boxes
+    box_ids = {id(b) for b in boxes}
+    return [b for b in boxes if not any(id(p) in box_ids for p in b.parents)]
+
+
+def _select_order_detail_items(root: Tag, *, exclude_subtotals: bool = False) -> list[Tag]:
+    """Select outermost order item rows, supporting both classic `.item-row` and 2026 `.a-fixed-left-grid` rows."""
+    explicit = _select_outermost(root, _ITEM_SELECTOR)
+    if explicit:
+        return explicit
+    grids: list[Tag] = []
+    for grid in _select_outermost(root, ".a-fixed-left-grid"):
+        if exclude_subtotals and grid.find_parent(id="od-subtotals") is not None:
+            continue
+        if (
+            grid.select_one("a[href*='/dp/'], a[href*='/gp/product/']") is not None
+            or grid.select_one(".a-price") is not None
+        ):
+            grids.append(grid)
+    return grids
+
+
 def _parse_order_details_like(
     soup: BeautifulSoup,
     *,
@@ -1698,10 +1846,11 @@ def _parse_order_details_like(
     """Parse `order_details`, `digital_order_details`, or `printable_invoice`."""
     is_digital = view == "digital_order_details"
     prefer_dmy = _prefers_dmy_dates(soup)
+    scope_root: Tag = soup.select_one("#orderDetails") or soup
     order_id = _extract_order_id_from_page(soup, source_label=source_label, view=view)
     placed = _extract_placed_date(soup, prefer_dmy=prefer_dmy)
-    merchant = _extract_merchant(soup, source_label=source_label, view=view)
-    has_return_link = _has_return_or_refund_status_link(soup)
+    merchant = _extract_merchant(scope_root, source_label=source_label, view=view)
+    has_return_link = _has_return_or_refund_status_link(scope_root)
 
     lines: list[OrderLine] = []
     skipped_items = 0
@@ -1711,19 +1860,19 @@ def _parse_order_details_like(
     seen_item_ids: set[int] = set()
     has_standalone_items_outside_shipments = False
 
-    shipment_els = _select_outermost(soup, _SHIPMENT_SELECTOR) if not is_digital else []
+    shipment_els = _select_order_detail_shipments(scope_root) if not is_digital else []
     if shipment_els:
         for dg_idx, sh_el in enumerate(shipment_els, start=1):
             dg_id = f"dg{dg_idx}"
             st_el = sh_el.select_one(
-                ".shipment-status, .delivery-status, [data-component='shipment-status'], h2, h3"
+                ".shipment-status, .delivery-status, .od-status-message, [data-component='shipment-status'], h2, h3, h4"
             )
             dg_status = _normalize_order_status(
                 st_el.get_text(" ", strip=True) if st_el is not None else None
             )
             shipment_statuses.append(dg_status)
 
-            item_els = _select_outermost(sh_el, _ITEM_SELECTOR)
+            item_els = _select_order_detail_items(sh_el)
             dg_lines: list[DeliveryGroupLine] = []
             for item_el in item_els:
                 if item_el.name == "tr" and item_el.find("th") is not None and item_el.find("td") is None:
@@ -1788,7 +1937,7 @@ def _parse_order_details_like(
             )
 
         # Also capture any page-wide items located outside shipment containers (e.g. cancelled/unshipped items)
-        for item_el in _select_outermost(soup, _ITEM_SELECTOR):
+        for item_el in _select_order_detail_items(scope_root, exclude_subtotals=True):
             if id(item_el) in seen_item_ids:
                 continue
             if item_el.name == "tr" and item_el.find("th") is not None and item_el.find("td") is None:
@@ -1807,7 +1956,7 @@ def _parse_order_details_like(
             else:
                 skipped_items += 1
     else:
-        for item_el in _select_outermost(soup, _ITEM_SELECTOR):
+        for item_el in _select_order_detail_items(scope_root, exclude_subtotals=True):
             if item_el.name == "tr" and item_el.find("th") is not None and item_el.find("td") is None:
                 continue
             line_id = f"l{len(lines) + 1}"
@@ -2047,16 +2196,31 @@ def _parse_order_history(
                     break
         if order_id is None:
             labeled_in_card: list[str] = []
-            for tag in card.find_all(["span", "div", "p", "td", "th", "dd", "li", "b", "strong"]):
+            for tag in card.find_all(["span", "div", "p", "td", "th", "dt", "dd", "li", "b", "strong"]):
                 if tag.find(_BLOCK_TAGS) is not None:
                     continue
                 txt = _norm_space(tag.get_text(" ", strip=True))
                 if _SENSITIVE_TOKEN_RE.search(txt):
                     continue
+                matched_inline = False
                 for m in _LABELED_ORDER_ID_RE.finditer(txt):
+                    matched_inline = True
                     oid = m.group(1)
                     if oid not in labeled_in_card:
                         labeled_in_card.append(oid)
+                if not matched_inline and _ORDER_ID_LABEL_ONLY_RE.fullmatch(txt):
+                    sib = _find_label_value_sibling(
+                        tag,
+                        label_text=txt,
+                        value_tags=("span", "bdi", "div", "td", "dd", "li", "p", "b", "strong"),
+                    )
+                    if sib is not None and sib.find(_BLOCK_TAGS) is None:
+                        sib_txt = _norm_space(sib.get_text(" ", strip=True))
+                        if not _SENSITIVE_TOKEN_RE.search(sib_txt):
+                            sib_ids = _extract_order_ids(sib_txt)
+                            if len(sib_ids) == 1 and _ORDER_ID_EXACT_RE.fullmatch(sib_txt):
+                                if sib_ids[0] not in labeled_in_card:
+                                    labeled_in_card.append(sib_ids[0])
             if len(labeled_in_card) == 1:
                 order_id = labeled_in_card[0]
             elif len(labeled_in_card) > 1:
@@ -2114,12 +2278,20 @@ def _parse_order_history(
                     ),
                 )
         else:
-            for tag in card.find_all(["span", "div", "td", "dd", "p"]):
+            for tag in card.find_all(["span", "div", "td", "dt", "dd", "p"]):
                 if tag.find(_BLOCK_TAGS) is not None:
                     continue
                 txt = _norm_space(tag.get_text(" ", strip=True))
                 if re.match(r"^(?:order\s+)?total\b", txt, re.IGNORECASE):
                     m_tot = _parse_money(txt)
+                    if m_tot is None and re.fullmatch(r"(?:order\s+)?total\s*:?", txt, re.IGNORECASE):
+                        sib = _find_label_value_sibling(
+                            tag,
+                            label_text=txt,
+                            value_tags=("span", "div", "td", "dd", "p"),
+                        )
+                        if sib is not None and sib.find(_BLOCK_TAGS) is None:
+                            m_tot = _parse_money(sib.get_text(" ", strip=True), full_match_only=True)
                     if m_tot is not None and m_tot[0] >= 0:
                         totals = (
                             _build(
@@ -2436,7 +2608,10 @@ def _extract_row_order_links(
                     if oid not in links_by_id:
                         links_by_id[oid] = None
     else:
-        for a in row_el.find_all("a", href=True):
+        anchors_to_scan = ([row_el] if row_el.name == "a" and row_el.has_attr("href") else []) + list(
+            row_el.find_all("a", href=True)
+        )
+        for a in anchors_to_scan:
             for oid in _extract_allowlisted_href_order_ids(a):
                 if oid not in links_by_id:
                     links_by_id[oid] = None
@@ -2596,6 +2771,30 @@ def _parse_related_transactions(
             seen_row_ids.add(id(tr))
             row_els.append(tr)
 
+    # 2026 React/Next.js Your Payments widget (`#cpefront-mpo-widget`) renders transaction rows as `<a role="link">`
+    for widget in soup.select("#cpefront-mpo-widget"):
+        for cand_a in widget.find_all("a"):
+            if id(cand_a) in seen_row_ids:
+                continue
+            if any(id(p) in seen_row_ids for p in cand_a.parents) or any(
+                id(desc) in seen_row_ids for desc in cand_a.find_all(True)
+            ):
+                continue
+            has_signed_leaf = False
+            for leaf in cand_a.find_all(["div", "span"]):
+                if leaf.find(["div", "span", "table", "tr", "td"]) is not None:
+                    continue
+                l_txt = _norm_space(leaf.get_text(" ", strip=True))
+                if not l_txt:
+                    continue
+                pm = _parse_money_with_sign(l_txt, full_match_only=True)
+                if pm is not None and pm[2] != "none":
+                    has_signed_leaf = True
+                    break
+            if has_signed_leaf:
+                seen_row_ids.add(id(cand_a))
+                row_els.append(cand_a)
+
     if not row_els:
         if (
             soup.select_one(".empty-transactions, [data-empty-transactions='true']") is not None
@@ -2670,6 +2869,26 @@ def _parse_related_transactions(
         else:
             status = section_status
 
+        if status == "unknown":
+            leaf_statuses: set[TransactionStatus] = set()
+            for leaf in row_el.find_all(["div", "span"]):
+                if leaf.find(["div", "span", "td", "tr", "table"]) is not None:
+                    continue
+                if _is_allocation_or_non_tx_element(leaf, stop_at=row_el):
+                    continue
+                l_txt = _norm_space(leaf.get_text(" ", strip=True))
+                if not l_txt or len(l_txt) > 40:
+                    continue
+                if _parse_money(l_txt, full_match_only=True) is not None or _extract_order_ids(l_txt):
+                    continue
+                if _parse_date(l_txt, prefer_dmy=prefer_dmy) is not None:
+                    continue
+                cand_st = _normalize_tx_status(l_txt)
+                if cand_st != "unknown":
+                    leaf_statuses.add(cand_st)
+            if len(leaf_statuses) == 1:
+                status = next(iter(leaf_statuses))
+
         # Date
         date_el = row_el.select_one(".tx-date, .transaction-date, td.date, [data-component='tx-date']")
         tx_date = (
@@ -2711,6 +2930,15 @@ def _parse_related_transactions(
                 c_txt = _norm_space(cell.get_text(" ", strip=True))
                 if _parse_money(c_txt, full_match_only=True) is not None:
                     eligible_amounts.append(c_txt)
+            if not eligible_amounts:
+                for leaf in row_el.find_all(["span", "div"]):
+                    if leaf.find(["span", "div", "td", "tr", "table"]) is not None:
+                        continue
+                    if _is_allocation_or_non_tx_element(leaf, stop_at=row_el):
+                        continue
+                    c_txt = _norm_space(leaf.get_text(" ", strip=True))
+                    if _parse_money(c_txt, full_match_only=True) is not None:
+                        eligible_amounts.append(c_txt)
             if len(eligible_amounts) == 1:
                 amt_text = eligible_amounts[0]
             elif len(eligible_amounts) > 1:

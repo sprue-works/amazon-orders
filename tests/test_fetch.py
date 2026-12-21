@@ -2006,3 +2006,67 @@ def test_r3_year_subpage_redirect_text_30d_aria_next_standalone_btn_dup_oid_and_
     assert send_exc.value.code == "browser_timeout"
     assert ws.closed is True
     assert ws._sock.closed is True  # type: ignore[attr-defined]
+
+
+def test_cdp_hydration_wait_and_2026_max_pages_defaults() -> None:
+    from amazon_orders.fetch.cdp import _needs_hydration_wait
+    from amazon_orders.fetch.fetcher import DEFAULT_MAX_HISTORY_PAGES, DEFAULT_MAX_ORDERS
+
+    assert DEFAULT_MAX_HISTORY_PAGES == 100
+    assert DEFAULT_MAX_ORDERS == 1000
+
+    # Unhydrated Amazon client-side widgets trigger wait; hydrated widgets and normal pages do not
+    assert _needs_hydration_wait('<div class="order-card"><div class="csd-encrypted-sensitive">   </div></div>') is True
+    assert _needs_hydration_wait('<div class="order-card"><div class="csd-encrypted-sensitive"><span>Order #111-0000001-0000001</span></div></div>') is False
+    assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><span class="spinner"></span></div>') is True
+    assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><div>-$9.77</div></div>') is False
+    assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><div>No transactions found</div></div>') is False
+    assert _needs_hydration_wait('<div id="orderDetails"><h5>Payment Method</h5><div id="upx-nextjs-scripts"></div></div>') is True
+    assert _needs_hydration_wait('<div id="orderDetails"><h5>Payment Method</h5><div id="upx-nextjs-scripts"></div><span>Prime Visa ending in 4242</span></div>') is False
+    assert _needs_hydration_wait(_fixture_html("order_details_standard.html")) is False
+
+    # Verify CdpBrowserTransport.fetch_url retries _extract_dom until widget hydrates
+    transport = CdpBrowserTransport("http://127.0.0.1:9222", navigation_timeout_seconds=5.0)
+    extract_calls = 0
+
+    class _DummyWs:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    dummy_ws = _DummyWs()
+    transport._ws = dummy_ws  # type: ignore[assignment]
+
+    def _fake_send(_ws: object, method: str, _params: object = None, **_kwargs: object) -> dict[str, object]:
+        if method == "Target.createTarget":
+            return {"targetId": "t-1"}
+        if method == "Target.attachToTarget":
+            return {"sessionId": "s-1"}
+        if method == "Target.closeTarget":
+            return {"success": True}
+        return {}
+
+    def _fake_wait(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    def _fake_extract(*_args: object, **_kwargs: object) -> tuple[str, str]:
+        nonlocal extract_calls
+        extract_calls += 1
+        if extract_calls == 1:
+            return (
+                "https://www.amazon.com/cpe/yourpayments/transactions",
+                '<div id="cpefront-mpo-widget"><span class="spinner"></span></div>',
+            )
+        return (
+            "https://www.amazon.com/cpe/yourpayments/transactions",
+            '<div id="cpefront-mpo-widget"><a role="link"><div>Order # 111-0000001-0000001</div><div>-$9.77</div></a></div>',
+        )
+
+    transport._send_command = _fake_send  # type: ignore[method-assign]
+    transport._wait_for_load_event = _fake_wait  # type: ignore[method-assign]
+    transport._extract_dom = _fake_extract  # type: ignore[method-assign]
+
+    fetched = transport.fetch_url("https://www.amazon.com/cpe/yourpayments/transactions")
+    assert extract_calls == 2
+    assert "-$9.77" in fetched.html

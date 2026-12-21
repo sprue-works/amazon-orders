@@ -64,10 +64,11 @@ uv run --frozen amazon-orders list \
   --since 2026-02-01 \
   --before 2026-03-01
 
-# Specify a custom loopback CDP URL or allowlisted Amazon marketplace
+# Specify a custom loopback CDP URL, marketplace, or pagination page cap
 uv run --frozen amazon-orders get 111-0000001-0000001 \
   --cdp-url http://127.0.0.1:9222 \
-  --marketplace www.amazon.co.uk
+  --marketplace www.amazon.co.uk \
+  --max-pages 100
 
 # Or set AMAZON_ORDERS_CDP_URL when --from / --html-dir are omitted
 AMAZON_ORDERS_CDP_URL=http://127.0.0.1:9222 uv run --frozen amazon-orders list \

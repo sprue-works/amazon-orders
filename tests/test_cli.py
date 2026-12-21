@@ -1496,3 +1496,25 @@ def test_r1_broken_pipe_and_keyboard_interrupt_hygiene(
             os.close(r_fd)
         if w_fd >= 0:
             os.close(w_fd)
+
+
+def test_cli_max_pages_flag_validation_and_forwarding() -> None:
+    import amazon_orders.cli as cli_mod
+
+    for bad_argv in (
+        ["list", "--source", "browser", "--max-pages", "0"],
+        ["list", "--source", "browser", "--max-pages", "-3"],
+        ["list", "--source", "browser", "--max-pages", "abc"],
+        ["list", "--from", "dummy.html", "--max-pages", "50"],
+        ["list", "--source", "local", "--max-pages", "50"],
+        ["list", "--max-pages", "50"],
+        ["get", "111-0000001-0000001", "--source", "browser", "--max-pages", "0"],
+    ):
+        proc = _run_cli(*bad_argv)
+        assert proc.returncode == 2, f"argv={bad_argv} rc={proc.returncode} err={proc.stderr!r}"
+        assert proc.stdout == b""
+
+    fetcher = cli_mod._validate_and_resolve_source(source="browser", max_pages=42)
+    assert isinstance(fetcher, cli_mod.BrowserPageFetcher)
+    assert fetcher._max_pages == 42
+    fetcher.close()

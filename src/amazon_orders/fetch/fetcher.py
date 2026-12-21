@@ -45,8 +45,8 @@ from .urls import (
     validate_marketplace,
 )
 
-DEFAULT_MAX_HISTORY_PAGES = 20
-DEFAULT_MAX_ORDERS = 200
+DEFAULT_MAX_HISTORY_PAGES = 100
+DEFAULT_MAX_ORDERS = 1000
 
 _WS_RE = re.compile(r"\s+")
 _NEXT_EXPLICIT_TEXT_RE = re.compile(

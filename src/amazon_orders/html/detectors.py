@@ -374,6 +374,7 @@ _ROOT_VIEW_SELECTORS: tuple[tuple[PageView, str], ...] = (
         "related_transactions",
         "#transactions-table, .transactions-container, .related-transactions, "
         "table.transactions, .apx-transactions-line-item-component-container, "
+        "#cpefront-mpo-widget, #transaction-search, "
         "[data-component='transactions'], [data-component='transaction-row']",
     ),
 )
@@ -417,6 +418,12 @@ def detect_view_from_soup(
                 or _primary_order_id_is_digital(soup)
             ):
                 return "digital_order_details"
+            h1_texts = [_norm_space(h.get_text(" ", strip=True)).lower() for h in soup.find_all("h1")]
+            if (
+                soup.select_one(".printOD-hide-print") is not None
+                or (any(h == "order summary" for h in h1_texts) and not any("order details" in h for h in h1_texts))
+            ):
+                return "printable_invoice"
         return winner
 
     # 2. Page-level <title> / <h1> classification (never arbitrary nested subheadings or promo text)
