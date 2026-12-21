@@ -14,6 +14,7 @@ import errno
 from importlib.metadata import PackageNotFoundError, version as package_version
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Annotated
 import warnings
@@ -63,6 +64,39 @@ _STANDALONE_HELP_OR_VERSION_INVOCATIONS: frozenset[tuple[str, ...]] = frozenset(
 )
 _SPECIAL_FLAGS: frozenset[str] = frozenset({"--help", "-h", "--version"})
 _VALID_SOURCES: frozenset[str] = frozenset({"local", "browser"})
+_STRICT_POS_INT_RE = re.compile(r"\A[1-9]\d{0,4}\Z", re.ASCII)
+_MAX_ALLOWED_PAGES = 10_000
+
+
+def _parse_max_pages(raw: int | str | None) -> int | None:
+    """Strictly parse `--max-pages` as an exact ASCII positive integer in [1, 10000] (no float/exp coercion)."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise QueryArgumentError(
+            "invalid_max_pages",
+            f"--max-pages must be a positive integer between 1 and {_MAX_ALLOWED_PAGES}.",
+        ) from None
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        if not _STRICT_POS_INT_RE.fullmatch(raw):
+            raise QueryArgumentError(
+                "invalid_max_pages",
+                f"--max-pages must be a positive integer between 1 and {_MAX_ALLOWED_PAGES}.",
+            ) from None
+        val = int(raw)
+    else:
+        raise QueryArgumentError(
+            "invalid_max_pages",
+            f"--max-pages must be a positive integer between 1 and {_MAX_ALLOWED_PAGES}.",
+        ) from None
+    if val < 1 or val > _MAX_ALLOWED_PAGES:
+        raise QueryArgumentError(
+            "invalid_max_pages",
+            f"--max-pages must be a positive integer between 1 and {_MAX_ALLOWED_PAGES}.",
+        ) from None
+    return val
 
 
 def _resolve_version() -> str:
@@ -251,12 +285,8 @@ def _resolve_browser_source(
         except BrowserFetchError as exc:
             raise QueryArgumentError("invalid_marketplace", exc.message) from None
 
-    effective_max_pages = DEFAULT_MAX_HISTORY_PAGES if max_pages is None else max_pages
-    if isinstance(effective_max_pages, bool) or not isinstance(effective_max_pages, int) or effective_max_pages < 1:
-        raise QueryArgumentError(
-            "invalid_max_pages",
-            "--max-pages must be a positive integer (>= 1).",
-        ) from None
+    parsed_max_pages = _parse_max_pages(max_pages)
+    effective_max_pages = DEFAULT_MAX_HISTORY_PAGES if parsed_max_pages is None else parsed_max_pages
 
     return BrowserPageFetcher(
         cdp_url=effective_cdp_url,
@@ -272,7 +302,7 @@ def _validate_and_resolve_source(
     html_dir: str | None = None,
     cdp_url: str | None = None,
     marketplace: str | None = None,
-    max_pages: int | None = None,
+    max_pages: int | str | None = None,
 ) -> PageFetcher:
     """Validate CLI/env source arguments upfront and construct `LocalHtmlSource` or `BrowserPageFetcher`."""
     if source is not None:
@@ -289,11 +319,7 @@ def _validate_and_resolve_source(
         except BrowserFetchError as exc:
             raise QueryArgumentError("invalid_marketplace", exc.message) from None
 
-    if max_pages is not None and (isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1):
-        raise QueryArgumentError(
-            "invalid_max_pages",
-            "--max-pages must be a positive integer (>= 1).",
-        ) from None
+    parsed_max_pages = _parse_max_pages(max_pages)
 
     has_local_flag = from_paths is not None or html_dir is not None
     has_cdp_flag = cdp_url is not None
@@ -322,13 +348,13 @@ def _validate_and_resolve_source(
     if source == "local":
         return _resolve_local_source(from_paths=from_paths, html_dir=html_dir)
     if source == "browser":
-        return _resolve_browser_source(cdp_url=cdp_url, marketplace=marketplace, max_pages=max_pages)
+        return _resolve_browser_source(cdp_url=cdp_url, marketplace=marketplace, max_pages=parsed_max_pages)
 
     # Implicit inference from explicit CLI flags
     if has_local_flag:
         return _resolve_local_source(from_paths=from_paths, html_dir=html_dir)
     if has_cdp_flag:
-        return _resolve_browser_source(cdp_url=cdp_url, marketplace=marketplace, max_pages=max_pages)
+        return _resolve_browser_source(cdp_url=cdp_url, marketplace=marketplace, max_pages=parsed_max_pages)
 
     # Implicit inference from environment variables
     env_html = os.environ.get(ENV_HTML_DIR)
@@ -356,7 +382,7 @@ def _validate_and_resolve_source(
         return _resolve_local_source(from_paths=None, html_dir=None)
 
     if has_env_cdp:
-        return _resolve_browser_source(cdp_url=None, marketplace=marketplace, max_pages=max_pages)
+        return _resolve_browser_source(cdp_url=None, marketplace=marketplace, max_pages=parsed_max_pages)
 
     if has_marketplace_flag or has_max_pages_flag:
         raise QueryArgumentError(
@@ -437,10 +463,14 @@ def get_command(
         ),
     ] = None,
     max_pages: Annotated[
-        int | None,
+        str | None,
         cyclopts.Parameter(
             name="--max-pages",
-            help=f"Maximum paginated pages to crawl in browser mode (default {DEFAULT_MAX_HISTORY_PAGES}).",
+            help=(
+                f"Maximum paginated pages per crawl in browser mode (shared across order history; "
+                f"per transaction stream; independent of 1000-order and 100 MiB HTML limits; "
+                f"default {DEFAULT_MAX_HISTORY_PAGES})."
+            ),
         ),
     ] = None,
 ) -> None:
@@ -526,10 +556,14 @@ def list_command(
         ),
     ] = None,
     max_pages: Annotated[
-        int | None,
+        str | None,
         cyclopts.Parameter(
             name="--max-pages",
-            help=f"Maximum paginated pages to crawl in browser mode (default {DEFAULT_MAX_HISTORY_PAGES}).",
+            help=(
+                f"Maximum paginated pages per crawl in browser mode (shared across order history; "
+                f"per transaction stream; independent of 1000-order and 100 MiB HTML limits; "
+                f"default {DEFAULT_MAX_HISTORY_PAGES})."
+            ),
         ),
     ] = None,
 ) -> None:
