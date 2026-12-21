@@ -532,6 +532,60 @@ def test_balanced_summaries_keep_complete_coverage(rows: list[tuple[str, str]]) 
     assert order.data.coverage.totals.state == "complete"
 
 
+def _merge_stale_invoice_with_newer_details(
+    invoice: list[tuple[str, str]], details: list[tuple[str, str]]
+) -> OrderData:
+    newer = PageDocument(html=_summary_page(details).html, observed_at=OBS_T2)
+    order = parse_pages([_summary_page(invoice, invoice=True), newer])[0]
+    assert isinstance(order.data, OrderData)
+    return order.data
+
+
+def test_newer_amount_due_keeps_its_own_coupon() -> None:
+    data = _merge_stale_invoice_with_newer_details(
+        [("Item(s) Subtotal", "$20.00"), ("Coupon", "-$2.00"), ("Grand Total", "$18.00")],
+        [("Item(s) Subtotal", "$20.00"), ("Coupon", "-$3.00"), ("Amount Due", "$17.00")],
+    )
+    assert [a.amount.amount for a in data.adjustments or ()] == [Decimal("-3.00")]
+    assert Decimal("17.00") in [t.value.amount for t in data.totals or ()]
+    assert data.coverage.adjustments is not None and data.coverage.adjustments.state == "complete"
+
+
+def test_one_shipment_subtotal_cannot_mask_a_missing_discount() -> None:
+    subs = [("Item(s) Subtotal", "$20.00"), ("Item(s) Subtotal", "$2.00")]
+    data = _merge_stale_invoice_with_newer_details(
+        [*subs, ("Grand Total", "$20.00")],
+        [*subs, ("Prime Savings", "-$2.00"), ("Grand Total", "$20.00")],
+    )
+    assert [(a.type, a.amount.amount) for a in data.adjustments or ()] == [("other", Decimal("-2.00"))]
+    assert data.coverage.adjustments is not None and data.coverage.adjustments.state == "partial"
+
+
+def test_stale_gross_only_invoice_does_not_replace_newer_total() -> None:
+    data = _merge_stale_invoice_with_newer_details(
+        [("Gross Total", "$17.00"), ("Grand Total", "$17.00")],
+        [("Item(s) Subtotal", "$20.00"), ("Prime Savings", "-$2.00"), ("Grand Total", "$18.00")],
+    )
+    assert [t.value.amount for t in data.totals or () if t.label == "Grand Total"] == [Decimal("18.00")]
+
+
+def test_aggregate_savings_row_is_not_double_counted() -> None:
+    order = parse_pages(
+        [
+            _summary_page(
+                [
+                    ("Item(s) Subtotal", "$20.00"),
+                    ("Coupon", "-$2.00"),
+                    ("Your Savings", "-$2.00"),
+                    ("Grand Total", "$18.00"),
+                ]
+            )
+        ]
+    )[0]
+    assert isinstance(order.data, OrderData)
+    assert [(a.type, a.amount.amount) for a in order.data.adjustments or ()] == [("coupon", Decimal("-2.00"))]
+
+
 def test_replacement_status_link_never_fabricates_refund_vs_issued_refund() -> None:
     # Replacement order alone MUST emit 0 refunds even though it has /spr/returns/status link
     replace_only = parse_pages([_doc("order_details_replacement_link.html", observed_at=OBS_T1)])

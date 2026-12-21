@@ -1772,6 +1772,11 @@ def _is_other_deduction_label(label: str) -> bool:
     return _OTHER_DEDUCTION_RE.search(label) is not None and _NOT_A_DEDUCTION_RE.search(label) is None
 
 
+_FINAL_TOTAL_RE = re.compile(
+    r"grand total|order total|^total$|amount due|balance due|remaining (?:balance|due|total)", re.IGNORECASE
+)
+
+
 def breakdown_reconciles(
     adjustments: Sequence[OrderAdjustment] | None,
     totals: Sequence[OrderTotal] | None,
@@ -1787,7 +1792,7 @@ def breakdown_reconciles(
         low = total.label.lower().strip()
         if "subtotal" in low:
             subtotals.append(total.value.amount)
-        elif "before" not in low and ("grand total" in low or "order total" in low or low == "total"):
+        elif "before" not in low and _FINAL_TOTAL_RE.search(low) is not None:
             finals.append(total.value.amount)
         else:
             continue
@@ -1805,9 +1810,14 @@ def breakdown_reconciles(
         ctx.prec = MAX_DECIMAL_DIGITS + 20
         adjustment_sum = sum((a.amount.amount for a in adjustments or ()), Decimal("0"))
         deduction_sum = sum((d.amount for d in deductions), Decimal("0"))
-        # Per-shipment summaries repeat the subtotal row, so the order subtotal may be their sum.
+        # Per-shipment subtotals add up to the order subtotal. A single row stands for the whole order only
+        # when every row repeats it or it already equals the sum of the others.
+        subtotal_sum = sum(subtotals, Decimal("0"))
+        candidates = {subtotal_sum}
+        if len(set(subtotals)) == 1 or max(subtotals) * 2 == subtotal_sum:
+            candidates.add(max(subtotals))
         expected: set[Decimal] = set()
-        for subtotal in (*subtotals, sum(subtotals, Decimal("0"))):
+        for subtotal in candidates:
             expected.update((subtotal + adjustment_sum, subtotal + adjustment_sum - deduction_sum))
         return all(final in expected for final in finals)
 
@@ -2128,6 +2138,12 @@ def _classify_summary_and_tenders(
     # Only a breakdown that adds up to the page's own final total may claim complete coverage. Otherwise a
     # page that omits a deduction could outrank another view that shows it.
     reconciles = breakdown_reconciles(adjustments, totals, planned_tenders)
+    if reconciles is False:
+        # An aggregate such as "Your Savings" repeats deductions already listed: drop unfamiliar rows when
+        # the recognized ones already explain the final total.
+        recognized = [a for a in adjustments if a.type != "other"]
+        if len(recognized) < len(adjustments) and breakdown_reconciles(recognized, totals, planned_tenders):
+            adjustments = recognized
 
     has_breakdown = subtotal_amount is not None or explicit_gross_total is not None or bool(adjustments)
     if not adjustments and subtotal_amount is None and unclassified_rows == 0:
@@ -2143,7 +2159,7 @@ def _classify_summary_and_tenders(
 
     if not totals:
         totals_cov_state: Literal["unknown", "partial", "complete"] = "unknown"
-    elif has_breakdown and unclassified_rows == 0 and reconciles is not False:
+    elif has_breakdown and unclassified_rows == 0 and reconciles is True:
         totals_cov_state = "complete"
     else:
         # Sparse totals (e.g. only Grand Total with no subtotal/breakdown) stay partial so richer invoices win!
