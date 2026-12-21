@@ -2386,3 +2386,77 @@ def test_2026_dom_adversarial_regressions_fail_closed() -> None:
         "Cancelled Thing",
     ]
 
+    # 8. Round 3 regressions (Claude M1, L1-L2 + GPT H1-H5, M1-M3):
+    # - Deeply nested Replacement (>4 wrappers) still blocked
+    with pytest.raises(HtmlParseError) as exc_deep_repl:
+        parse_page(
+            PageDocument(
+                html="""<html lang="en-us"><body><div class="order-card">
+                <div>111-0000001-0000001</div>
+                <div>Replacement <div><div><div><div><div>Order #</div><div>111-0000002-0000002</div></div></div></div></div></div>
+                </div></body></html>""",
+                observed_at=OBS_T1,
+            )
+        )
+    assert exc_deep_repl.value.code == "ambiguous_order_id"
+
+    # - Promo anchor with `Offer ends Dec 31, 2026` rejected; order-linked rows with `Promotion applied`,
+    #   `Refund approved`, `/gp/css/summary/print.html`, and `<div>-$25.00<span></span></div>` ALL preserved!
+    tx_r3 = parse_page(
+        PageDocument(
+            html="""<html><head><title>Your Payments</title></head><body>
+            <div id="cpefront-mpo-widget">
+              <a href="#"><span>Prime Visa</span><span>Offer ends Dec 31, 2026</span><span>+$50.00</span></a>
+              <a href="#"><div>Order # 111-0000001-0000001</div><div>Promotion applied</div><div>Completed</div><div>-$12.00</div></a>
+              <a href="/gp/css/summary/print.html?orderID=111-0000002-0000002"><div>Order # 111-0000002-0000002</div><div>Refund approved</div><div>+$19.00</div></a>
+              <a href="#"><div>Order # 111-0000003-0000003</div><div>-$25.00<span></span></div></a>
+            </div></body></html>""",
+            observed_at=OBS_T1,
+        )
+    )
+    assert [(t.kind, t.amount.amount) for t in tx_r3.transactions] == [
+        ("charge", Decimal("-12.00")),
+        ("refund", Decimal("19.00")),
+        ("charge", Decimal("-25.00")),
+    ]
+
+    # - Contact phone div breaks card coalescing; `<br>`-separated tenders keep independent `.tender-amount`s;
+    #   inner `<p>` inherits single-tender `<li>` sibling `.payment-amount`; nested `[data-a-strike="true"]` excluded
+    det_r3 = parse_page(
+        PageDocument(
+            html="""<html><body><div id="orderDetails" data-order-id="111-0000001-0000001"><h1>Order Details</h1>
+              <div>Related <div><div>Order #</div><div>D01-0000009-0000009</div></div></div>
+              <h5>Payment Method</h5><div><div>Visa</div><div>Contact phone</div><div>ending in 9876</div></div>
+              <div class="payment-method">
+                <ul>
+                  <li><p>Mastercard ending in 1111</p><span class="payment-amount">$10.00</span></li>
+                  <li>Visa ending in 2222 <span class="tender-amount">$15.00</span><br/>Amazon Gift Card <span class="tender-amount">$5.00</span></li>
+                </ul>
+              </div>
+              <section class="shipment"><h3>Delivered</h3>
+                <div class="order-item"><a href="/dp/B000STRK01">Real Item</a>
+                  <span data-a-strike="true"><span class="a-color-price">$99.00</span></span>
+                  <span class="a-price"><span class="a-offscreen">$7.00</span></span>
+                </div>
+                <h3>Buy it again</h3>
+                <div class="a-fixed-left-grid"><a href="/dp/B000UP0001">Direct Upsell</a><span class="a-price"><span class="a-offscreen">$18.00</span></span></div>
+                <h4>Cancelled Items</h4>
+                <div class="a-fixed-left-grid"><a href="/dp/B000CN0002">After Upsell Cancelled</a><span class="a-price"><span class="a-offscreen">$3.00</span></span></div>
+              </section>
+            </div></body></html>""",
+            observed_at=OBS_T1,
+        )
+    )
+    assert det_r3.view == "order_details"
+    assert det_r3.orders[0].lines is not None
+    assert [ln.title for ln in det_r3.orders[0].lines] == ["Real Item", "After Upsell Cancelled"]
+    assert det_r3.orders[0].lines[0].unit_price is not None
+    assert det_r3.orders[0].lines[0].unit_price.amount == Decimal("7.00")
+    r3_tenders = det_r3.orders[0].planned_tenders or ()
+    assert [(t.type, t.network, t.last4, t.amount.amount if t.amount else None) for t in r3_tenders] == [
+        ("card", "Mastercard", "1111", Decimal("10.00")),
+        ("card", "Visa", "2222", Decimal("15.00")),
+        ("gift_card", None, None, Decimal("5.00")),
+        ("card", "Visa", None, None),
+    ]
+

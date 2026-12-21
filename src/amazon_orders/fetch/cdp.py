@@ -861,16 +861,32 @@ class _LoopbackWebSocket:
 
 _DEFAULT_HYDRATION_WAIT_SECONDS = 3.0
 _HYDRATION_POLL_INTERVAL_SECONDS = 0.15
-_SIGNED_MONEY_HINT_RE = re.compile(r"\A[+\u2212-]?\s*(?:US\$|CA\$|AU\$|CDN\$|NZ\$|C\$|A\$|[$£€¥])\s*\d")
+_SIGNED_MONEY_HINT_RE = re.compile(
+    r"\A[+\u2212-]?\s*(?:US\$|CA\$|AU\$|CDN\$|NZ\$|C\$|A\$|[$£€¥])\s*\d[\d,]*(?:\.\d+)?\Z"
+)
 _ORDER_ID_HINT_RE = re.compile(r"\b(?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7}\b", re.ASCII)
 _EMPTY_TX_HINT_RE = re.compile(r"\b(?:0\s+transactions|no\s+(?:payment\s+|credit\s+card\s+)?transactions)\b", re.IGNORECASE)
 _TENDER_HINT_RE = re.compile(
     r"\b(?:ending\s+in|gift\s+card|visa|mastercard|discover|american\s+express|amex|jcb|bank\s+account|rewards?\s+points)\b",
     re.IGNORECASE,
 )
-_DATE_HINT_RE = re.compile(
-    r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z.]*\s+\d{1,2},?\s+(?:19|20)\d{2}\b|\b(?:19|20)\d{2}-\d{2}-\d{2}\b",
+_EXACT_DATE_HINT_RE = re.compile(
+    r"\A(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z.]*\s+\d{1,2},?\s+(?:19|20)\d{2}|"
+    r"\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z.]*\s+(?:19|20)\d{2}|"
+    r"(?:19|20)\d{2}-\d{2}-\d{2}|"
+    r"\d{1,2}/\d{1,2}/(?:19|20)\d{2})\Z",
     re.IGNORECASE | re.ASCII,
+)
+_PROMO_WIDGET_HINT_RE = re.compile(
+    r"\b(?:apply\s+for|get\s+a\s+bonus|offer\s+ends|sign\s+up|earn\s+\$|limited[- ]time\s+offer|instant\s+gift|get\s+approved)\b",
+    re.IGNORECASE,
+)
+_WIDGET_ALLOWED_HREF_PREFIXES: tuple[str, ...] = (
+    "/cpe/yourpayments",
+    "/gp/your-account/order-details",
+    "/your-orders/order-details",
+    "/gp/css/summary/print.html",
+    "/gp/digital/your-account/order-summary.html",
 )
 _PAYMENT_HEADING_RE = re.compile(r"\Apayment\s+(?:methods?|information)\s*:?\Z", re.IGNORECASE)
 
@@ -913,8 +929,9 @@ def _needs_hydration_wait(html: str) -> bool:
             return True
 
     # 2. 2026 Your Payments widget (`#cpefront-mpo-widget`):
-    #    - Wait if NO visible rendered tx row (or explicit empty state) exists yet, OR
-    #    - Wait if any visible anchor row carries an order ID without a rendered monetary leaf yet!
+    #    Match parser row discovery closely:
+    #    - Wait if NO visible valid tx row (or explicit empty state) exists yet, OR
+    #    - Wait if any visible anchor row carries an order ID (in text OR allowlisted href) without a money field yet!
     tx_widget = soup.select_one("#cpefront-mpo-widget")
     if tx_widget is not None:
         w_text = " ".join(tx_widget.get_text(" ", strip=True).split())
@@ -922,8 +939,42 @@ def _needs_hydration_wait(html: str) -> bool:
             has_rendered_row = False
             has_loading_order_row = False
             for cand_a in tx_widget.find_all("a"):
+                href = str(cand_a.get("href", "")).strip()
+                href_path = ""
+                href_has_oid = False
+                if href and href != "#":
+                    try:
+                        parts = urlsplit(href)
+                        href_path = (parts.path or "").lower()
+                        if any(href_path.startswith(p) for p in _WIDGET_ALLOWED_HREF_PREFIXES):
+                            href_has_oid = _ORDER_ID_HINT_RE.search(parts.query or "") is not None
+                    except ValueError:
+                        href_path = ""
+
                 has_money = False
-                has_oid = False
+                for cell in cand_a.find_all(["div", "span"]):
+                    c_txt = " ".join(cell.get_text(" ", strip=True).split())
+                    if c_txt and _SIGNED_MONEY_HINT_RE.fullmatch(c_txt) is not None:
+                        has_money = True
+                        break
+
+                has_oid = href_has_oid or (
+                    _ORDER_ID_HINT_RE.search(" ".join(cand_a.get_text(" ", strip=True).split())) is not None
+                )
+                if has_oid:
+                    if has_money:
+                        has_rendered_row = True
+                    else:
+                        has_loading_order_row = True
+                    continue
+
+                if not has_money:
+                    continue
+                if href_path and not any(href_path.startswith(p) for p in _WIDGET_ALLOWED_HREF_PREFIXES):
+                    continue
+                cand_txt = " ".join(cand_a.get_text(" ", strip=True).split())
+                if _PROMO_WIDGET_HINT_RE.search(cand_txt):
+                    continue
                 date_ids: set[int] = set()
                 tender_ids: set[int] = set()
                 for leaf in cand_a.find_all(["div", "span"]):
@@ -932,17 +983,11 @@ def _needs_hydration_wait(html: str) -> bool:
                     l_txt = " ".join(leaf.get_text(" ", strip=True).split())
                     if not l_txt:
                         continue
-                    if not has_money and _SIGNED_MONEY_HINT_RE.search(l_txt) is not None:
-                        has_money = True
-                    if not has_oid and _ORDER_ID_HINT_RE.search(l_txt) is not None:
-                        has_oid = True
-                    if len(l_txt) <= 28 and _DATE_HINT_RE.search(l_txt) is not None:
+                    if _EXACT_DATE_HINT_RE.fullmatch(l_txt) is not None:
                         date_ids.add(id(leaf))
                     if len(l_txt) <= 48 and _TENDER_HINT_RE.search(l_txt) is not None:
                         tender_ids.add(id(leaf))
-                if has_oid and not has_money:
-                    has_loading_order_row = True
-                if has_money and (has_oid or any(d != t for d in date_ids for t in tender_ids)):
+                if any(d != t for d in date_ids for t in tender_ids):
                     has_rendered_row = True
             if has_loading_order_row or not has_rendered_row:
                 return True
