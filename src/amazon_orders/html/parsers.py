@@ -1749,6 +1749,16 @@ def _extract_payment_section_tenders(
     return results
 
 
+def _is_subscription_discount_label(label: str) -> bool:
+    """Match "Subscribe & Save" and the 2026 "Subscription saving" order-summary labels."""
+    low = label.lower()
+    return (
+        "subscribe & save" in low
+        or "subscribe and save" in low
+        or re.search(r"\bsubscription\s+(?:savings?|discount)\b", low) is not None
+    )
+
+
 def _classify_summary_and_tenders(
     summary_rows: list[tuple[str, Decimal, str, str | None]],
     payment_tenders: list[tuple[TenderHint, MoneyMagnitude | None]],
@@ -1852,7 +1862,7 @@ def _classify_summary_and_tenders(
             continue
 
         # 3. Adjustments
-        if "subscribe & save" in low or "subscribe and save" in low:
+        if _is_subscription_discount_label(label):
             adjustments.append(
                 _build(
                     OrderAdjustment,
@@ -1927,7 +1937,18 @@ def _classify_summary_and_tenders(
         ) or low == "total"
 
         if not is_known_total_label or dec < 0:
+            # Coverage stays "partial" and the basis stays conservative, but an unrecognized deduction
+            # keeps its amount so consumers can still see it. The raw label is never emitted.
             unclassified_rows += 1
+            if not is_known_total_label and dec < 0:
+                adjustments.append(
+                    _build(
+                        OrderAdjustment,
+                        {"type": "other", "amount": {"amount": dec, "currency": cur}},
+                        source_label=source_label,
+                        view=view,
+                    )
+                )
             continue
 
         raw_totals.append((label, dec, cur, explicit_basis))
@@ -2410,7 +2431,7 @@ def _parse_order_details_like(
     payment_tenders = _extract_payment_section_tenders(scope_root, source_label=source_label, view=view)
 
     pre_sns = (
-        any("subscribe & save" in lbl.lower() or "subscribe and save" in lbl.lower() for lbl, _, _, _ in summary_rows)
+        any(_is_subscription_discount_label(lbl) for lbl, _, _, _ in summary_rows)
         or _detect_subscribe_and_save(soup, None)
     )
 

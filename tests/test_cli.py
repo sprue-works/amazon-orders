@@ -990,6 +990,33 @@ def test_cli_help_and_version_exit_0() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_cli_warns_on_unrecognized_summary_deduction_without_leaking_label(tmp_path: Path) -> None:
+    page = tmp_path / "order.html"
+    page.write_text(
+        """<html><body><main id="orderDetails" class="order-details"><h1>Order Details</h1>
+        <span class="order-id">111-0000062-0000062</span><span class="order-date">Ordered on January 5, 2026</span>
+        <div id="od-subtotals" class="order-summary">
+          <div class="summary-row"><span class="summary-label">Item(s) Subtotal:</span><span class="summary-value">$10.00</span></div>
+          <div class="summary-row"><span class="summary-label">CANARY_LABEL:</span><span class="summary-value">-$1.00</span></div>
+          <div class="summary-row"><span class="summary-label">Grand Total:</span><span class="summary-value">$9.00</span></div>
+        </div>
+        <div class="order-item"><a class="item-title" href="/dp/B000WRN001">Item</a><span class="unit-price">$10.00</span></div>
+        </main></body></html>""",
+        encoding="utf-8",
+    )
+    for args in (("list",), ("get", "111-0000062-0000062")):
+        proc = _run_cli(*args, "--from", str(page))
+        assert proc.returncode == 0, proc.stderr
+        stderr = proc.stderr.decode("utf-8")
+        assert stderr.startswith("warning [partial_adjustments]: 1 order(s)")
+        assert stderr.count("\n") == 1
+        assert "CANARY_LABEL" not in stderr + proc.stdout.decode("utf-8")
+        assert "111-0000062-0000062" not in stderr
+        assert _parse_jsonl_bytes(proc.stdout)[0]["data"]["adjustments"] == [
+            {"type": "other", "amount": {"amount": "-1.00", "currency": "USD"}}
+        ]
+
+
 def test_cli_privacy_canaries_never_leak_on_stdout_or_stderr(tmp_path: Path) -> None:
     # 1. HTML canaries on valid order details never leak to stdout or stderr
     html_canaries = [
