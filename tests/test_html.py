@@ -1866,3 +1866,184 @@ def test_round3_privacy_tx_rows_allocations_hostnames_and_combiner_fixes(tmp_pat
         LocalHtmlSource(deep, recursive=True, max_depth=2).fetch_pages()
     assert exc_info.value.code == "max_depth_exceeded"
 
+
+def test_2026_amazon_live_dom_layouts_order_details_invoice_history_and_payments_widget() -> None:
+    """Verify real 2026 Amazon.com DOM patterns across order_history, order_details, invoice, and #cpefront-mpo-widget."""
+    order_details_2026 = PageDocument(
+        html="""<!DOCTYPE html>
+<html lang="en-us"><head><title>Order Details</title></head>
+<body><div id="orderDetails">
+  <h1>Order Details</h1>
+  <div class="a-column a-span9">
+    <div></div>
+    <div><span>Order Placed</span></div>
+    <div><span>December 16, 2026 <i class="a-icon a-icon-text-separator"></i></span></div>
+    <div><span>Order #</span></div>
+    <div><span>111-2026001-0000001</span></div>
+  </div>
+  <div class="a-box-group">
+    <div class="a-box"><div class="a-box-inner">
+      <div><h5>Ship to</h5><ul><li>Jane Secret Canary</li><li>742 Evergreen Terrace</li></ul></div>
+      <div>
+        <h5>Payment Method</h5>
+        <div class="a-section">
+          <div id="upx-nextjs-scripts"></div>
+          <div class="css-g5y9jx"><div dir="auto"><span>Prime Visa</span> <span>ending in 4242</span></div></div>
+        </div>
+      </div>
+      <div id="od-subtotals">
+        <h5>Order Summary</h5>
+        <ul>
+          <li><div class="a-row od-line-item-row">
+            <div class="od-line-item-row-label"><span>Item(s) Subtotal:</span></div>
+            <div class="od-line-item-row-content"><span>$8.99</span></div>
+          </div></li>
+          <li><div class="a-row od-line-item-row">
+            <div class="od-line-item-row-label"><span>Shipping &amp; Handling:</span></div>
+            <div class="od-line-item-row-content"><span>$0.00</span></div>
+          </div></li>
+          <li><div class="a-row od-line-item-row">
+            <div class="od-line-item-row-label"><span>Total before tax:</span></div>
+            <div class="od-line-item-row-content"><span>$8.99</span></div>
+          </div></li>
+          <li><div class="a-row od-line-item-row">
+            <div class="od-line-item-row-label"><span>Estimated tax to be collected:</span></div>
+            <div class="od-line-item-row-content"><span>$0.78</span></div>
+          </div></li>
+          <li><div class="a-row od-line-item-row">
+            <div class="od-line-item-row-label"><span>Grand Total:</span></div>
+            <div class="od-line-item-row-content"><span>$9.77</span></div>
+          </div></li>
+        </ul>
+      </div>
+    </div></div>
+  </div>
+  <div class="a-box-group">
+    <div class="a-box"><div class="a-box-inner">
+      <div class="a-row" id="shipment-top-row">
+        <h4 class="od-status-message"><span>Delivered December 18</span></h4>
+      </div>
+      <div class="a-fixed-left-grid">
+        <div class="a-col-left"><a href="/dp/B000SYN009"><img/></a><span class="product-image__qty">2</span></div>
+        <div class="a-col-right">
+          <div><a href="/dp/B000SYN009">Synthetic Cable Pack</a></div>
+          <span class="a-size-small a-color-secondary">Sold by: Amazon.com Services, Inc</span>
+          <span class="a-price a-text-price"><span class="a-offscreen">$8.99</span><span>$8.99</span></span>
+        </div>
+      </div>
+    </div></div>
+  </div>
+</div></body></html>""",
+        observed_at=OBS_T1,
+    )
+
+    invoice_2026 = PageDocument(
+        html="""<!DOCTYPE html>
+<html lang="en-us"><head><title>Order Details</title></head>
+<body><div id="orderDetails">
+  <h1>Order Summary</h1>
+  <span class="a-button printOD-hide-print"><input type="submit"/><span class="a-button-text">Print this page</span></span>
+  <div><span>Order Placed</span></div>
+  <div><span>December 16, 2026</span></div>
+  <div><span>Order #</span></div>
+  <div><span>111-2026001-0000001</span></div>
+  <div id="od-subtotals">
+    <div class="od-line-item-row">
+      <div class="od-line-item-row-label"><span>Grand Total:</span></div>
+      <div class="od-line-item-row-content"><span>$9.77</span></div>
+    </div>
+  </div>
+</div></body></html>""",
+        observed_at=OBS_T2,
+    )
+
+    history_2026 = PageDocument(
+        html="""<!DOCTYPE html>
+<html lang="en-us"><head><title>Your Orders</title></head>
+<body>
+  <div class="order-card js-order-card">
+    <div><span>Order Placed</span></div>
+    <div><span>December 16, 2026</span></div>
+    <div><span>Total</span></div>
+    <div><span>$9.77</span></div>
+    <div><span>Order #</span></div>
+    <div><span>111-2026001-0000001</span></div>
+  </div>
+</body></html>""",
+        observed_at=OBS_T1,
+    )
+
+    payments_widget_2026 = PageDocument(
+        html="""<!DOCTYPE html>
+<html lang="en-us"><head><title> Your Payments </title></head>
+<body>
+  <div id="portalWidgetSection"><div id="cpefront-mpo-widget">
+    <div id="upx-nextjs-scripts"></div>
+    <div dir="auto"><span>Gift card transactions are </span><a href="#" role="link"><span>viewed separately</span></a></div>
+    <div id="transaction-search"><input type="text"/></div>
+    <button role="button" type="button">All</button>
+    <a class="css-g5y9jx" href="#" role="link">
+      <div><div dir="auto"><span>Dec 18, 2026</span><div></div><span>Completed</span></div>
+      <div dir="auto"><span>Prime Visa</span><div></div><span>•••• 4242</span></div>
+      <div><div dir="auto">Order # 111-2026001-0000001</div></div></div>
+      <div><div dir="auto">-$9.77</div><div dir="auto">Completed</div></div>
+    </a>
+    <a class="css-g5y9jx" href="#" role="link">
+      <div><div dir="auto"><span>Dec 21, 2026</span><div></div><span>Completed</span></div>
+      <div dir="auto"><span>Prime Visa</span><div></div><span>· 4242</span></div>
+      <div><div dir="auto">Order # 111-2026001-0000001</div></div></div>
+      <div><div dir="auto">+$4.88</div><div dir="auto">Refunded</div></div>
+    </a>
+  </div></div>
+</body></html>""",
+        observed_at=OBS_T2,
+    )
+
+    assert detect_view(order_details_2026.html) == "order_details"
+    assert detect_view(invoice_2026.html) == "printable_invoice"
+    assert detect_view(history_2026.html) == "order_history"
+    assert detect_view(payments_widget_2026.html) == "related_transactions"
+
+    parsed_hist = parse_page(history_2026)
+    assert len(parsed_hist.orders) == 1
+    assert parsed_hist.orders[0].order_id == "111-2026001-0000001"
+    assert parsed_hist.orders[0].placed == _dt.date(2026, 12, 16)
+    assert parsed_hist.orders[0].totals is not None
+    assert parsed_hist.orders[0].totals[0].value.amount == Decimal("9.77")
+
+    parsed_det = parse_page(order_details_2026)
+    assert len(parsed_det.orders) == 1
+    det_o = parsed_det.orders[0]
+    assert det_o.order_id == "111-2026001-0000001"
+    assert det_o.placed == _dt.date(2026, 12, 16)
+    assert det_o.status == "delivered"
+    assert det_o.merchant is not None and det_o.merchant.name == "Amazon.com Services, Inc"
+    assert det_o.lines is not None and len(det_o.lines) == 1
+    assert det_o.lines[0].title == "Synthetic Cable Pack"
+    assert det_o.lines[0].quantity == 2
+    assert det_o.lines[0].unit_price is not None and det_o.lines[0].unit_price.amount == Decimal("8.99")
+    assert det_o.planned_tenders is not None and len(det_o.planned_tenders) == 1
+    assert det_o.planned_tenders[0].network == "Prime Visa"
+    assert det_o.planned_tenders[0].last4 == "4242"
+
+    parsed_tx = parse_page(payments_widget_2026)
+    assert parsed_tx.payments_partial_coverage is True
+    assert len(parsed_tx.transactions) == 2
+    assert parsed_tx.transactions[0].kind == "charge"
+    assert parsed_tx.transactions[0].status == "completed"
+    assert parsed_tx.transactions[0].date == _dt.date(2026, 12, 18)
+    assert parsed_tx.transactions[0].amount.amount == Decimal("-9.77")
+    assert parsed_tx.transactions[0].tender is not None
+    assert parsed_tx.transactions[0].tender.network == "Prime Visa"
+    assert parsed_tx.transactions[0].tender.last4 == "4242"
+    assert parsed_tx.transactions[1].kind == "refund"
+    assert parsed_tx.transactions[1].status == "completed"
+    assert parsed_tx.transactions[1].amount.amount == Decimal("4.88")
+
+    records = parse_pages([history_2026, order_details_2026, invoice_2026, payments_widget_2026])
+    _assert_contract_valid(records)
+    raw_jsonl = serialize_jsonl(records)
+    assert "Jane Secret Canary" not in raw_jsonl
+    assert "Evergreen Terrace" not in raw_jsonl
+    assert [r.kind for r in records] == ["order", "charge", "refund"]
+

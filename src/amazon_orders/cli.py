@@ -26,6 +26,7 @@ from amazon_orders.fetch import (
     BrowserPageFetcher,
     DEFAULT_CDP_URL,
     DEFAULT_MARKETPLACE,
+    DEFAULT_MAX_HISTORY_PAGES,
     validate_amazon_order_id,
     validate_cdp_url,
     validate_marketplace,
@@ -222,6 +223,7 @@ def _resolve_browser_source(
     *,
     cdp_url: str | None,
     marketplace: str | None,
+    max_pages: int | None = None,
 ) -> BrowserPageFetcher:
     if cdp_url is not None:
         effective_cdp_url = cdp_url
@@ -249,9 +251,17 @@ def _resolve_browser_source(
         except BrowserFetchError as exc:
             raise QueryArgumentError("invalid_marketplace", exc.message) from None
 
+    effective_max_pages = DEFAULT_MAX_HISTORY_PAGES if max_pages is None else max_pages
+    if isinstance(effective_max_pages, bool) or not isinstance(effective_max_pages, int) or effective_max_pages < 1:
+        raise QueryArgumentError(
+            "invalid_max_pages",
+            "--max-pages must be a positive integer (>= 1).",
+        ) from None
+
     return BrowserPageFetcher(
         cdp_url=effective_cdp_url,
         marketplace=effective_marketplace,
+        max_pages=effective_max_pages,
     )
 
 
@@ -262,6 +272,7 @@ def _validate_and_resolve_source(
     html_dir: str | None = None,
     cdp_url: str | None = None,
     marketplace: str | None = None,
+    max_pages: int | None = None,
 ) -> PageFetcher:
     """Validate CLI/env source arguments upfront and construct `LocalHtmlSource` or `BrowserPageFetcher`."""
     if source is not None:
@@ -271,16 +282,23 @@ def _validate_and_resolve_source(
                 "--source must be 'local' or 'browser'.",
             ) from None
 
-    # Validate --marketplace upfront even before conflict/mode checks so bad hosts always exit 2.
+    # Validate --marketplace and --max-pages upfront even before conflict/mode checks so bad values always exit 2.
     if marketplace is not None:
         try:
             validate_marketplace(marketplace)
         except BrowserFetchError as exc:
             raise QueryArgumentError("invalid_marketplace", exc.message) from None
 
+    if max_pages is not None and (isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1):
+        raise QueryArgumentError(
+            "invalid_max_pages",
+            "--max-pages must be a positive integer (>= 1).",
+        ) from None
+
     has_local_flag = from_paths is not None or html_dir is not None
     has_cdp_flag = cdp_url is not None
     has_marketplace_flag = marketplace is not None
+    has_max_pages_flag = max_pages is not None
 
     if from_paths is not None and html_dir is not None:
         raise QueryArgumentError(
@@ -288,29 +306,29 @@ def _validate_and_resolve_source(
             "Cannot combine --from and --html-dir; specify only one HTML input source.",
         ) from None
 
-    if has_local_flag and (source == "browser" or has_cdp_flag or has_marketplace_flag):
+    if has_local_flag and (source == "browser" or has_cdp_flag or has_marketplace_flag or has_max_pages_flag):
         raise QueryArgumentError(
             "conflicting_sources",
-            "Cannot combine local HTML options (--from, --html-dir) with browser options (--source browser, --cdp-url, --marketplace).",
+            "Cannot combine local HTML options (--from, --html-dir) with browser options (--source browser, --cdp-url, --marketplace, --max-pages).",
         ) from None
 
-    if source == "local" and (has_cdp_flag or has_marketplace_flag):
+    if source == "local" and (has_cdp_flag or has_marketplace_flag or has_max_pages_flag):
         raise QueryArgumentError(
             "conflicting_sources",
-            "Cannot combine --source local with browser options (--cdp-url, --marketplace).",
+            "Cannot combine --source local with browser options (--cdp-url, --marketplace, --max-pages).",
         ) from None
 
     # Explicit --source selection
     if source == "local":
         return _resolve_local_source(from_paths=from_paths, html_dir=html_dir)
     if source == "browser":
-        return _resolve_browser_source(cdp_url=cdp_url, marketplace=marketplace)
+        return _resolve_browser_source(cdp_url=cdp_url, marketplace=marketplace, max_pages=max_pages)
 
     # Implicit inference from explicit CLI flags
     if has_local_flag:
         return _resolve_local_source(from_paths=from_paths, html_dir=html_dir)
     if has_cdp_flag:
-        return _resolve_browser_source(cdp_url=cdp_url, marketplace=marketplace)
+        return _resolve_browser_source(cdp_url=cdp_url, marketplace=marketplace, max_pages=max_pages)
 
     # Implicit inference from environment variables
     env_html = os.environ.get(ENV_HTML_DIR)
@@ -330,20 +348,20 @@ def _validate_and_resolve_source(
         ) from None
 
     if has_env_html:
-        if has_marketplace_flag:
+        if has_marketplace_flag or has_max_pages_flag:
             raise QueryArgumentError(
                 "conflicting_sources",
-                "--marketplace can only be used with browser fetching (pass --source browser or --cdp-url).",
+                "--marketplace and --max-pages can only be used with browser fetching (pass --source browser or --cdp-url).",
             ) from None
         return _resolve_local_source(from_paths=None, html_dir=None)
 
     if has_env_cdp:
-        return _resolve_browser_source(cdp_url=None, marketplace=marketplace)
+        return _resolve_browser_source(cdp_url=None, marketplace=marketplace, max_pages=max_pages)
 
-    if has_marketplace_flag:
+    if has_marketplace_flag or has_max_pages_flag:
         raise QueryArgumentError(
             "missing_input",
-            f"--marketplace requires browser fetching: pass --source browser, --cdp-url URL, "
+            f"--marketplace / --max-pages require browser fetching: pass --source browser, --cdp-url URL, "
             f"or set {ENV_CDP_URL}.",
         ) from None
 
@@ -418,6 +436,13 @@ def get_command(
             help=f"Allowlisted Amazon retail hostname for browser fetching (default {DEFAULT_MARKETPLACE}).",
         ),
     ] = None,
+    max_pages: Annotated[
+        int | None,
+        cyclopts.Parameter(
+            name="--max-pages",
+            help=f"Maximum paginated pages to crawl in browser mode (default {DEFAULT_MAX_HISTORY_PAGES}).",
+        ),
+    ] = None,
 ) -> None:
     """Emit the matching order snapshot plus all connected charge and refund snapshots as JSONL."""
     fetcher: PageFetcher | None = None
@@ -429,6 +454,7 @@ def get_command(
             html_dir=html_dir,
             cdp_url=cdp_url,
             marketplace=marketplace,
+            max_pages=max_pages,
         )
         if isinstance(fetcher, BrowserPageFetcher):
             try:
@@ -499,6 +525,13 @@ def list_command(
             help=f"Allowlisted Amazon retail hostname for browser fetching (default {DEFAULT_MARKETPLACE}).",
         ),
     ] = None,
+    max_pages: Annotated[
+        int | None,
+        cyclopts.Parameter(
+            name="--max-pages",
+            help=f"Maximum paginated pages to crawl in browser mode (default {DEFAULT_MAX_HISTORY_PAGES}).",
+        ),
+    ] = None,
 ) -> None:
     """Emit current order, charge, and refund snapshots as JSONL (optionally filtered to [since, before))."""
     fetcher: PageFetcher | None = None
@@ -510,6 +543,7 @@ def list_command(
             html_dir=html_dir,
             cdp_url=cdp_url,
             marketplace=marketplace,
+            max_pages=max_pages,
         )
         records = list_snapshots(fetcher, since=since_date, before=before_date)
     except (QueryError, PageSourceError, HtmlParseError) as exc:
