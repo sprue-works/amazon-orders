@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import datetime as _dt
 from decimal import Decimal, InvalidOperation, localcontext
 import re
@@ -1771,6 +1772,46 @@ def _is_other_deduction_label(label: str) -> bool:
     return _OTHER_DEDUCTION_RE.search(label) is not None and _NOT_A_DEDUCTION_RE.search(label) is None
 
 
+def breakdown_reconciles(
+    adjustments: Sequence[OrderAdjustment] | None,
+    totals: Sequence[OrderTotal] | None,
+    planned_tenders: Sequence[PlannedTender] | None,
+) -> bool | None:
+    """Return whether subtotal + adjustments matches the final total (None when it cannot be checked)."""
+    subtotals: list[Decimal] = []
+    finals: list[Decimal] = []
+    currencies: set[str] = set()
+    for total in totals or ():
+        if total.scope != "order":
+            continue
+        low = total.label.lower().strip()
+        if "subtotal" in low:
+            subtotals.append(total.value.amount)
+        elif "before" not in low and ("grand total" in low or "order total" in low or low == "total"):
+            finals.append(total.value.amount)
+        else:
+            continue
+        currencies.add(total.value.currency)
+    if not subtotals or not finals:
+        return None
+    deductions = [
+        t.amount for t in planned_tenders or () if t.type in {"gift_card", "rewards_points"} and t.amount is not None
+    ]
+    currencies.update(a.amount.currency for a in adjustments or ())
+    currencies.update(d.currency for d in deductions)
+    if len(currencies) != 1:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = MAX_DECIMAL_DIGITS + 20
+        adjustment_sum = sum((a.amount.amount for a in adjustments or ()), Decimal("0"))
+        deduction_sum = sum((d.amount for d in deductions), Decimal("0"))
+        # Per-shipment summaries repeat the subtotal row, so the order subtotal may be their sum.
+        expected: set[Decimal] = set()
+        for subtotal in (*subtotals, sum(subtotals, Decimal("0"))):
+            expected.update((subtotal + adjustment_sum, subtotal + adjustment_sum - deduction_sum))
+        return all(final in expected for final in finals)
+
+
 def _classify_summary_and_tenders(
     summary_rows: list[tuple[str, Decimal, str, str | None]],
     payment_tenders: list[tuple[TenderHint, MoneyMagnitude | None]],
@@ -2084,35 +2125,25 @@ def _classify_summary_and_tenders(
                 tot_kwargs["applied_tender_ids"] = applied_ids
             totals.append(_build(OrderTotal, tot_kwargs, source_label=source_label, view=view))
 
-        # A breakdown that does not add up to the page's own grand total is missing a row, so it must
-        # not claim complete coverage and outrank another view that has the row.
-        breakdown_mismatch = False
-        if subtotal_amount is not None and unclassified_rows == 0:
-            tender_sum = sum((amt for _, amt, _ in applied_deduction_tenders), Decimal("0"))
-            currencies = {subtotal_currency, *(c for _, c in adjustment_items)}
-            currencies.update(c for _, _, c in applied_deduction_tenders)
-            gross = subtotal_amount + sum((a for a, _ in adjustment_items), Decimal("0"))
-            for label, dec, cur, _ in raw_totals:
-                low = label.lower()
-                if not ("grand total" in low or "order total" in low or low == "total"):
-                    continue
-                if currencies == {cur} and dec not in (gross, gross - tender_sum):
-                    breakdown_mismatch = True
+    # Only a breakdown that adds up to the page's own final total may claim complete coverage. Otherwise a
+    # page that omits a deduction could outrank another view that shows it.
+    reconciles = breakdown_reconciles(adjustments, totals, planned_tenders)
 
     has_breakdown = subtotal_amount is not None or explicit_gross_total is not None or bool(adjustments)
-    if unclassified_rows > 0 or breakdown_mismatch:
-        out_adjustments: tuple[OrderAdjustment, ...] | None = tuple(adjustments)
-        adj_cov_state: Literal["unknown", "partial", "complete"] = "partial"
-    elif has_breakdown:
+    if not adjustments and subtotal_amount is None and unclassified_rows == 0:
+        # A lone gross/grand total says nothing about which adjustments applied.
+        out_adjustments: tuple[OrderAdjustment, ...] | None = None
+        adj_cov_state: Literal["unknown", "partial", "complete"] = "unknown"
+    elif unclassified_rows > 0 or reconciles is not True:
+        out_adjustments = tuple(adjustments)
+        adj_cov_state = "partial"
+    else:
         out_adjustments = tuple(adjustments)
         adj_cov_state = "complete"
-    else:
-        out_adjustments = None
-        adj_cov_state = "unknown"
 
     if not totals:
         totals_cov_state: Literal["unknown", "partial", "complete"] = "unknown"
-    elif has_breakdown and unclassified_rows == 0 and not breakdown_mismatch:
+    elif has_breakdown and unclassified_rows == 0 and reconciles is not False:
         totals_cov_state = "complete"
     else:
         # Sparse totals (e.g. only Grand Total with no subtotal/breakdown) stay partial so richer invoices win!
