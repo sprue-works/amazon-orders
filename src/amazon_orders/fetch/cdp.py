@@ -25,13 +25,18 @@ import struct
 import time
 from typing import Any
 from urllib.parse import urlsplit
+import warnings
+
+from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, Tag, XMLParsedAsHTMLWarning
 
 from amazon_orders.sources import DEFAULT_MAX_HTML_BYTES
 
 from .errors import BrowserFetchError
+from .guards import check_fetched_page
 from .transport import FetchedPage
 from .urls import (
     DEFAULT_CDP_URL,
+    KNOWN_MARKETPLACE_HOSTS,
     LOOPBACK_HOSTS,
     LoopbackEndpoint,
     is_loopback_ip,
@@ -844,39 +849,102 @@ class _LoopbackWebSocket:
         self._mark_closed()
 
 
-_DEFAULT_HYDRATION_WAIT_SECONDS = 5.0
+_DEFAULT_HYDRATION_WAIT_SECONDS = 3.0
 _HYDRATION_POLL_INTERVAL_SECONDS = 0.15
-_EMPTY_CSD_SENSITIVE_RE = re.compile(
-    r'class=["\'][^"\']*\bcsd-encrypted-sensitive\b[^"\']*["\'][^>]*>\s*</',
-    re.IGNORECASE,
-)
-_SIGNED_MONEY_HINT_RE = re.compile(r"[+\u2212-]\s*(?:US\$|CA\$|AU\$|CDN\$|NZ\$|C\$|A\$|[$£€¥])\s*\d")
+_SIGNED_MONEY_HINT_RE = re.compile(r"\A[+\u2212-]?\s*(?:US\$|CA\$|AU\$|CDN\$|NZ\$|C\$|A\$|[$£€¥])\s*\d")
 _ORDER_ID_HINT_RE = re.compile(r"\b(?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7}\b", re.ASCII)
 _EMPTY_TX_HINT_RE = re.compile(r"\b(?:0\s+transactions|no\s+(?:payment\s+|credit\s+card\s+)?transactions)\b", re.IGNORECASE)
 _TENDER_HINT_RE = re.compile(
     r"\b(?:ending\s+in|gift\s+card|visa|mastercard|discover|american\s+express|amex|jcb|bank\s+account|rewards?\s+points)\b",
     re.IGNORECASE,
 )
+_DATE_HINT_RE = re.compile(
+    r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z.]*\s+\d{1,2},?\s+(?:19|20)\d{2}\b|\b(?:19|20)\d{2}-\d{2}-\d{2}\b",
+    re.IGNORECASE | re.ASCII,
+)
+_PAYMENT_HEADING_RE = re.compile(r"\Apayment\s+(?:methods?|information)\s*:?\Z", re.IGNORECASE)
 
 
 def _needs_hydration_wait(html: str) -> bool:
-    """Return True when Amazon client-side widgets appear unhydrated immediately after load."""
-    if "csd-encrypted-sensitive" in html and _EMPTY_CSD_SENSITIVE_RE.search(html) is not None:
-        return True
-    if 'id="cpefront-mpo-widget"' in html or "id='cpefront-mpo-widget'" in html:
-        if (
-            _SIGNED_MONEY_HINT_RE.search(html) is None
-            and _ORDER_ID_HINT_RE.search(html) is None
-            and _EMPTY_TX_HINT_RE.search(html) is None
-        ):
-            return True
+    """Return True when Amazon client-side widgets appear visibly unhydrated immediately after load.
+
+    Inspects ONLY visible DOM content inside the specific target widgets (ignoring `<script>`,
+    `<style>`, page footer, and URLs), with a fast-path string check so non-widget pages incur
+    zero parsing overhead.
+    """
     if (
-        ('id="orderDetails"' in html or "id='orderDetails'" in html)
-        and ('id="upx-nextjs-scripts"' in html or "id='upx-nextjs-scripts'" in html)
-        and "Payment Method" in html
-        and _TENDER_HINT_RE.search(html) is None
+        "csd-encrypted-sensitive" not in html
+        and "cpefront-mpo-widget" not in html
+        and "upx-nextjs-scripts" not in html
     ):
-        return True
+        return False
+
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+            warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
+            soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        return False
+
+    for tag in soup.find_all(["script", "style", "noscript", "template"]):
+        tag.decompose()
+
+    # 1. Order-history `.csd-encrypted-sensitive` placeholders inside order cards
+    for csd in soup.select(".order-card .csd-encrypted-sensitive, .js-order-card .csd-encrypted-sensitive, .csd-encrypted-sensitive"):
+        if not csd.get_text(" ", strip=True):
+            return True
+
+    # 2. 2026 Your Payments widget (`#cpefront-mpo-widget`): require an actual rendered tx row
+    #    (anchor with BOTH a money leaf AND order ID / date+tender) or an explicit empty state
+    tx_widget = soup.select_one("#cpefront-mpo-widget")
+    if tx_widget is not None:
+        w_text = " ".join(tx_widget.get_text(" ", strip=True).split())
+        if _EMPTY_TX_HINT_RE.search(w_text) is None:
+            has_rendered_row = False
+            for cand_a in tx_widget.find_all("a"):
+                has_money = False
+                has_oid = False
+                has_date = False
+                has_tender = False
+                for leaf in cand_a.find_all(["div", "span"]):
+                    if leaf.find(["div", "span", "table", "tr", "td"]) is not None:
+                        continue
+                    l_txt = " ".join(leaf.get_text(" ", strip=True).split())
+                    if not l_txt:
+                        continue
+                    if not has_money and _SIGNED_MONEY_HINT_RE.search(l_txt) is not None:
+                        has_money = True
+                    if not has_oid and _ORDER_ID_HINT_RE.search(l_txt) is not None:
+                        has_oid = True
+                    if not has_date and _DATE_HINT_RE.search(l_txt) is not None:
+                        has_date = True
+                    if not has_tender and _TENDER_HINT_RE.search(l_txt) is not None:
+                        has_tender = True
+                if has_money and (has_oid or (has_date and has_tender)):
+                    has_rendered_row = True
+                    break
+            if not has_rendered_row:
+                return True
+
+    # 3. 2026 Order Details Payment Method Next.js widget (scoped strictly to the Payment Method section!)
+    od_root = soup.select_one("#orderDetails")
+    if od_root is not None and od_root.select_one("#upx-nextjs-scripts") is not None:
+        for heading in od_root.find_all(["h2", "h3", "h4", "h5", "h6"]):
+            h_txt = " ".join(heading.get_text(" ", strip=True).split())
+            if not _PAYMENT_HEADING_RE.fullmatch(h_txt):
+                continue
+            sib = heading.next_sibling
+            while sib is not None and not isinstance(sib, Tag):
+                if str(sib).strip():
+                    sib = None
+                    break
+                sib = sib.next_sibling
+            if isinstance(sib, Tag) and sib.select_one("#upx-nextjs-scripts") is not None:
+                sec_text = " ".join(sib.get_text(" ", strip=True).split())
+                if _TENDER_HINT_RE.search(sec_text) is None:
+                    return True
+
     return False
 
 
@@ -1196,24 +1264,83 @@ class CdpBrowserTransport:
                     "Ephemeral browser tab did not leave about:blank after navigation.",
                 ) from None
 
-            if _needs_hydration_wait(html_text):
+            nav_host = (urlsplit(safe_url).hostname or "").lower()
+
+            def _check_pending_terminal_events() -> None:
+                while pending_events:
+                    ev = pending_events.pop(0)
+                    method = ev.get("method")
+                    ev_session = ev.get("sessionId")
+                    ev_params = ev.get("params") if isinstance(ev.get("params"), dict) else {}
+                    if (method == "Inspector.targetCrashed" and ev_session == session_id) or (
+                        method == "Target.targetCrashed" and ev_params.get("targetId") == target_id
+                    ):
+                        raise BrowserFetchError(
+                            "target_crashed",
+                            "Ephemeral browser tab crashed while loading page.",
+                        ) from None
+                    if method == "Target.detachedFromTarget" and ev_params.get("sessionId") == session_id:
+                        raise BrowserFetchError(
+                            "target_detached",
+                            "Ephemeral browser tab detached unexpectedly while loading page.",
+                        ) from None
+
+            def _is_gate_or_redirect(url_val: str, html_val: str) -> bool:
+                if nav_host not in KNOWN_MARKETPLACE_HOSTS:
+                    return False
+                try:
+                    check_fetched_page(
+                        FetchedPage(url=url_val, html=html_val, observed_at=_utc_now_rfc3339()),
+                        marketplace=nav_host,
+                    )
+                except BrowserFetchError:
+                    return True
+                return False
+
+            _check_pending_terminal_events()
+            if not _is_gate_or_redirect(final_url, html_text) and _needs_hydration_wait(html_text):
                 hydration_deadline = min(
                     deadline,
                     time.monotonic() + _DEFAULT_HYDRATION_WAIT_SECONDS,
                 )
                 while _needs_hydration_wait(html_text):
-                    remaining = hydration_deadline - time.monotonic()
-                    if remaining <= 0:
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise BrowserFetchError(
+                            "browser_timeout",
+                            "Timed out waiting for local browser page hydration within navigation deadline.",
+                        ) from None
+                    remaining_hydration = hydration_deadline - now
+                    if remaining_hydration <= 0:
                         break
-                    time.sleep(min(_HYDRATION_POLL_INTERVAL_SECONDS, remaining))
-                    if time.monotonic() >= deadline:
+                    time.sleep(min(_HYDRATION_POLL_INTERVAL_SECONDS, remaining_hydration))
+                    now_after_sleep = time.monotonic()
+                    if now_after_sleep >= deadline:
+                        raise BrowserFetchError(
+                            "browser_timeout",
+                            "Timed out waiting for local browser page hydration within navigation deadline.",
+                        ) from None
+                    step_deadline = min(deadline, hydration_deadline)
+                    if step_deadline <= now_after_sleep:
                         break
-                    final_url, html_text = self._extract_dom(
-                        ws,
-                        session_id=session_id,
-                        deadline=deadline,
-                        event_sink=pending_events,
-                    )
+                    try:
+                        final_url, html_text = self._extract_dom(
+                            ws,
+                            session_id=session_id,
+                            deadline=step_deadline,
+                            event_sink=pending_events,
+                        )
+                    except BrowserFetchError as poll_exc:
+                        if (
+                            poll_exc.code == "browser_timeout"
+                            and hydration_deadline < deadline
+                            and time.monotonic() < deadline
+                        ):
+                            break
+                        raise
+                    _check_pending_terminal_events()
+                    if _is_gate_or_redirect(final_url, html_text):
+                        break
 
             try:
                 html_byte_len = len(html_text.encode("utf-8", errors="strict"))

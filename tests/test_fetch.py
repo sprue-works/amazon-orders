@@ -2015,14 +2015,16 @@ def test_cdp_hydration_wait_and_2026_max_pages_defaults() -> None:
     assert DEFAULT_MAX_HISTORY_PAGES == 100
     assert DEFAULT_MAX_ORDERS == 1000
 
-    # Unhydrated Amazon client-side widgets trigger wait; hydrated widgets and normal pages do not
+    # Unhydrated Amazon client-side widgets trigger wait; hydrated widgets and normal pages do not.
+    # Scripts, footers, promo links, and partial rows without amounts MUST NOT suppress waiting!
     assert _needs_hydration_wait('<div class="order-card"><div class="csd-encrypted-sensitive">   </div></div>') is True
     assert _needs_hydration_wait('<div class="order-card"><div class="csd-encrypted-sensitive"><span>Order #111-0000001-0000001</span></div></div>') is False
-    assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><span class="spinner"></span></div>') is True
-    assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><div>-$9.77</div></div>') is False
+    assert _needs_hydration_wait('<script>var x="111-0000001-0000001";</script><div id="cpefront-mpo-widget"><a href="/promo"><span>Bonus</span><span>+$5.00</span></a></div>') is True
+    assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><a role="link"><div>Order # 111-0000001-0000001</div><div>Loading...</div></a></div>') is True
+    assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><a role="link"><div>Order # 111-0000001-0000001</div><div>-$9.77</div></a></div>') is False
     assert _needs_hydration_wait('<div id="cpefront-mpo-widget"><div>No transactions found</div></div>') is False
-    assert _needs_hydration_wait('<div id="orderDetails"><h5>Payment Method</h5><div id="upx-nextjs-scripts"></div></div>') is True
-    assert _needs_hydration_wait('<div id="orderDetails"><h5>Payment Method</h5><div id="upx-nextjs-scripts"></div><span>Prime Visa ending in 4242</span></div>') is False
+    assert _needs_hydration_wait('<div id="orderDetails"><h5>Payment method</h5><div><div id="upx-nextjs-scripts"></div></div></div><footer>Amazon Visa</footer>') is True
+    assert _needs_hydration_wait('<div id="orderDetails"><h5>Payment method</h5><div><div id="upx-nextjs-scripts"></div><span>Prime Visa ending in 4242</span></div></div>') is False
     assert _needs_hydration_wait(_fixture_html("order_details_standard.html")) is False
 
     # Verify CdpBrowserTransport.fetch_url retries _extract_dom until widget hydrates
@@ -2070,3 +2072,40 @@ def test_cdp_hydration_wait_and_2026_max_pages_defaults() -> None:
     fetched = transport.fetch_url("https://www.amazon.com/cpe/yourpayments/transactions")
     assert extract_calls == 2
     assert "-$9.77" in fetched.html
+
+    # GPT H5: Observed auth gate / off-marketplace redirect NEVER gets polled away during hydration!
+    gate_calls = 0
+
+    def _fake_gate_extract(*_args: object, **_kwargs: object) -> tuple[str, str]:
+        nonlocal gate_calls
+        gate_calls += 1
+        if gate_calls == 1:
+            return (
+                "https://www.amazon.com/ap/signin?openid.assoc_handle=x",
+                '<div id="cpefront-mpo-widget"><span class="spinner"></span></div>',
+            )
+        return (
+            "https://www.amazon.com/cpe/yourpayments/transactions",
+            '<div id="cpefront-mpo-widget"><a role="link"><div>Order # 111-0000001-0000001</div><div>-$9.77</div></a></div>',
+        )
+
+    transport._extract_dom = _fake_gate_extract  # type: ignore[method-assign]
+    gate_page = transport.fetch_url("https://www.amazon.com/cpe/yourpayments/transactions")
+    assert gate_calls == 1
+    assert "/ap/signin" in gate_page.url
+
+    # GPT M7: Pending detach event during extraction is detected and raises target_detached
+    def _fake_detach_extract(
+        _ws: object, *, session_id: str, deadline: float, event_sink: list[dict[str, object]]
+    ) -> tuple[str, str]:
+        del deadline
+        event_sink.append({"method": "Target.detachedFromTarget", "params": {"sessionId": session_id}})
+        return (
+            "https://www.amazon.com/cpe/yourpayments/transactions",
+            '<div id="cpefront-mpo-widget"><span class="spinner"></span></div>',
+        )
+
+    transport._extract_dom = _fake_detach_extract  # type: ignore[method-assign]
+    with pytest.raises(BrowserFetchError) as detach_exc:
+        transport.fetch_url("https://www.amazon.com/cpe/yourpayments/transactions")
+    assert detach_exc.value.code == "target_detached"

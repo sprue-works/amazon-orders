@@ -335,11 +335,11 @@ def _data_view_attr(soup: BeautifulSoup) -> PageView | None:
     return None
 
 
-def _primary_order_id_is_digital(soup: BeautifulSoup) -> bool:
-    """Check whether the primary order ID (in header/.order-id, NOT arbitrary body refs) is D01-."""
-    oid_el = soup.select_one(
-        ".order-id, #order-id, [data-component='order-id'], [data-testid='order-id'], "
-        ".order-header [data-order-id]"
+def _primary_order_id_is_digital(root: Tag) -> bool:
+    """Check whether the primary order ID (in header/.order-id or Order # sibling, NOT arbitrary body refs) is D01-."""
+    oid_el = root.select_one(
+        ".order-id, #order-id, [data-component='order-id'], [data-component='orderId'], "
+        "[data-testid='order-id'], .order-header [data-order-id]"
     )
     if oid_el is not None:
         attr_oid = oid_el.get("data-order-id")
@@ -347,6 +347,31 @@ def _primary_order_id_is_digital(soup: BeautifulSoup) -> bool:
             return True
         if _DIGITAL_ORDER_ID_RE.search(oid_el.get_text(" ", strip=True)):
             return True
+    for tag in root.find_all(["span", "div", "p", "td", "th", "dt", "dd", "li", "b", "strong"]):
+        if tag.find(["div", "section", "article", "table", "ul", "ol"]) is not None:
+            continue
+        txt = _norm_space(tag.get_text(" ", strip=True))
+        if re.search(r"\border\s*(?:#|number|id)\s*:?\s*D\d{2}-\d{7}-\d{7}\b", txt, re.IGNORECASE | re.ASCII):
+            return True
+        if re.fullmatch(r"(?:amazon\.com\s+)?order\s*(?:#|number|id)\s*:?", txt, re.IGNORECASE | re.ASCII):
+            cur: Tag = tag
+            for _ in range(4):
+                sib = cur.next_sibling
+                while sib is not None and not isinstance(sib, Tag):
+                    if str(sib).strip():
+                        sib = None
+                        break
+                    sib = sib.next_sibling
+                if isinstance(sib, Tag):
+                    sib_txt = _norm_space(sib.get_text(" ", strip=True))
+                    if sib_txt:
+                        if _DIGITAL_ORDER_ID_RE.fullmatch(sib_txt):
+                            return True
+                        break
+                parent = cur.parent
+                if not isinstance(parent, Tag) or parent is root or _norm_space(parent.get_text(" ", strip=True)) != txt:
+                    break
+                cur = parent
     return False
 
 
@@ -403,27 +428,36 @@ def detect_view_from_soup(
     page_titles = _page_title_and_h1_text(soup)
 
     # 1. Pick the outermost (shallowest DOM depth) root structural container so nested widgets cannot hijack
-    matched_roots: list[tuple[int, int, PageView]] = []
+    matched_roots: list[tuple[int, int, PageView, Tag]] = []
     for priority_idx, (candidate_view, selector) in enumerate(_ROOT_VIEW_SELECTORS):
         for el in soup.select(selector):
-            matched_roots.append((_tag_depth(el), priority_idx, candidate_view))
+            matched_roots.append((_tag_depth(el), priority_idx, candidate_view, el))
 
     if matched_roots:
         matched_roots.sort(key=lambda item: (item[0], item[1]))
         winner = matched_roots[0][2]
+        winner_el = matched_roots[0][3]
         if winner == "order_details":
-            if (
-                soup.select_one(".digital-order-details, [data-order-type='digital']") is not None
-                or "digital order" in page_titles
-                or _primary_order_id_is_digital(soup)
-            ):
-                return "digital_order_details"
-            h1_texts = [_norm_space(h.get_text(" ", strip=True)).lower() for h in soup.find_all("h1")]
-            if (
-                soup.select_one(".printOD-hide-print") is not None
-                or (any(h == "order summary" for h in h1_texts) and not any("order details" in h for h in h1_texts))
+            scoped_h1s = [_norm_space(h.get_text(" ", strip=True)).lower() for h in winner_el.find_all("h1")]
+            all_h1s = scoped_h1s or [_norm_space(h.get_text(" ", strip=True)).lower() for h in soup.find_all("h1")]
+            has_order_details_h1 = any("order details" in h for h in all_h1s)
+            has_digital_h1 = any("digital order" in h for h in all_h1s)
+            is_exact_order_summary_h1 = any(h == "order summary" for h in all_h1s) and not has_order_details_h1
+            has_scoped_print_ctrl = winner_el.select_one(".printOD-hide-print") is not None
+            # 2026 `/gp/css/summary/print.html` reuses `#orderDetails` with `<h1>Order Summary</h1>` and `.printOD-hide-print`
+            # (including for digital orders). Never flip an explicit `<h1>Order Details</h1>` or `<h1>Digital Order...</h1>` page.
+            if is_exact_order_summary_h1 or (
+                has_scoped_print_ctrl and not has_order_details_h1 and not has_digital_h1
             ):
                 return "printable_invoice"
+            if (
+                winner_el.select_one(".digital-order-details, [data-order-type='digital']") is not None
+                or "digital-order-details" in (winner_el.get("class") or [])
+                or str(winner_el.get("data-order-type", "")).lower() == "digital"
+                or "digital order" in page_titles
+                or _primary_order_id_is_digital(winner_el)
+            ):
+                return "digital_order_details"
         return winner
 
     # 2. Page-level <title> / <h1> classification (never arbitrary nested subheadings or promo text)
