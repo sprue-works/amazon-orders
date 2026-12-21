@@ -127,6 +127,21 @@ def _write_stderr_error(code: str, message: str) -> None:
     sys.stderr.write(f"error [{code}]: {message}\n")
 
 
+def _warn_partial_adjustments(records: Sequence[SnapshotRecord]) -> None:
+    """Warn (count only, never labels or order IDs) when order-summary rows were not fully recognized."""
+    count = 0
+    for record in records:
+        coverage = getattr(record.data, "coverage", None)
+        adjustments = getattr(coverage, "adjustments", None)
+        if adjustments is not None and adjustments.state == "partial":
+            count += 1
+    if count:
+        sys.stderr.write(
+            f"warning [partial_adjustments]: {count} order(s) have order-summary rows that were not "
+            "recognized; see coverage.adjustments.\n"
+        )
+
+
 def _redirect_stdout_to_devnull() -> None:
     """Redirect stdout fd to /dev/null so interpreter shutdown cannot re-fail flushing stdout."""
     try:
@@ -499,6 +514,7 @@ def get_command(
         _close_fetcher(fetcher)
 
     _write_stdout_jsonl(records)
+    _warn_partial_adjustments(records)
 
 
 @app.command(name="list")
@@ -587,6 +603,7 @@ def list_command(
         _close_fetcher(fetcher)
 
     _write_stdout_jsonl(records)
+    _warn_partial_adjustments(records)
 
 
 def _has_misplaced_special_flag(argv: Sequence[str]) -> bool:

@@ -361,6 +361,49 @@ def test_subscribe_and_save_order_details() -> None:
     assert order.extensions["amazon"]["subscribe_and_save"] is True
 
 
+def test_2026_subscription_saving_label_reconciles_to_grand_total() -> None:
+    rows = "".join(
+        f"""<li><div class="a-row od-line-item-row">
+        <div class="od-line-item-row-label"><span>{label}:</span></div>
+        <div class="od-line-item-row-content"><span>{amount}</span></div></div></li>"""
+        for label, amount in (
+            ("Item(s) Subtotal", "$20.00"),
+            ("Shipping &amp; Handling", "$0.00"),
+            ("Your Coupon Savings", "-$0.50"),
+            ("Subscription saving", "-$1.00"),
+            ("Total before tax", "$18.50"),
+            ("Estimated tax to be collected", "$1.50"),
+            ("Grand Total", "$20.00"),
+        )
+    )
+    doc = PageDocument(
+        html=f"""<html><body><main id="orderDetails" class="order-details"><h1>Order Details</h1>
+        <span class="order-id">111-0000061-0000061</span>
+        <div id="od-subtotals"><ul>{rows}</ul></div>
+        <div class="order-item"><a class="item-title" href="/dp/B000SUB001">Item</a><span class="unit-price">$20.00</span></div>
+        </main></body></html>""",
+        observed_at=OBS_T1,
+    )
+    records = parse_pages([doc])
+    _assert_contract_valid(records)
+    order = records[0]
+    assert isinstance(order.data, OrderData)
+    adjustments = order.data.adjustments or ()
+    assert [(a.type, a.amount.amount) for a in adjustments] == [
+        ("shipping", Decimal("0.00")),
+        ("coupon", Decimal("-0.50")),
+        ("subscribe_and_save_discount", Decimal("-1.00")),
+        ("tax", Decimal("1.50")),
+    ]
+    assert Decimal("20.00") + sum(a.amount.amount for a in adjustments) == Decimal("20.00")
+    assert order.data.coverage.adjustments is not None
+    assert order.data.coverage.adjustments.state == "complete"
+    assert order.data.coverage.totals is not None
+    assert order.data.coverage.totals.state == "complete"
+    assert order.extensions is not None
+    assert order.extensions["amazon"]["subscribe_and_save"] is True
+
+
 def test_replacement_status_link_never_fabricates_refund_vs_issued_refund() -> None:
     # Replacement order alone MUST emit 0 refunds even though it has /spr/returns/status link
     replace_only = parse_pages([_doc("order_details_replacement_link.html", observed_at=OBS_T1)])
@@ -1134,6 +1177,9 @@ def test_round1_planned_tenders_remapping_summary_basis_and_detection_fixes() ->
     osum = recs_sum[0].data
     assert isinstance(osum, OrderData)
     assert osum.coverage.adjustments is not None and osum.coverage.adjustments.state == "partial"
+    # The unrecognized deduction keeps its amount under a neutral type (raw label never emitted)
+    assert [(a.type, a.amount.amount) for a in (osum.adjustments or ())] == [("other", Decimal("-3.00"))]
+    assert "Prime Savings" not in recs_sum[0].model_dump_json()
     gt = next(t for t in (osum.totals or ()) if t.label == "Grand Total")
     assert gt.basis == "unknown"  # Unclassified row + cross-currency -> never guesses before_tenders/remaining_due
     assert osum.planned_tenders is not None and len(osum.planned_tenders) == 2
