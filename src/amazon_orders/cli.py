@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Annotated
+from typing import Annotated, TextIO
 import warnings
 
 import cyclopts
@@ -128,26 +128,36 @@ def _write_stderr_error(code: str, message: str) -> None:
 
 
 def _warn_partial_adjustments(records: Sequence[SnapshotRecord]) -> None:
-    """Warn (count only, never labels or order IDs) when order-summary rows were not fully recognized."""
+    """Warn (count only, never labels or order IDs) when an order summary was not fully accounted for."""
     count = 0
     for record in records:
         coverage = getattr(record.data, "coverage", None)
         adjustments = getattr(coverage, "adjustments", None)
         if adjustments is not None and adjustments.state == "partial":
             count += 1
-    if count:
+    if not count:
+        return
+    try:
         sys.stderr.write(
-            f"warning [partial_adjustments]: {count} order(s) have order-summary rows that were not "
-            "recognized; see coverage.adjustments.\n"
+            f"warning [partial_adjustments]: {count} order(s) have order-summary amounts that were not "
+            "fully recognized; see coverage.adjustments.\n"
         )
+        sys.stderr.flush()
+    except OSError:
+        # The records were already written, so an unreadable stderr must not fail the command.
+        _redirect_to_devnull(sys.stderr)
 
 
 def _redirect_stdout_to_devnull() -> None:
-    """Redirect stdout fd to /dev/null so interpreter shutdown cannot re-fail flushing stdout."""
+    _redirect_to_devnull(sys.stdout)
+
+
+def _redirect_to_devnull(stream: TextIO) -> None:
+    """Redirect a stream's fd to /dev/null so interpreter shutdown cannot re-fail flushing it."""
     try:
         devnull_fd = os.open(os.devnull, os.O_WRONLY)
         try:
-            os.dup2(devnull_fd, sys.stdout.fileno())
+            os.dup2(devnull_fd, stream.fileno())
         finally:
             os.close(devnull_fd)
     except OSError:
