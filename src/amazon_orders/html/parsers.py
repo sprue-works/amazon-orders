@@ -1292,11 +1292,8 @@ def _is_plain_amount_note(note: str, currency: str) -> bool:
     return not any(code in ISO_4217_CURRENCIES and code != currency for code in re.findall(r"\b[A-Z]{3}\b", note))
 
 
-def _parse_one_amount(parts: Sequence[str], *, allow_note: bool = False) -> tuple[Decimal, str] | None:
-    """Parse strings that together are exactly one amount, such as "$", "12", ".49". Otherwise return None.
-
-    With `allow_note`, words may follow the amount, such as "$1.00 Details".
-    """
+def _join_amount_parts(parts: Sequence[str]) -> str | None:
+    """Join strings so that a split number becomes whole, or return None when its value is unclear."""
     text = ""
     for part in filter(None, (_DIRECTION_MARKS_RE.sub("", p).strip() for p in parts)):
         if text and text[-1].isdigit() and part[0].isdigit():
@@ -1307,7 +1304,17 @@ def _parse_one_amount(parts: Sequence[str], *, allow_note: bool = False) -> tupl
             (text[-1].isalpha() and (part[0].isalnum() or part[0] in "+-−")) or (text[-1].isdigit() and part[0].isalpha())
         )
         text += f" {part}" if apart else part
-    text = _norm_space(text)
+    return _norm_space(text)
+
+
+def _parse_one_amount(parts: Sequence[str], *, allow_note: bool = False) -> tuple[Decimal, str] | None:
+    """Parse strings that together are exactly one amount, such as "$", "12", ".49". Otherwise return None.
+
+    With `allow_note`, words may follow the amount, such as "$1.00 Details".
+    """
+    text = _join_amount_parts(parts)
+    if text is None:
+        return None
     parsed = _parse_money(text, full_match_only=True)
     if parsed is None and allow_note and (m := _MONEY_RE.match(text)) is not None:
         parsed = _parse_money(m.group(0), full_match_only=True)
@@ -1316,138 +1323,102 @@ def _parse_one_amount(parts: Sequence[str], *, allow_note: bool = False) -> tupl
     return parsed
 
 
-# Labels are short; the limit also bounds the work on long text.
-_MAX_AMOUNT_LABEL_LEN = 80
+def _amount_strings(el: Tag) -> list[str]:
+    """Return the charged strings in `el`, taking a price with a hidden whole copy from that copy only."""
+    copies = [copy for copy in el.select(".a-offscreen") if _charged_strings(copy)]
+    copy_ids = {id(copy) for copy in copies}
+    price_ids = {id(copy.find_parent(class_="a-price") or copy.parent) for copy in copies}
+    return [
+        text
+        for node in el.find_all(string=True)
+        if (text := str(node).strip())
+        and not _is_strike_price(node.parent)
+        and ((ids := {id(p) for p in node.parents}) & copy_ids or not ids & price_ids)
+    ]
 
 
-def _is_plain_amount_label(label: str, currency: str) -> bool:
-    """Return True for words before an amount that cannot change it, such as "Total for 2 items:"."""
-    label = label.strip()
-    if any(symbol in label for symbol in "$£€¥") or label.endswith(("+", "-", "−", "(")):
+def _can_surround_amount(before: str, after: str, amount: str, currency: str) -> bool:
+    """Return True when the text around an amount cannot change it, such as "Total (2 items):" or "/ Count"."""
+    around = f"{before} | {after}"
+    if any(symbol in around for symbol in "$£€¥") or _CURRENCY_NAME_RE.search(around):
         return False
-    # "2 x $1.00" and "Total 5 $1.00" are unclear, and "CA $1.00" is not in US dollars.
-    if re.search(r"\d", label) and (not label.endswith((":", ")")) or re.search(r"\d[.,]\d", label)):
+    if any(code in ISO_4217_CURRENCIES and code != currency for code in re.findall(r"\b[A-Z]{3}\b", around)):
         return False
-    if re.search(r"\b(?:CDN|CA|AU|NZ|HK|C|A|R|S)\Z", label):
+    # Another decimal number, "2 x $1.00" and "CA $1.00"
+    if re.search(r"\d[.,]\d", around) or (re.search(r"\d", before) and not before.endswith((":", ")"))):
         return False
-    return not any(code in ISO_4217_CURRENCIES and code != currency for code in re.findall(r"\b[A-Z]{3}\b", label))
-
-
-def _parse_labeled_amount(parts: Sequence[str]) -> tuple[Decimal, str] | None:
-    """Parse strings that are one amount with optional words around it, such as "Total:", "$12", ".49"."""
-    cleaned = [text for p in parts if (text := _norm_space(_DIRECTION_MARKS_RE.sub("", p)))]
-    if cleaned:
-        # A full stop or footnote mark after the cents
-        cleaned[-1] = re.sub(r"(?<=[.,]\d\d)[.,;*]\Z", "", cleaned[-1])
-    # Newlines keep the strings apart, because only `_parse_one_amount` may join a split number.
-    text = "\n".join(cleaned)
-    for m in re.finditer(r"\A|\s|(?<=:)(?=\S)", text[: _MAX_AMOUNT_LABEL_LEN + 1]):
-        # The first readable position wins, so a sign or currency code stays with its amount.
-        parsed = _parse_one_amount(text[m.end() :].split("\n"), allow_note=True)
-        if parsed is not None:
-            return parsed if _is_plain_amount_label(text[: m.start()], parsed[1]) else None
-    return None
-
-
-def _digits(parts: Sequence[str]) -> str:
-    return "".join(re.findall(r"\d", " ".join(parts)))
-
-
-def _price_block_strings(block: Tag, hidden_els: Sequence[Tag]) -> list[str]:
-    """Return a price's charged strings, using its hidden whole copy only when the visible one agrees."""
-    hidden_ids = {id(el) for el in hidden_els}
-    visible: list[str] = []
-    shows_digits = False
-    for node in block.find_all(string=True):
-        if any(id(p) in hidden_ids for p in node.parents):
-            continue
-        shows_digits = shows_digits or re.search(r"\d", node) is not None
-        if node.strip() and not _is_strike_price(node.parent):
-            visible.append(str(node).strip())
-    if shows_digits and not _digits(visible):
-        return visible  # The visible price is struck through, so its hidden copy is not charged either.
-    copies = {tuple(_charged_strings(el)) for el in hidden_els}
-    hidden = [text for copy in copies for text in copy]
-    if len(copies) == 1:
-        amount = _parse_labeled_amount(hidden)
-        if amount is not None and _parse_labeled_amount(visible) == amount:
-            return visible
-        if _digits(visible) == _digits(hidden):
-            # "$12<sup>49</sup>": the hidden copy settles the number, but words such as "CAD" still count.
-            return hidden + [re.sub(r"[\d\s$£€¥.,]+", " ", text) for text in visible]
-    return hidden + visible
-
-
-def _price_strings(el: Tag) -> list[str]:
-    """Return the charged strings in `el`, with each price that has a hidden whole copy given once."""
-    hidden_by_block: dict[int, list[Tag]] = {}
-    for hidden_el in el.select(".a-offscreen"):
-        if not _digits(_charged_strings(hidden_el)):
-            continue
-        inside = [p for p in hidden_el.parents if p is el or el in p.parents]
-        block = next((p for p in inside if "a-price" in (p.get("class") or [])), inside[0])
-        hidden_by_block.setdefault(id(block), []).append(hidden_el)
-
-    strings: list[str] = []
-    done: set[int] = set()
-    for node in el.find_all(string=True):
-        chain = [p for p in node.parents if p is el or el in p.parents]
-        outer = next((p for p in reversed(chain) if id(p) in hidden_by_block), None)
-        if outer is None:
-            if node.strip() and not _is_strike_price(node.parent):
-                strings.append(str(node).strip())
-        elif id(outer) not in done:
-            done.add(id(outer))
-            inner = [h for hs in hidden_by_block.values() for h in hs if outer in h.parents]
-            strings.extend(_price_block_strings(outer, inner))
-    return strings
+    prefix = re.search(r"(?<![A-Za-z])[A-Z]{1,2}\Z", before)
+    if before.endswith(("+", "-", "−")) or (prefix is not None and prefix.group() != currency[:2]):
+        return False
+    # "$1 .49", "$1 x 2" and "$1.00-"; or "$1." with its cents missing
+    if re.match(r"[.,]?\s*[x×*]?\s*\d|[+−-]\s*(?:\d|\Z)", after):
+        return False
+    return not after.startswith((".", ",")) or re.search(r"[.,]\d\d\Z", amount) is not None
 
 
 def _charged_amount(el: Tag) -> tuple[Decimal, str] | None:
-    """Read the one amount charged in `el`, or None when it is struck through, unclear or negative."""
-    parsed = _parse_labeled_amount(_price_strings(el))
-    return parsed if parsed is not None and parsed[0] >= 0 else None
+    """Read the one amount charged in `el`; words may surround it. Return None when it is unclear."""
+    text = _join_amount_parts(_amount_strings(el))
+    if not text or _has_unmasked_pan(text):
+        return None
+    text = re.sub(r"(?<=\()\s+|\s+(?=\))", "", text)
+    found = [(m, parsed) for m in _MONEY_RE.finditer(text) if (parsed := _parse_money_match(m)) is not None]
+    if len(found) != 1:
+        return None
+    m, (amount, currency, _) = found[0]
+    if not _can_surround_amount(text[: m.start()].rstrip(), text[m.end() :].lstrip(), m.group(), currency):
+        return None
+    return amount, currency
 
 
-def _is_followed_by_amount_text(el: Tag, *, stop_at: Tag) -> bool:
-    """Return True when the next charged text after `el` is a second amount or the rest of a split one."""
-    for node in el.find_all_next(string=True):
-        if stop_at not in node.parents:
-            break
-        if el in node.parents or not node.strip() or _is_strike_price(node.parent):
-            continue
-        text = _norm_space(node)
-        return _MONEY_RE.match(text) is not None or re.match(r"[$£€¥]|[.,]\d|[\d.,\s]+\Z", text) is not None
-    return False
+def _one_charged_amount(els: Sequence[Tag]) -> tuple[Decimal, str] | None:
+    """Read the amount that all of `els` agree on, ignoring those without a charged amount."""
+    amounts: set[tuple[Decimal, str]] = set()
+    for el in els:
+        amount = _charged_amount(el)
+        if amount is None:
+            text = " ".join(_amount_strings(el))
+            if re.search(r"[$£€¥]", text) or _MONEY_RE.search(text):
+                return None
+        elif amount[0] >= 0:
+            amounts.add(amount)
+    return amounts.pop() if len(amounts) == 1 else None
 
 
-def _history_total_by_label(card: Tag) -> tuple[Decimal, str] | None:
-    """Read the amount beside or after a "Total" label in an order card that has no total element."""
+_TOTAL_LABEL_RE = re.compile(r"(?:order\s+)?total\b(?:\s*(?:for\s+)?\(?\d+\s+items?\b\)?)?\s*(?P<colon>:)?\s*", re.IGNORECASE)
+
+
+def _labeled_history_total(card: Tag) -> tuple[Decimal, str] | None:
+    """Read the amount at the first "Total" or "Order total" label, for a card without a total element."""
     for tag in card.find_all(["span", "div", "td", "dt", "dd", "p"]):
         if tag.find(_BLOCK_TAGS) is not None:
             continue
-        charged_text = _norm_space(" ".join(_charged_strings(tag)))
-        if not re.match(r"(?:order\s+)?total\b", charged_text, re.IGNORECASE):
+        text = _norm_space(" ".join(_amount_strings(tag)))
+        label = _TOTAL_LABEL_RE.match(text)
+        if label is None:
             continue
-        value_el = tag
-        amount = _charged_amount(tag)
-        text = _norm_space(tag.get_text(" ", strip=True))
-        if amount is None and re.fullmatch(r"(?:order\s+)?total\s*:?", text, re.IGNORECASE):
-            sib: Tag | None = tag
-            while sib is not None and (sib is tag or not _charged_strings(sib)):
-                # Step over a struck-through original to the charged amount after it.
-                sib = _find_label_value_sibling(
-                    sib,
-                    label_text=_norm_space(sib.get_text(" ", strip=True)),
-                    value_tags=("span", "div", "td", "dd", "p", "s", "del", "strike"),
-                    stop_at=card,
-                )
-            if sib is not None and sib.find(_BLOCK_TAGS) is None:
-                value_el = sib
-                amount = _parse_one_amount(_price_strings(sib))
-        if amount is not None and amount[0] >= 0 and not _is_followed_by_amount_text(value_el, stop_at=card):
-            return amount
+        value = text[label.end() :]
+        if value and _MONEY_RE.match(value) is None:
+            if label.group("colon") or not re.match(r"[A-Za-z(]", value):
+                return None
+            continue  # Another label, such as "Total savings"
+        if value:
+            amount = _charged_amount(tag)
+        else:
+            raw_text = _norm_space(tag.get_text(" ", strip=True))
+            if _TOTAL_LABEL_RE.fullmatch(raw_text) is None:
+                return None  # The amount beside the label is struck through.
+            sib = _find_label_value_sibling(
+                tag, label_text=raw_text, value_tags=("span", "div", "td", "dd", "p"), stop_at=card
+            )
+            if sib is None or sib.find(_BLOCK_TAGS) is not None:
+                return None
+            amount = _parse_one_amount(_amount_strings(sib))
+        return amount if amount is not None and amount[0] >= 0 else None
     return None
+
+
+_LINE_TOTAL_SELECTOR = ".extended-price, .line-total, [data-component='extended-price'], td.line-total"
 
 
 def _extract_item_line(
@@ -1547,62 +1518,44 @@ def _extract_item_line(
             view=view,
         ) from None
 
-    # Unit price & extended price: dedicated selectors strictly first, then `.a-color-price`,
-    # then `.a-price` fallback — always excluding strikethrough / list / comparison prices!
+    # Unit price: dedicated selectors strictly first, then `.a-color-price`, then `.a-price`. Struck-through
+    # prices and prices that belong to a line total never count.
     unit_price: MoneyMagnitude | None = None
     extended_price: MoneyMagnitude | None = None
 
-    unit_el: Tag | None = None
+    line_total_els = item_el.select(_LINE_TOTAL_SELECTOR)
+    line_total_ids = {id(el) for el in line_total_els}
     for tier_selector in (
         ".unit-price, .item-price, [data-component='unit-price'], td.price",
         ".a-color-price",
+        ".a-price",
     ):
-        for cand in item_el.select(tier_selector):
-            if _is_strike_price(cand):
-                continue
-            unit_el = cand
-            break
-        if unit_el is not None:
+        unit_els = [
+            cand
+            for cand in item_el.select(tier_selector)
+            if not _is_strike_price(cand)
+            and not any(id(p) in line_total_ids for p in (cand, *cand.parents))
+            and cand.select_one(_LINE_TOTAL_SELECTOR) is None
+        ]
+        if unit_els:
+            parsed_money = _one_charged_amount(unit_els)
+            if parsed_money is not None:
+                unit_price = _build(
+                    MoneyMagnitude,
+                    {"amount": parsed_money[0], "currency": parsed_money[1]},
+                    source_label=source_label,
+                    view=view,
+                )
             break
 
-    if unit_el is not None:
-        parsed_money = _charged_amount(unit_el)
-        if parsed_money is not None:
-            unit_price = _build(
-                MoneyMagnitude,
-                {"amount": parsed_money[0], "currency": parsed_money[1]},
-                source_label=source_label,
-                view=view,
-            )
-    else:
-        # None stands for a price that is shown but unclear: it still rules out a single price.
-        non_strike_prices: list[tuple[Decimal, str] | None] = []
-        for cand_price in item_el.select(".a-price"):
-            if _is_strike_price(cand_price):
-                continue
-            pm = _charged_amount(cand_price)
-            if (pm is not None or _digits(_price_strings(cand_price))) and pm not in non_strike_prices:
-                non_strike_prices.append(pm)
-        if len(non_strike_prices) == 1 and non_strike_prices[0] is not None:
-            unit_price = _build(
-                MoneyMagnitude,
-                {"amount": non_strike_prices[0][0], "currency": non_strike_prices[0][1]},
-                source_label=source_label,
-                view=view,
-            )
-
-    ext_el = item_el.select_one(
-        ".extended-price, .line-total, [data-component='extended-price'], td.line-total"
-    )
-    if ext_el is not None:
-        parsed_ext = _charged_amount(ext_el)
-        if parsed_ext is not None:
-            extended_price = _build(
-                MoneyMagnitude,
-                {"amount": parsed_ext[0], "currency": parsed_ext[1]},
-                source_label=source_label,
-                view=view,
-            )
+    parsed_ext = _one_charged_amount(line_total_els)
+    if parsed_ext is not None:
+        extended_price = _build(
+            MoneyMagnitude,
+            {"amount": parsed_ext[0], "currency": parsed_ext[1]},
+            source_label=source_label,
+            view=view,
+        )
 
     kwargs: dict[str, object] = {
         "id": line_id,
@@ -2606,6 +2559,7 @@ def _parse_order_details_like(
     shipment_statuses: list[str] = []
     seen_item_ids: set[int] = set()
     has_standalone_items_outside_shipments = False
+    has_unread_shipment_total = False
 
     shipment_els = _select_order_detail_shipments(scope_root) if not is_digital else []
     if shipment_els:
@@ -2645,11 +2599,14 @@ def _parse_order_details_like(
                 else:
                     skipped_items += 1
 
-            sh_total_el = sh_el.select_one(".shipment-total, [data-component='shipment-total']")
-            if sh_total_el is not None:
-                m_tot = _charged_amount(sh_total_el)
-                if m_tot is not None:
-                    sh_basis_raw = sh_total_el.get("data-total-basis")
+            sh_total_els = sh_el.select(".shipment-total, [data-component='shipment-total']")
+            if sh_total_els:
+                m_tot = _one_charged_amount(sh_total_els)
+                if m_tot is None:
+                    if any(el.get_text(strip=True) for el in sh_total_els):
+                        has_unread_shipment_total = True
+                else:
+                    sh_basis_raw = sh_total_els[0].get("data-total-basis")
                     sh_basis = (
                         str(sh_basis_raw).strip()
                         if isinstance(sh_basis_raw, str) and str(sh_basis_raw).strip() in _VALID_TOTAL_BASES
@@ -2743,6 +2700,8 @@ def _parse_order_details_like(
         )
     )
     is_subscribe_and_save = _detect_subscribe_and_save(soup, adjustments)
+    if has_unread_shipment_total and totals_cov_state == "complete":
+        totals_cov_state = "partial"
 
     if not lines and not totals:
         raise HtmlParseError(
@@ -2880,6 +2839,7 @@ def _parse_order_details_like(
         merchant=merchant,
         extensions_amazon=ext_amazon,
         has_return_or_refund_status_link=has_return_link,
+        has_unread_shipment_total=has_unread_shipment_total,
     )
     return ParsedPage(
         view=view,
@@ -3013,9 +2973,9 @@ def _parse_order_history(
             is_digital=is_digital,
         )
 
-        total_el = card.select_one(".order-total, [data-component='order-total']")
+        total_els = card.select(".order-total, [data-component='order-total']")
+        m_tot = _one_charged_amount(total_els) if total_els else _labeled_history_total(card)
         totals: tuple[OrderTotal, ...] | None = None
-        m_tot = _charged_amount(total_el) if total_el is not None else _history_total_by_label(card)
         if m_tot is not None:
             totals = (
                 _build(

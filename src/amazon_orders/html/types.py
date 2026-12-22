@@ -66,6 +66,7 @@ class ParsedOrderView:
     merchant: Merchant | None = None
     extensions_amazon: tuple[tuple[str, Any], ...] = ()
     has_return_or_refund_status_link: bool = False
+    has_unread_shipment_total: bool = False
 
 
 @dataclass(frozen=True)

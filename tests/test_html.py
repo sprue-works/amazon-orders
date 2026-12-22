@@ -1543,138 +1543,195 @@ _HIDDEN_AND_SPLIT = (
     '<span class="a-price-symbol">$</span><span class="a-price-whole">12<span class="a-price-decimal">.</span></span>'
     '<span class="a-price-fraction">49</span></span></span>'
 )
-_SPLIT_VISIBLE = _HIDDEN_AND_SPLIT.replace('<span class="a-offscreen">$12.49</span>', "")
 # Content of an amount element, and the amount to read (None: leave it out).
 _CHARGED_AMOUNT_CASES: list[tuple[str, str | None]] = [
     ("$12.49", "12.49"),
+    # Struck-through content is never charged.
     ('<span class="a-text-strike">$20.00</span> $12.49', "12.49"),
     ("$12.49 <s>$20.00</s>", "12.49"),
     ('<span style="text-decoration: line-through">$20.00</span><b>$12</b>.49', "12.49"),
     ('<span class="a-text-strike">$20.00</span>', None),
+    # Split amounts keep their cents.
     ("<span>$</span><span>12</span><span>.49</span>", "12.49"),
-    (_SPLIT_VISIBLE, "12.49"),
-    (_HIDDEN_AND_SPLIT.replace(">$12.49<", "> <"), "12.49"),
+    ("Total <span>US$12</span><span>.49</span>", "12.49"),
+    # A hidden whole price is read once. The page cleanup removes the displayed one.
     (_HIDDEN_AND_SPLIT, "12.49"),
-    # The hidden copy settles a visible price that shows no decimal point.
-    ('<span class="a-price"><span class="a-offscreen">$12.49</span><span>$12<sup>49</sup></span></span>', "12.49"),
-    ('<span class="a-offscreen">$12.49</span><span aria-hidden="true">$12.49</span>', "12.49"),
-    ('<span class="a-offscreen">Price:</span><span>$12.49</span>', "12.49"),
+    (_HIDDEN_AND_SPLIT.replace('<span class="a-offscreen">$12.49</span>', ""), None),
+    (_HIDDEN_AND_SPLIT.replace(">$12.49<", "> <"), None),
+    ('<span class="a-price a-text-price"><span class="a-offscreen">$12.49</span><span>$12<sup>49</sup></span></span>', "12.49"),
+    ('<span class="a-offscreen">$12.49</span><s>$25.00</s>', "12.49"),
     (f'<s class="a-price"><span class="a-offscreen">$20.00</span></s> {_HIDDEN_AND_SPLIT}', "12.49"),
+    (f"Total: {_HIDDEN_AND_SPLIT} each", "12.49"),
+    # Not clearly one amount.
     ("$12<sup>49</sup>", None),
+    ("$12 49", None),
+    ("$12<span>.</span>", None),
     ("$20.00 $12.49", None),
-    ("<span>$20.00</span><span>$12.49</span>", None),
+    ("<span>$20.00</span> or <span>$12.49</span>", None),
     (f"$20.00 {_HIDDEN_AND_SPLIT}", None),
-    ('<span class="a-offscreen">$12.49</span><span>$20.00</span>', None),
     (f'<span class="a-price"><span class="a-offscreen">$20.00</span></span>{_HIDDEN_AND_SPLIT}', None),
+    ("Total: 20.00 $12.49", None),
+    ("Total 5 $12.49", None),
+    ("2 x $12.49", None),
+    ("$12.49 x 2", None),
+    ("$12.49-", None),
+    ("Total: -$12.49", None),
+    ("( $12.49 )", None),
+    ("$12.49 CAD", None),
+    ("$12.49 (about C$)", None),
+    ("Total CAD $12.49", None),
+    ("Total CA $12.49", None),
+    ("Total: HK$12.49", None),
+    # Ordinary words around one amount.
     ("$12.49 each", "12.49"),
     ("$12.49 <span>each</span>", "12.49"),
+    ("$12.49 / Count", "12.49"),
+    ("$12.49/ea", "12.49"),
+    ("$12.49 (2 items)", "12.49"),
     ("$12.49.", "12.49"),
-    ("$12<span>.</span>", None),
-    ("$12.49 CAD", None),
+    ("USD $12.49", "12.49"),
     ("Total: $12.49", "12.49"),
     ("Total:$12.49", "12.49"),
     ("<span>Total</span><span>$12.49</span>", "12.49"),
-    ("Total <span>US$12</span><span>.49</span>", "12.49"),
     ("Total USD 12.49", "12.49"),
     ("Total for 2 items: $12.49", "12.49"),
     ("Total (2 items) $12.49", "12.49"),
-    ("Total: <s>$20.00</s> <span>$12</span><span>.49</span> charged", "12.49"),
-    ("Total: $20.00 $12.49", None),
-    ("Total 20.00 $12.49", None),
-    ("2 x $12.49", None),
-    ("Total CAD $12.49", None),
-    ("Total HK$12.49", None),
-    ("Total -$12.49", None),
-    ("Total <span>-</span><span>$12.49</span>", None),
 ]
 
 
-def _regular_order(body: str, *, invoice: bool = False) -> OrderData:
+def _shipment(shipment_total: str, items: str, *, asin: str = "B000CHG001") -> str:
+    return f"""<div class="shipment"><h3>Delivered</h3><div class="shipment-total">{shipment_total}</div>
+    <div class="order-item"><a href="/dp/{asin}">Cable</a>{items}</div></div>"""
+
+
+def _regular_page(body: str, *, invoice: bool = False, observed_at: str = OBS_T1) -> PageDocument:
     page = _summary_page([("Item(s) Subtotal", "$10.00"), ("Grand Total", "$10.00")], invoice=invoice)
     html = page.html.replace('<div id="od-subtotals"', f'{body}<div id="od-subtotals"')
-    order = parse_pages([PageDocument(html=html, observed_at=OBS_T1)])[0].data
+    return PageDocument(html=html, observed_at=observed_at)
+
+
+def _regular_order(*pages: PageDocument) -> OrderData:
+    order = parse_pages(pages)[0].data
     assert isinstance(order, OrderData)
     return order
+
+
+def _line_amounts(order: OrderData) -> tuple[Decimal | None, Decimal | None]:
+    (line,) = order.lines or ()
+    return (
+        line.unit_price.amount if line.unit_price else None,
+        line.extended_price.amount if line.extended_price else None,
+    )
 
 
 def _history_total(body: str) -> Decimal | None:
     html = f"""<html><body><div class="order-history"><div class="order-card">
     <span class="order-id">111-0000031-0000031</span><a href="/dp/B000CHG001">Cable</a>{body}</div></div>
     amazon.com</body></html>"""
-    order = parse_pages([PageDocument(html=html, observed_at=OBS_T1)])[0].data
-    assert isinstance(order, OrderData) and order.coverage.totals is not None
+    order = _regular_order(PageDocument(html=html, observed_at=OBS_T1))
+    assert order.coverage.totals is not None
     assert order.coverage.totals.state == ("partial" if order.totals else "unknown")
     return order.totals[0].value.amount if order.totals else None
+
+
+def _decimal(expected: str | None) -> Decimal | None:
+    return Decimal(expected) if expected is not None else None
 
 
 @pytest.mark.parametrize("invoice", [False, True])
 @pytest.mark.parametrize(("markup", "expected"), _CHARGED_AMOUNT_CASES)
 def test_item_and_shipment_amounts_are_the_charged_ones(markup: str, expected: str | None, invoice: bool) -> None:
-    order = _regular_order(
-        f"""<div class="shipment"><h3>Delivered</h3><div class="shipment-total">{markup}</div>
-        <div class="order-item"><a href="/dp/B000CHG001">Cable</a><span class="unit-price">{markup}</span></div>
-        <div class="order-item"><a href="/dp/B000CHG002">Mug</a><span class="line-total">{markup}</span></div></div>""",
-        invoice=invoice,
-    )
-    unit, extended = order.lines or ()
-    shipment = [t.value.amount for t in order.totals or () if t.scope == "delivery_group"]
-    amount = Decimal(expected) if expected is not None else None
-    assert (unit.unit_price.amount if unit.unit_price else None) == amount
-    assert (extended.extended_price.amount if extended.extended_price else None) == amount
+    amount = _decimal(expected)
+    unit = _regular_order(_regular_page(_shipment("", f'<span class="unit-price">{markup}</span>'), invoice=invoice))
+    assert _line_amounts(unit) == (amount, None)
+    extended = _regular_order(_regular_page(_shipment(markup, f'<span class="line-total">{markup}</span>'), invoice=invoice))
+    assert _line_amounts(extended) == (None, amount)
+    shipment = [t.value.amount for t in extended.totals or () if t.scope == "delivery_group"]
     assert shipment == ([amount] if amount is not None else [])
 
 
 @pytest.mark.parametrize(("markup", "expected"), _CHARGED_AMOUNT_CASES)
 def test_history_total_is_the_charged_one(markup: str, expected: str | None) -> None:
-    amount = Decimal(expected) if expected is not None else None
-    assert _history_total(f'<div class="order-total">{markup}</div>') == amount
+    assert _history_total(f'<div class="order-total">{markup}</div>') == _decimal(expected)
 
 
 @pytest.mark.parametrize(
     ("markup", "expected"),
     [
         ("<div>Total: $12.49</div>", "12.49"),
+        ("<div>Total $12.49 (2 items)</div>", "12.49"),
+        ("<div>Total (2 items): $12.49</div>", "12.49"),
         ("<div>Order total <s>$20.00</s> $12.49</div>", "12.49"),
         ("<div>Total: <span>$</span><span>12</span><span>.49</span></div>", "12.49"),
+        ("<div>Total: $12.49</div><div class='quantity'>2</div>", "12.49"),
+        ("<div><span>Total</span> <span>$12.49</span> <span>Ship to</span> <span>2 people</span></div>", "12.49"),
+        ("<div><div>Total</div><div>$12.49</div></div>", "12.49"),
+        ("<div><div>Total</div><div><span>$12</span><span>.49</span></div></div>", "12.49"),
+        ("<div><div>Total</div><div><s>$20.00</s> $12.49</div></div>", "12.49"),
+        (f"<div><div>Total</div><div>{_HIDDEN_AND_SPLIT}</div></div>", "12.49"),
+        ('<div class="a-text-strike">Total: $20.00</div><div>Total: $12.49</div>', "12.49"),
+        # Other totals are not the order total.
+        ("<div>Total savings: $4.00</div><div>Order total: $12.49</div>", "12.49"),
+        ("<div>Total savings: $4.00</div>", None),
+        ("<div>Total: you saved $4.00</div>", None),
+        ("<div>Total (savings) $4.00</div>", None),
+        # An unclear total is left out, without trying anything inside or after it.
         ("<div>Total: <s>$20.00</s></div><div>$5.00</div>", None),
         ("<div>Total $20.00 $12.49</div>", None),
         ("<div>Total $12<sup>49</sup></div>", None),
         ("<div><span>Total $12</span><sup>49</sup></div>", None),
-        ("<div><span>Total:</span> <span>$20.00</span> <span>$12.49</span></div>", None),
-        ("<div><b><span>Total $12</span></b>.49 $1.00</div>", None),
-        ('<div class="a-text-strike">Total: $20.00</div><div>Total: $12.49</div>', "12.49"),
-        ("<div><div>Total</div><div>$12.49</div></div>", "12.49"),
-        ("<div><div>Total</div><div><span>$12</span><span>.49</span></div></div>", "12.49"),
-        ("<div><div>Total</div><div><s>$20.00</s> $12.49</div></div>", "12.49"),
-        ('<div><div>Total</div><div class="a-text-strike">$20.00</div><div>$12.49</div></div>', "12.49"),
-        ('<div><div>Total</div><div class="a-text-strike">$20.00</div></div>', None),
-        ("<div><div>Total</div><div>$20.00</div><div>$12.49</div></div>", None),
-        (f"<div><div>Total</div><div>{_HIDDEN_AND_SPLIT}</div></div>", "12.49"),
+        ("<div><span>Total:</span> <span>$20.00</span> or <span>$12.49</span></div>", None),
         ("<div><div>Total</div><div>$12.49 shipping</div></div>", None),
-        # Other text in the same element does not hide a clear label and value.
-        ("<div><span>Total</span> <span>$12.49</span> <span>Ship to</span> <span>2 people</span></div>", "12.49"),
+        ('<div>Total</div><s>$20.00</s><span class="item-price">$5.00</span>', None),
+        ('<div>Total</div><div class="a-text-strike">$20.00</div><div>$12.49</div>', None),
     ],
 )
 def test_history_total_found_by_its_label_is_the_charged_one(markup: str, expected: str | None) -> None:
-    assert _history_total(markup) == (Decimal(expected) if expected is not None else None)
+    assert _history_total(markup) == _decimal(expected)
 
 
 @pytest.mark.parametrize(
     ("markup", "expected"),
     [
-        (_HIDDEN_AND_SPLIT, "12.49"),
-        (_SPLIT_VISIBLE, "12.49"),
-        (_HIDDEN_AND_SPLIT + _SPLIT_VISIBLE, "12.49"),
-        (f'<span class="a-price" data-a-strike="true"><span class="a-offscreen">$20.00</span></span>{_SPLIT_VISIBLE}', "12.49"),
-        (f'<span class="a-price">$20.00</span>{_SPLIT_VISIBLE}', None),
+        (_HIDDEN_AND_SPLIT, ("12.49", None)),
+        (f'<span class="a-price" data-a-strike="true"><span class="a-offscreen">$20.00</span></span>{_HIDDEN_AND_SPLIT}', ("12.49", None)),
+        (f'<span class="a-price">$20.00</span>{_HIDDEN_AND_SPLIT}', (None, None)),
         # A price that cannot be read still counts as a second price.
-        (f'<span class="a-price">$20<sup>00</sup></span>{_SPLIT_VISIBLE}', None),
+        (f'<span class="a-price">$20<sup>00</sup></span>{_HIDDEN_AND_SPLIT}', (None, None)),
+        ('<span class="unit-price">$20.00</span><span class="unit-price">$12.49</span>', (None, None)),
+        ('<span class="unit-price">$12.49</span><span class="unit-price">$12.49</span>', ("12.49", None)),
+        ('<span class="a-color-price">$20.00</span><span class="a-color-price">$12.49</span>', (None, None)),
+        ('<span class="a-color-price">$12.49</span><span class="a-color-price">Only 3 left</span>', ("12.49", None)),
+        # A line total never supplies the unit price.
+        (f'<span class="line-total">{_HIDDEN_AND_SPLIT}</span>', (None, "12.49")),
+        ('<table><tr><td class="price"><span class="line-total">$12.49</span></td></tr></table>', (None, "12.49")),
+        ('<span class="line-total"><span class="a-color-price">$24.98</span></span><span class="a-price">$12.49</span>', ("12.49", "24.98")),
+        ('<span class="line-total a-text-strike">$40.00</span><span class="line-total">$24.98</span>', (None, "24.98")),
     ],
 )
-def test_price_without_its_own_field_is_the_charged_one(markup: str, expected: str | None) -> None:
-    order = _regular_order(f'<div class="order-item"><a href="/dp/B000CHG001">Cable</a>{markup}</div>')
-    (line,) = order.lines or ()
-    assert (line.unit_price.amount if line.unit_price else None) == (Decimal(expected) if expected else None)
+def test_item_prices_come_from_the_right_element(markup: str, expected: tuple[str | None, str | None]) -> None:
+    order = _regular_order(_regular_page(f'<div class="order-item"><a href="/dp/B000CHG001">Cable</a>{markup}</div>'))
+    assert _line_amounts(order) == (_decimal(expected[0]), _decimal(expected[1]))
+
+
+@pytest.mark.parametrize("shipment_total", ["$10.00 $12.00", "<s>$10.00</s>", "TBD"])
+def test_unread_shipment_total_keeps_totals_partial(shipment_total: str) -> None:
+    unread = _regular_page(_shipment(shipment_total, ""))
+    without = _regular_page(_shipment("", "", asin="B000CHG002"), observed_at=OBS_T2)
+    sparse = PageDocument(html=without.html.replace("Item(s) Subtotal", "Unknown"), observed_at=OBS_T2)
+    assert _regular_order(without).coverage.totals.state == "complete"
+    for pages in ([unread], [unread, without], [unread, sparse]):
+        order = _regular_order(*pages)
+        assert {t.scope for t in order.totals or ()} == {"order"}
+        assert order.coverage.totals.state == "partial"
+
+
+def test_payment_with_only_a_split_aria_hidden_price_is_refused() -> None:
+    html = """<html><body><h1>Your Payments</h1><div id="cpefront-mpo-widget"><a href="#">
+    <div>Order # 111-2026001-0000001</div><span class="a-price"><span aria-hidden="true"><span>-$12</span><span>.49</span></span></span>
+    </a></div></body></html>"""
+    with pytest.raises(HtmlParseError):
+        parse_pages([PageDocument(html=html, observed_at=OBS_T1)])
 
 
 def test_fresh_table_around_the_summary_list_or_status_supplies_nothing() -> None:

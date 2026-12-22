@@ -748,6 +748,15 @@ def _merge_order_views(
                 observed_at=totals_cov.observed_at,
             )
 
+    # A shipment total that one view shows but could not be read is still missing from the merged totals.
+    if totals_cov.state == "complete" and any(v.has_unread_shipment_total for v in ordered_views):
+        totals_cov = CoverageEntry(
+            state="partial",
+            scope=totals_cov.scope,
+            view=totals_cov.view,
+            observed_at=totals_cov.observed_at,
+        )
+
     # Adjustments and totals can come from different views: never call a mismatched pair complete.
     if (
         adj_cov.state == "complete"
