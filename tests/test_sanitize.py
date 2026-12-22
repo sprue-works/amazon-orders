@@ -879,9 +879,35 @@ def test_plain_integers_are_kept_only_in_fresh_quantity_cells_and_item_count() -
 
     for bad in ("<p>12</p>", '<span id="other">(9)</span>', '<div role="gridcell">4</div>'):
         assert [f.code for f in audit_sanitized_html(bad)] == ["disallowed_text_node"]
-    big = '<span id="ufpo-item-details-total-ordered-quantity">(98101)</span>'
-    assert _texts(sanitize_html(big).html) == [TEXT_PLACEHOLDER]
-    assert audit_sanitized_html(big)
+    count_id = "ufpo-item-details-total-ordered-quantity"
+    for bad in ("(98101)", "123<b>[TEXT]</b>456", "(742)<br>98<br>101", "742 <b>[TEXT]</b>"):
+        markup = f'<span id="{count_id}">{bad}</span>'
+        assert not any(ch.isdigit() for text in _texts(sanitize_html(markup).html) for ch in text)
+        assert audit_sanitized_html(markup)
+    assert sanitize_html(f'<span id="{count_id}">\u2028(9)\x1c</span>').html.strip().endswith("> (9) </span>")
+
+
+@pytest.mark.parametrize("problem", ["no_quantity_cell", "no_image_class", "extra_cell", "carousel"])
+def test_integers_in_incomplete_fresh_rows_are_masked(problem: str) -> None:
+    soup = BeautifulSoup(_fresh_html(), "html.parser")
+    row = soup.find(id="synthetic-row-1")
+    cells = row.select("[role='gridcell']")
+    cells[2].string = "321"
+    if problem == "no_quantity_cell":
+        cells[2].decompose()
+        cells[1].string = "321"
+    elif problem == "no_image_class":
+        cells[0]["class"] = ["a-column"]
+    elif problem == "extra_cell":
+        cells[4].insert_after(BeautifulSoup('<div role="gridcell"></div>', "html.parser"))
+    else:
+        row.wrap(soup.new_tag("div", attrs={"class": "a-carousel-card"}))
+    sanitized = sanitize_html(str(soup)).html
+    assert "321" not in sanitized
+    # The audit reaches the same verdict on its own when the masked cell holds the integer again.
+    out = BeautifulSoup(sanitized, "html.parser")
+    out.select(".ufpo-item-list-table [role='gridcell']")[1 if problem == "no_quantity_cell" else 2].string = "321"
+    assert [f.code for f in audit_sanitized_html(str(out))] == ["disallowed_text_node"]
 
 
 # ---------------------------------------------------------------------------

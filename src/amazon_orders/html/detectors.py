@@ -198,20 +198,54 @@ def _is_private_heading_only_div(tag: Tag) -> bool:
     return txt in _PRIVATE_HEADING_LABELS
 
 
-# Amazon Fresh order page: the item table and the order summary, by the ids the page scripts use.
-FRESH_ITEM_TABLE_SELECTOR = "#item-list-page .ufpo-item-list-table"
-FRESH_SUMMARY_LIST_SELECTOR = "#order-summary dl.ufpo-order-summary-list"
-FRESH_ORDER_SELECTOR = f"#ufpo-od-main-section, {FRESH_ITEM_TABLE_SELECTOR}, {FRESH_SUMMARY_LIST_SELECTOR}"
+# Amazon Fresh order page: the only two sections lines and money are read from, by id and content.
+FRESH_ITEM_SECTION = ("#item-list-page", ".ufpo-item-list-table")
+FRESH_SUMMARY_SECTION = ("#order-summary", "dl.ufpo-order-summary-list")
+FRESH_ORDER_SELECTOR = (
+    f"#ufpo-od-main-section, {' '.join(FRESH_ITEM_SECTION)}, {' '.join(FRESH_SUMMARY_SECTION)}"
+)
+# Regions that show other products or messages, even when nested in a section.
+FRESH_DECOY_SELECTOR = (
+    "#ufpo-repeat-items-widget, [class*='a-alert'], [role='alert'], [role='alertdialog'], [role='dialog'], "
+    ".a-carousel, .a-carousel-container, .a-carousel-card"
+)
+
+
+def select_outside_decoys(soup: BeautifulSoup, selector: str) -> list[Tag]:
+    """Return matching elements that are not in a region for other products or messages."""
+    decoys = {id(el) for el in soup.select(FRESH_DECOY_SELECTOR)}
+    return [el for el in soup.select(selector) if not any(id(p) in decoys for p in (el, *el.parents))]
+
+
+def select_fresh_sections(soup: BeautifulSoup, section: tuple[str, str]) -> list[Tag]:
+    """Return the elements that are this Fresh section, leaving out empty shells and decoy regions."""
+    selector, content = section
+    return [el for el in select_outside_decoys(soup, selector) if el.select_one(content) is not None]
+
+
+def _show_fresh_sections(soup: BeautifulSoup) -> None:
+    """Move Fresh sections out of hidden holders, so the hidden-element rule can stay strict.
+
+    The page ships both sections in a holder that its scripts empty later. Only the sections themselves
+    are kept; their hidden siblings, and hidden elements inside them, are still removed.
+    """
+    if soup.select_one("#ufpo-od-main-section") is None or any(
+        soup.select_one(selector) is not None for _, selector in _ROOT_VIEW_SELECTORS
+    ):
+        return
+    for section in (FRESH_ITEM_SECTION, FRESH_SUMMARY_SECTION):
+        for el in select_fresh_sections(soup, section):
+            chain = (el, *el.parents)
+            if any(p.name in _STRIP_TAGS for p in chain) or not any(_is_hidden_element(p) for p in chain):
+                continue
+            el.extract()
+            el.attrs = {"id": el["id"]}
+            (soup.body or soup).append(el)
 
 
 def strip_private_and_active_nodes(soup: BeautifulSoup) -> BeautifulSoup:
     """Remove scripts, styles, comments, hidden elements, addresses, and gift messages in-place."""
-    # Fresh pages ship these sections in a hidden holder that page scripts empty later, so a hidden
-    # holder says nothing about them. Hidden elements inside the sections are still removed.
-    shown_later: set[int] = set()
-    for section in soup.select(f"{FRESH_ITEM_TABLE_SELECTOR}, {FRESH_SUMMARY_LIST_SELECTOR}"):
-        shown_later.update(id(parent) for parent in section.parents)
-
+    _show_fresh_sections(soup)
     for node in list(soup.descendants):
         if isinstance(node, (Comment, CData, ProcessingInstruction, Declaration)):
             node.extract()
@@ -227,7 +261,10 @@ def strip_private_and_active_nodes(soup: BeautifulSoup) -> BeautifulSoup:
             if input_type in {"hidden", "password"}:
                 tag.decompose()
                 continue
-        if _is_hidden_element(tag) and id(tag) not in shown_later:
+        if _is_hidden_element(tag):
+            # A hidden weight still means the item is weight-priced. Its text is only tested for blankness.
+            if tag.get_text(strip=True) and tag.find_parent(class_="ufpo-item-weight-column") is not None:
+                continue
             tag.decompose()
             continue
         if tag.name == "dt":
@@ -424,6 +461,12 @@ def _primary_order_id_is_digital(root: Tag) -> bool:
 
 
 _ROOT_VIEW_SELECTORS: tuple[tuple[PageView, str], ...] = (
+    # Never seen on a real page. Kept so other grocery pages are marked unsupported, not read as regular orders.
+    (
+        "grocery_order_details",
+        "#grocery-order, .grocery-order, .fresh-order, .wfm-order, .ufg-order, "
+        "[data-component='grocery-order'], [data-testid='grocery-order']",
+    ),
     (
         "printable_invoice",
         "#printable-invoice, .printable-invoice, body.printable-invoice, "
