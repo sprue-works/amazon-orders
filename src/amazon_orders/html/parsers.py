@@ -1275,8 +1275,23 @@ def _row_amount_strings(row: Tag, label_el: Tag, value_el: Tag) -> list[str]:
     ]
 
 
-def _parse_one_amount(parts: Sequence[str]) -> tuple[Decimal, str] | None:
-    """Parse strings that together are exactly one amount, such as "$", "12", ".49". Otherwise return None."""
+_CURRENCY_NAME_RE = re.compile(r"\b(?:dollars?|euros?|pounds?|yen|pesos?|francs?|rupees?|reais)\b", re.IGNORECASE)
+
+
+def _is_plain_amount_note(note: str, currency: str) -> bool:
+    """Return True for words after an amount that cannot change it: no digits and no other currency."""
+    if re.match(r"\s*\(?\s*[A-Za-z]", note) is None or re.search(r"\d", note) or _CURRENCY_NAME_RE.search(note):
+        return False
+    if any(symbol in note for symbol in "$£€¥"):
+        return False
+    return not any(code in ISO_4217_CURRENCIES and code != currency for code in re.findall(r"\b[A-Z]{3}\b", note))
+
+
+def _parse_one_amount(parts: Sequence[str], *, allow_note: bool = False) -> tuple[Decimal, str] | None:
+    """Parse strings that together are exactly one amount, such as "$", "12", ".49". Otherwise return None.
+
+    With `allow_note`, words may follow the amount, such as "$1.00 Details".
+    """
     text = ""
     for part in filter(None, (_DIRECTION_MARKS_RE.sub("", p).strip() for p in parts)):
         if text and text[-1].isdigit() and part[0].isdigit():
@@ -1287,7 +1302,13 @@ def _parse_one_amount(parts: Sequence[str]) -> tuple[Decimal, str] | None:
             (text[-1].isalpha() and (part[0].isdigit() or part[0] in "+-−")) or (text[-1].isdigit() and part[0].isalpha())
         )
         text += f" {part}" if apart else part
-    return _parse_money(text, full_match_only=True)
+    text = _norm_space(text)
+    parsed = _parse_money(text, full_match_only=True)
+    if parsed is None and allow_note and (m := _MONEY_RE.match(text)) is not None:
+        parsed = _parse_money(m.group(0), full_match_only=True)
+        if parsed is not None and not _is_plain_amount_note(text[m.end() :], parsed[1]):
+            return None
+    return parsed
 
 
 def _extract_item_line(
@@ -1523,7 +1544,7 @@ def _extract_summary_rows(
 
             if not label_text:
                 continue
-            parsed = _parse_one_amount(amount_parts)
+            parsed = _parse_one_amount(amount_parts, allow_note=True)
             if parsed is None:
                 # Count an empty or unclear value (e.g. "Tax: TBD") so coverage & basis stay conservative!
                 unparseable_count += 1
@@ -3202,23 +3223,57 @@ def _extract_fresh_summary_rows(
     lists = summary.select(FRESH_SUMMARY_SECTION[1])
     if len(lists) != 1:
         return [], len(lists)
-    for dt_el in lists[0].select("dt"):
-        if dt_el.find_parent("dl") is not lists[0]:
+    for pair in _fresh_summary_pairs(lists[0]):
+        if pair is None:
+            unparseable += 1
             continue
-        values: list[Tag] = []
-        sib = dt_el.find_next_sibling()
-        while sib is not None and sib.name == "dd":
-            values.append(sib)
-            sib = sib.find_next_sibling()
+        dt_el, values = pair
         label = _norm_space(dt_el.get_text(" ", strip=True)).rstrip(":").strip()
         if not label and not any(_norm_space(v.get_text(" ", strip=True)) for v in values):
             continue
-        parsed = _parse_one_amount([text for v in values for text in _charged_strings(v)])
+        parsed = _parse_one_amount([text for v in values for text in _charged_strings(v)], allow_note=True)
         if not label or parsed is None:
             unparseable += 1
             continue
         rows.append((label, parsed[0], parsed[1], None))
     return rows, unparseable
+
+
+def _fresh_summary_pairs(summary_list: Tag) -> list[tuple[Tag, list[Tag]] | None]:
+    """Pair each label (`dt`) with its values (`dd`), giving None for a row whose pairing is unclear.
+
+    The page wraps each pair in its own row element. Plain sibling pairs are read too. A label is never
+    matched to a value in another row.
+    """
+    pairs: list[tuple[Tag, list[Tag]] | None] = []
+    paired: set[int] = set()
+    for child in summary_list.find_all(True, recursive=False):
+        if id(child) in paired:
+            continue
+        values: list[Tag] = []
+        if child.name == "dt":
+            sib = child.find_next_sibling()
+            while sib is not None and sib.name == "dd":
+                values.append(sib)
+                paired.add(id(sib))
+                sib = sib.find_next_sibling()
+            clear = child.find(["dt", "dd"]) is None
+            label_el = child
+        else:
+            cells = [child] if child.name == "dd" else child.find_all(["dt", "dd"])
+            if not cells and not child.get_text(strip=True):
+                continue  # A separator
+            clear = bool(cells) and [c.name for c in cells] == ["dt"] + ["dd"] * (len(cells) - 1)
+            if clear:
+                label_el, values = cells[0], cells[1:]
+                inside = {id(node) for cell in cells for node in cell.find_all(string=True)}
+                # Another number in the row could be a second amount.
+                clear = not any(id(node) not in inside for node in child.find_all(string=re.compile(r"\d")))
+        if clear and values and not any(v.find(["dt", "dd"]) is not None for v in values):
+            pairs.append((label_el, values))
+        else:
+            pairs.append(None)
+    return pairs
 
 
 def _extract_fresh_placed_date(summary: Tag, *, prefer_dmy: bool) -> _dt.date | None:
