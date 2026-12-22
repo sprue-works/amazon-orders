@@ -15,7 +15,7 @@ from .cooldown import (
     resolve_default_cooldown_path,
     write_cooldown,
 )
-from .errors import BrowserFetchError
+from .errors import AmazonObjectionError, BrowserFetchError
 from .fetcher import (
     DEFAULT_MAX_PAGES,
     DEFAULT_PAGE_DELAY_SECONDS,
@@ -24,7 +24,7 @@ from .fetcher import (
     MIN_PAGE_DELAY_SECONDS,
     BrowserPageFetcher,
 )
-from .guards import check_fetched_page, check_fetched_page_head
+from .guards import check_fetched_page
 from .transport import BrowserTransport, FetchedPage
 from .urls import (
     DEFAULT_CDP_URL,
@@ -40,6 +40,7 @@ from .urls import (
 )
 
 __all__ = [
+    "AmazonObjectionError",
     "BrowserFetchError",
     "BrowserPageFetcher",
     "BrowserTransport",
@@ -62,7 +63,6 @@ __all__ = [
     "OBJECTION_ERROR_CODES",
     "check_cooldown",
     "check_fetched_page",
-    "check_fetched_page_head",
     "compute_cooldown_expiry",
     "parse_retry_after",
     "resolve_default_cooldown_path",

@@ -6,14 +6,14 @@ WebSocket framing over stdlib sockets, creates an ephemeral background tab per f
 extracts final URL + `document.documentElement.outerHTML`, and closes the ephemeral tab
 in `finally` (including best-effort reconnect if the WebSocket dropped).
 
-Never calls `Network.getCookies`, never reads/exports/logs cookies, credentials, MFA codes,
-or session tokens, and never writes fetched HTML to disk.
+Never calls `Network.getCookies`, never retains/exports/logs cookies, request headers, credentials,
+MFA codes, or session tokens, and never writes fetched HTML to disk. Chrome includes headers in its
+network events; each event is reduced to the main document's status and `Retry-After` on arrival.
 """
 
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
 import datetime as _dt
 import hashlib
 import hmac
@@ -42,8 +42,9 @@ from bs4 import (
 from amazon_orders.html.detectors import _is_hidden_element
 from amazon_orders.sources import DEFAULT_MAX_HTML_BYTES
 
-from .errors import BrowserFetchError
-from .guards import check_fetched_page
+from .cooldown import later_retry_after
+from .errors import AmazonObjectionError, BrowserFetchError
+from .guards import check_fetched_page, check_human_verification, http_objection
 from .transport import FetchedPage
 from .urls import (
     DEFAULT_CDP_URL,
@@ -63,6 +64,9 @@ _VERSION_READ_CHUNK_BYTES = 16_384
 _MAX_WS_HEADER_BYTES = 65_536  # 64 KiB cap for HTTP 101 handshake headers
 _MAX_CONTROL_FRAME_BYTES = 125
 _MAX_EXTRA_RETRY_AFTER_ENTRIES = 64
+# Bounded waits for response metadata that Chrome may deliver just after the event being handled.
+_RETRY_AFTER_SETTLE_SECONDS = 0.25
+_RESPONSE_STATUS_SETTLE_SECONDS = 1.0
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 _EXTRACT_DOM_JS = (
@@ -1036,64 +1040,89 @@ def _extract_retry_after_header(headers: Any) -> str | None:
     return None
 
 
-class _MainDocumentHttpTracker:
-    """Track only HTTP status and `Retry-After` for the top-level document navigation."""
+def _reduce_lifecycle_event(msg: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the identifiers the page-load loop needs from a non-network CDP event."""
+    params = msg.get("params")
+    kept = (
+        {k: params[k] for k in ("sessionId", "targetId") if isinstance(params.get(k), str)}
+        if isinstance(params, dict)
+        else {}
+    )
+    return {"method": msg["method"], "sessionId": msg.get("sessionId"), "params": kept}
 
-    def __init__(self, *, session_id: str, main_frame_id: str | None) -> None:
-        self._session_id = session_id
-        self._main_frame_id = main_frame_id
+
+class _MainDocumentHttpTracker:
+    """Track only HTTP status and `Retry-After` for one tab's top-level document navigation.
+
+    The first HTTP 429/503 is latched, so nothing that happens later in the load can hide it. A
+    response is attributed to the main document only once its frame ID is known.
+    """
+
+    def __init__(self, *, session_id: str | None = None, main_frame_id: str | None = None) -> None:
+        self.session_id = session_id
+        self.main_frame_id = main_frame_id
         self.http_status: int | None = None
         self.retry_after: str | None = None
-        self._main_request_id: str | None = None
+        self._main_request_ids: set[str] = set()
         self._extra_retry_after_by_req: dict[str, str] = {}
 
+    @property
+    def objection(self) -> AmazonObjectionError | None:
+        return http_objection(self.http_status, self.retry_after)
+
     def observe(self, ev: dict[str, Any]) -> None:
-        if ev.get("sessionId") != self._session_id:
+        if self.session_id is None or ev.get("sessionId") != self.session_id:
             return
-        method = ev.get("method")
-        ev_params = ev.get("params")
-        if not isinstance(ev_params, dict):
+        params = ev.get("params")
+        if not isinstance(params, dict):
+            return
+        raw_req_id = params.get("requestId")
+        req_id = raw_req_id if isinstance(raw_req_id, str) and raw_req_id else None
+        if ev.get("method") == "Network.responseReceived":
+            self._observe_response(params, req_id)
+        elif ev.get("method") == "Network.responseReceivedExtraInfo" and req_id is not None:
+            self._observe_extra_info(params, req_id)
+
+    def _observe_response(self, params: dict[str, Any], req_id: str | None) -> None:
+        if params.get("type") != "Document":
+            return
+        if self.main_frame_id is None or params.get("frameId") != self.main_frame_id:
+            return
+        resp = params.get("response")
+        if not isinstance(resp, dict):
+            return
+        resp_url = resp.get("url")
+        if isinstance(resp_url, str) and resp_url.strip().lower() == "about:blank":
+            return
+        status = resp.get("status")
+        if isinstance(status, bool) or not isinstance(status, int) or not (100 <= status <= 599):
             return
 
-        if method == "Network.responseReceived":
-            if ev_params.get("type") != "Document":
-                return
-            ev_frame = ev_params.get("frameId")
-            if self._main_frame_id is not None and ev_frame != self._main_frame_id:
-                return
-            resp = ev_params.get("response")
-            if not isinstance(resp, dict):
-                return
-            resp_url = resp.get("url")
-            if isinstance(resp_url, str) and resp_url.strip().lower() == "about:blank":
-                return
-            raw_status = resp.get("status")
-            if isinstance(raw_status, bool) or not isinstance(raw_status, int) or not (100 <= raw_status <= 599):
-                return
-            req_id = ev_params.get("requestId")
-            clean_req_id = req_id if isinstance(req_id, str) and req_id else None
-            ra = _extract_retry_after_header(resp.get("headers"))
-            if ra is None and clean_req_id is not None:
-                ra = self._extra_retry_after_by_req.pop(clean_req_id, None)
-            # Latch HTTP 429/503 so a subsequent client-side redirect cannot mask an objection.
-            if self.http_status not in (429, 503) or raw_status in (429, 503):
-                self.http_status = raw_status
-                self.retry_after = ra
-                self._main_request_id = clean_req_id
+        retry_after = _extract_retry_after_header(resp.get("headers"))
+        if req_id is not None:
+            retry_after = later_retry_after(
+                retry_after, self._extra_retry_after_by_req.pop(req_id, None)
+            )
+        if self.objection is None:
+            self.http_status = status
+            self.retry_after = retry_after
+            self._main_request_ids = set()
+        elif http_objection(status, None) is not None:
+            # Another objection: it can lengthen the requested wait, never clear or shorten it.
+            self.retry_after = later_retry_after(self.retry_after, retry_after)
+        else:
             return
+        if req_id is not None:
+            self._main_request_ids.add(req_id)
 
-        if method == "Network.responseReceivedExtraInfo":
-            req_id = ev_params.get("requestId")
-            if not isinstance(req_id, str) or not req_id:
-                return
-            ra = _extract_retry_after_header(ev_params.get("headers"))
-            if ra is None:
-                return
-            if req_id == self._main_request_id:
-                if self.retry_after is None:
-                    self.retry_after = ra
-            elif len(self._extra_retry_after_by_req) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
-                self._extra_retry_after_by_req[req_id] = ra
+    def _observe_extra_info(self, params: dict[str, Any], req_id: str) -> None:
+        retry_after = _extract_retry_after_header(params.get("headers"))
+        if retry_after is None:
+            return
+        if req_id in self._main_request_ids:
+            self.retry_after = later_retry_after(self.retry_after, retry_after)
+        elif len(self._extra_retry_after_by_req) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
+            self._extra_retry_after_by_req[req_id] = retry_after
 
 
 class CdpBrowserTransport:
@@ -1123,6 +1152,7 @@ class CdpBrowserTransport:
         # Allow worst-case JSON \uXXXX escaping (6x) + CDP envelope while keeping frames strictly bounded
         self._max_ws_message_bytes = max(max_html_bytes * 6 + 1_048_576, 4 * 1024 * 1024)
         self._ws: _LoopbackWebSocket | None = None
+        self._tracker: _MainDocumentHttpTracker | None = None
         self._next_cmd_id = 1
         self._closed = False
 
@@ -1173,6 +1203,10 @@ class CdpBrowserTransport:
         return self._ws
 
     def _recv_json_message(self, ws: _LoopbackWebSocket, *, deadline: float) -> dict[str, Any]:
+        """Read one CDP message, reducing every event on arrival so headers are never buffered.
+
+        Network events go straight to the current page's tracker and come back as `{}`.
+        """
         raw_text = ws.recv_text(deadline=deadline)
         try:
             msg = json.loads(raw_text)
@@ -1188,7 +1222,35 @@ class CdpBrowserTransport:
                 "cdp_protocol_error",
                 "Local browser CDP returned a non-object JSON message.",
             ) from None
-        return msg
+        method = msg.get("method")
+        if "id" in msg:
+            return msg
+        if not isinstance(method, str):
+            return {}
+        if method.startswith("Network."):
+            if self._tracker is not None:
+                self._tracker.observe(msg)
+            return {}
+        return _reduce_lifecycle_event(msg)
+
+    def _raise_if_objected(self, ws: _LoopbackWebSocket) -> None:
+        """Stop the page load as soon as its main document answered HTTP 429 or 503."""
+        tracker = self._tracker
+        if tracker is None or tracker.objection is None:
+            return
+        if tracker.retry_after is None:
+            # `Retry-After` can arrive separately, right after the status.
+            settle_deadline = time.monotonic() + _RETRY_AFTER_SETTLE_SECONDS
+            try:
+                while tracker.retry_after is None:
+                    msg = self._recv_json_message(ws, deadline=settle_deadline)
+                    if msg.get("method") == "Page.loadEventFired":
+                        break
+            except BrowserFetchError:
+                pass
+        objection = tracker.objection
+        assert objection is not None  # the tracker never clears an objection
+        raise objection
 
     def _send_command(
         self,
@@ -1227,6 +1289,8 @@ class CdpBrowserTransport:
                 return result
             if "method" in msg and event_sink is not None:
                 event_sink.append(msg)
+            if session_id is not None:  # page commands only: closing the tab must always finish
+                self._raise_if_objected(ws)
 
     def _wait_for_load_event(
         self,
@@ -1236,11 +1300,8 @@ class CdpBrowserTransport:
         target_id: str,
         pending_events: list[dict[str, Any]],
         deadline: float,
-        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         def _inspect_event(ev: dict[str, Any]) -> bool:
-            if on_event is not None:
-                on_event(ev)
             method = ev.get("method")
             ev_session = ev.get("sessionId")
             ev_params = ev.get("params") if isinstance(ev.get("params"), dict) else {}
@@ -1270,8 +1331,24 @@ class CdpBrowserTransport:
 
         while True:
             msg = self._recv_json_message(ws, deadline=deadline)
+            self._raise_if_objected(ws)
             if "method" in msg and _inspect_event(msg):
                 return
+
+    def _await_http_status(
+        self,
+        ws: _LoopbackWebSocket,
+        tracker: _MainDocumentHttpTracker,
+        *,
+        deadline: float,
+    ) -> None:
+        settle_deadline = min(deadline, time.monotonic() + _RESPONSE_STATUS_SETTLE_SECONDS)
+        try:
+            while tracker.http_status is None:
+                self._recv_json_message(ws, deadline=settle_deadline)
+        except BrowserFetchError:
+            return
+        self._raise_if_objected(ws)
 
     def _close_target_verified(self, target_id: str) -> None:
         """Close an ephemeral tab, reconnecting best-effort if the WebSocket dropped."""
@@ -1334,6 +1411,23 @@ class CdpBrowserTransport:
     def fetch_url(self, url: str) -> FetchedPage:
         """Open an ephemeral background tab, navigate to `url`, extract DOM HTML, and close the tab."""
         safe_url = _validate_navigation_target_url(url)
+        tracker = _MainDocumentHttpTracker()
+        self._tracker = tracker
+        try:
+            page = self._fetch_in_ephemeral_tab(safe_url, tracker)
+        except BaseException:
+            # Single exit for failures: an HTTP 429/503 seen at any point outranks whatever ended
+            # the load (navigation error, timeout, crash, oversized page, tab cleanup, Ctrl-C).
+            if tracker.objection is not None:
+                raise tracker.objection from None
+            raise
+        finally:
+            self._tracker = None
+        if tracker.objection is not None:
+            raise tracker.objection
+        return page
+
+    def _fetch_in_ephemeral_tab(self, safe_url: str, tracker: _MainDocumentHttpTracker) -> FetchedPage:
         ws = self._ensure_connected()
         deadline = time.monotonic() + self._navigation_timeout
 
@@ -1364,6 +1458,7 @@ class CdpBrowserTransport:
                     "cdp_protocol_error",
                     "Local browser failed to attach to the ephemeral tab.",
                 ) from None
+            tracker.session_id = session_id
 
             self._send_command(
                 ws,
@@ -1372,6 +1467,25 @@ class CdpBrowserTransport:
                 session_id=session_id,
                 deadline=deadline,
             )
+            # Learn the main frame ID before navigating: Chrome reports the document's response
+            # before it answers `Page.navigate`, and only the main frame's status counts.
+            tree_res = self._send_command(
+                ws,
+                "Page.getFrameTree",
+                {},
+                session_id=session_id,
+                deadline=deadline,
+            )
+            frame_tree = tree_res.get("frameTree")
+            frame = frame_tree.get("frame") if isinstance(frame_tree, dict) else None
+            main_frame_id = frame.get("id") if isinstance(frame, dict) else None
+            if not isinstance(main_frame_id, str) or not main_frame_id:
+                raise BrowserFetchError(
+                    "cdp_protocol_error",
+                    "Local browser did not identify the ephemeral tab's main frame.",
+                ) from None
+            tracker.main_frame_id = main_frame_id
+
             # Observe top-level document HTTP status and Retry-After without buffering bodies.
             self._send_command(
                 ws,
@@ -1394,18 +1508,17 @@ class CdpBrowserTransport:
                 deadline=deadline,
                 event_sink=pending_events,
             )
-            if nav_res.get("errorText"):
+            self._raise_if_objected(ws)
+            error_text = nav_res.get("errorText")
+            if error_text:
+                if "ERR_HTTP_RESPONSE_CODE_FAILURE" in str(error_text):
+                    # Chrome's result for an error status with an empty body: make sure the status
+                    # itself has been seen before reporting a plain navigation failure.
+                    self._await_http_status(ws, tracker, deadline=deadline)
                 raise BrowserFetchError(
                     "navigation_failed",
                     "Local browser failed to navigate to the requested Amazon page.",
                 ) from None
-
-            raw_frame_id = nav_res.get("frameId")
-            main_frame_id = raw_frame_id if isinstance(raw_frame_id, str) and raw_frame_id else None
-            http_tracker = _MainDocumentHttpTracker(
-                session_id=session_id,
-                main_frame_id=main_frame_id,
-            )
 
             # Wait for navigation load completion; if a stale about:blank load event raced
             # ahead of the real navigation, wait for the subsequent load event within deadline.
@@ -1418,7 +1531,6 @@ class CdpBrowserTransport:
                     target_id=target_id,
                     pending_events=pending_events,
                     deadline=deadline,
-                    on_event=http_tracker.observe,
                 )
                 final_url, html_text = self._extract_dom(
                     ws,
@@ -1440,7 +1552,6 @@ class CdpBrowserTransport:
             def _check_pending_terminal_events() -> None:
                 while pending_events:
                     ev = pending_events.pop(0)
-                    http_tracker.observe(ev)
                     method = ev.get("method")
                     ev_session = ev.get("sessionId")
                     ev_params = ev.get("params") if isinstance(ev.get("params"), dict) else {}
@@ -1457,6 +1568,17 @@ class CdpBrowserTransport:
                             "Ephemeral browser tab detached unexpectedly while loading page.",
                         ) from None
 
+            def _check_extracted_page(url_val: str, html_val: str) -> None:
+                # A human-verification page outranks anything else that can fail the load.
+                if nav_host in KNOWN_MARKETPLACE_HOSTS:
+                    check_human_verification(
+                        url_val,
+                        html_val[: self._max_html_bytes],
+                        retry_after=tracker.retry_after,
+                    )
+                _check_pending_terminal_events()
+                _validate_html_utf8_and_size(html_val)
+
             def _is_gate_or_redirect(url_val: str, html_val: str) -> bool:
                 if nav_host not in KNOWN_MARKETPLACE_HOSTS:
                     return False
@@ -1466,8 +1588,8 @@ class CdpBrowserTransport:
                             url=url_val,
                             html=html_val,
                             observed_at=_utc_now_rfc3339(),
-                            http_status=http_tracker.http_status,
-                            retry_after=http_tracker.retry_after,
+                            http_status=tracker.http_status,
+                            retry_after=tracker.retry_after,
                         ),
                         marketplace=nav_host,
                     )
@@ -1489,9 +1611,8 @@ class CdpBrowserTransport:
                         f"Fetched HTML page exceeds maximum supported size of {self._max_html_bytes} bytes.",
                     ) from None
 
-            _check_pending_terminal_events()
-            _validate_html_utf8_and_size(html_text)
-            if not _is_gate_or_redirect(final_url, html_text) and _needs_hydration_wait(html_text):
+            _check_extracted_page(final_url, html_text)
+            if _needs_hydration_wait(html_text) and not _is_gate_or_redirect(final_url, html_text):
                 hydration_deadline = min(
                     deadline,
                     time.monotonic() + _DEFAULT_HYDRATION_WAIT_SECONDS,
@@ -1533,8 +1654,7 @@ class CdpBrowserTransport:
                         ):
                             break
                         raise
-                    _check_pending_terminal_events()
-                    _validate_html_utf8_and_size(html_text)
+                    _check_extracted_page(final_url, html_text)
                     if _is_gate_or_redirect(final_url, html_text):
                         break
 
@@ -1545,8 +1665,8 @@ class CdpBrowserTransport:
                 url=final_url,
                 html=html_text,
                 observed_at=_utc_now_rfc3339(),
-                http_status=http_tracker.http_status,
-                retry_after=http_tracker.retry_after,
+                http_status=tracker.http_status,
+                retry_after=tracker.retry_after,
             )
         except BaseException as exc:
             primary_error = exc

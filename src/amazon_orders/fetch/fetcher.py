@@ -38,7 +38,7 @@ from .cooldown import (
     write_cooldown,
 )
 from .errors import BrowserFetchError
-from .guards import check_fetched_page, check_fetched_page_head
+from .guards import check_fetched_page, check_objection
 from .transport import BrowserTransport, FetchedPage
 from .urls import (
     AmazonLinkKind,
@@ -503,6 +503,7 @@ class _FetchSession:
         cooldown_path: Path | None,
         wall_clock: Callable[[], _dt.datetime],
         progress_callback: Callable[[int, int], None] | None,
+        date_scoped: bool,
     ) -> None:
         self._transport = transport
         self._marketplace = marketplace
@@ -514,6 +515,7 @@ class _FetchSession:
         self._cooldown_path = cooldown_path
         self._wall_clock = wall_clock
         self._progress_callback = progress_callback
+        self._date_scoped = date_scoped
         self._pages_loaded = 0
         self._total_bytes = 0
         self._counter = 0
@@ -529,17 +531,27 @@ class _FetchSession:
         if self._progress_callback is not None:
             self._progress_callback(self._pages_loaded, self._max_pages)
 
+    def _page_limit_message(self) -> str:
+        can_raise = self._max_pages < MAX_PAGES_CEILING
+        raise_hint = f"raise --max-pages (up to {MAX_PAGES_CEILING})"
+        if self._date_scoped:
+            hint = "narrow the date range with --since and --before"
+            if can_raise:
+                hint += f" or {raise_hint}"
+        else:
+            hint = raise_hint if can_raise else "use saved HTML pages instead"
+        return f"Browser fetch needs more than the run limit of {self._max_pages} pages; {hint}."
+
     def _handle_objection(
         self,
         exc: BrowserFetchError,
-        *,
-        retry_after: str | None,
     ) -> NoReturn:
+        """Persist the cooldown for an Amazon objection, then stop the run."""
         expires_str, written = write_cooldown(
             exc.code,
             cooldown_path=self._cooldown_path,
             wall_clock=self._wall_clock,
-            retry_after=retry_after,
+            retry_after=getattr(exc, "retry_after", None),
         )
         if written:
             msg = f"{exc.message} Browser fetching is in cooldown until {expires_str}."
@@ -549,6 +561,39 @@ class _FetchSession:
                 f"do not retry before {expires_str}."
             )
         raise BrowserFetchError(exc.code, msg, source_label=exc.source_label) from None
+
+    def _load_checked_page(self, canonical: str) -> tuple[FetchedPage, int]:
+        """Load one page and check it, reporting objections ahead of size, host, and auth errors."""
+        try:
+            raw_page = self._transport.fetch_url(canonical)
+        finally:
+            self._mark_load_ended()
+        self._pages_loaded += 1
+
+        if not isinstance(raw_page, FetchedPage):
+            raise BrowserFetchError(
+                "invalid_fetched_page",
+                "Browser transport returned a non-FetchedPage object.",
+            ) from None
+
+        html_bytes = len(raw_page.html.encode("utf-8", errors="strict"))
+        size_error: BrowserFetchError | None = None
+        if html_bytes > self._max_html_bytes:
+            size_error = BrowserFetchError(
+                "page_too_large",
+                f"Fetched HTML page exceeds maximum supported size of {self._max_html_bytes} bytes.",
+            )
+        elif self._total_bytes + html_bytes > self._max_total_bytes:
+            size_error = BrowserFetchError(
+                "total_size_exceeded",
+                f"Total fetched HTML size exceeds maximum supported aggregate limit of {self._max_total_bytes} bytes.",
+            )
+        if size_error is not None:
+            check_objection(raw_page, max_html_chars=self._max_html_bytes)
+            raise size_error from None
+
+        check_fetched_page(raw_page, marketplace=self._marketplace)
+        return raw_page, html_bytes
 
     def fetch(
         self,
@@ -580,65 +625,23 @@ class _FetchSession:
             return cached
 
         # Enforce the single shared run page budget BEFORE sleeping or loading the next page.
+        # A run that needs exactly `max_pages` pages succeeds; only needing one more fails.
         if self._pages_loaded >= self._max_pages:
-            if self._max_pages >= MAX_PAGES_CEILING:
-                limit_msg = (
-                    f"Browser fetch reached the maximum run limit of {self._max_pages} pages; "
-                    "narrow the date range with --since and --before."
-                )
-            else:
-                limit_msg = (
-                    f"Browser fetch reached the run limit of {self._max_pages} pages; "
-                    f"narrow the date range with --since and --before or raise --max-pages (up to {MAX_PAGES_CEILING})."
-                )
-            raise BrowserFetchError("page_limit_exceeded", limit_msg) from None
+            raise BrowserFetchError("page_limit_exceeded", self._page_limit_message()) from None
 
         # Enforce sequential fixed pacing between end of previous page load and start of next.
         self._wait_for_pacing()
 
+        # Single decision point for Amazon's objections, whether the transport raised one or the
+        # returned page shows one: write the cooldown before any other error can end the run.
         try:
-            raw_page = self._transport.fetch_url(canonical)
-        finally:
-            self._mark_load_ended()
-
-        self._pages_loaded += 1
-
-        if not isinstance(raw_page, FetchedPage):
-            raise BrowserFetchError(
-                "invalid_fetched_page",
-                "Browser transport returned a non-FetchedPage object.",
-            ) from None
-
-        # 1. Fail closed on off-marketplace redirects, HTTP 429/503, and URL-level CAPTCHA/auth
-        #    before size checks or HTML parsing so empty/oversized 429/503/CAPTCHA pages stop cleanly.
-        try:
-            check_fetched_page_head(raw_page, marketplace=self._marketplace)
+            raw_page, html_bytes = self._load_checked_page(canonical)
         except BrowserFetchError as exc:
             if exc.code in OBJECTION_ERROR_CODES:
-                self._handle_objection(exc, retry_after=raw_page.retry_after)
+                self._handle_objection(exc)
             raise
 
-        html_bytes = len(raw_page.html.encode("utf-8", errors="strict"))
-        if html_bytes > self._max_html_bytes:
-            raise BrowserFetchError(
-                "page_too_large",
-                f"Fetched HTML page exceeds maximum supported size of {self._max_html_bytes} bytes.",
-            ) from None
-        if self._total_bytes + html_bytes > self._max_total_bytes:
-            raise BrowserFetchError(
-                "total_size_exceeded",
-                f"Total fetched HTML size exceeds maximum supported aggregate limit of {self._max_total_bytes} bytes.",
-            ) from None
-
-        # 2. Fail closed on DOM-level CAPTCHA/human-verification or sign-in/MFA gates.
-        try:
-            check_fetched_page(raw_page, marketplace=self._marketplace)
-        except BrowserFetchError as exc:
-            if exc.code in OBJECTION_ERROR_CODES:
-                self._handle_objection(exc, retry_after=raw_page.retry_after)
-            raise
-
-        # 3. Enforce that the post-redirect final URL STILL belongs to `allowed_kinds`
+        # Enforce that the post-redirect final URL STILL belongs to `allowed_kinds`
         try:
             final_canonical = validate_amazon_url(
                 raw_page.url,
@@ -673,7 +676,7 @@ class _FetchSession:
             source_label=label,
         )
 
-        # 4. Validate parsed view and expected order identity/scope BEFORE accepting/caching
+        # Validate parsed view and expected order identity/scope BEFORE accepting/caching
         parsed = parse_page(doc)
         self._validate_parsed_match(
             parsed,
@@ -892,7 +895,7 @@ class BrowserPageFetcher:
             ) from None
         check_cooldown(self._cooldown_path, wall_clock=self._wall_clock)
 
-    def _new_session(self) -> _FetchSession:
+    def _new_session(self, *, date_scoped: bool = True) -> _FetchSession:
         self._ensure_ready()
         return _FetchSession(
             self._transport,
@@ -905,6 +908,7 @@ class BrowserPageFetcher:
             cooldown_path=self._cooldown_path,
             wall_clock=self._wall_clock,
             progress_callback=self._progress_callback,
+            date_scoped=date_scoped,
         )
 
     def _fetch_order_detail_and_invoice(
@@ -1173,7 +1177,7 @@ class BrowserPageFetcher:
     def fetch_order_pages(self, order_id: str) -> tuple[PageDocument, ...]:
         """Fetch order details, allowlisted printable invoice (if linked), and paginated transactions."""
         clean_oid = validate_amazon_order_id(order_id)
-        session = self._new_session()
+        session = self._new_session(date_scoped=False)
 
         detail_url = build_order_details_url(self._marketplace, clean_oid)
         linked_tx_url, _parsed_det, _parsed_inv = self._fetch_order_detail_and_invoice(
@@ -1371,7 +1375,7 @@ class BrowserPageFetcher:
             if (since_val is not None and before_val is not None and since_val == before_val) or not deduped_ids:
                 return ()
 
-            session = self._new_session()
+            session = self._new_session(date_scoped=False)
             tx_requests: list[tuple[str, str | None]] = []
             seen_tx_urls: set[str] = set()
             default_tx_url = build_transactions_url(self._marketplace)

@@ -244,6 +244,11 @@ class FakeLoopbackCdpServer:
         corrupt_eval_frame_urls: set[str] | None = None,
         crash_urls: set[str] | None = None,
         stale_about_blank_urls: set[str] | None = None,
+        nav_error_text: str = "net::ERR_CONNECTION_REFUSED",
+        response_order: str = "after_reply",
+        no_load_event_urls: set[str] | None = None,
+        network_noise: list[dict[str, Any]] | None = None,
+        omit_frame_id: bool = False,
     ) -> None:
         self._pages = dict(pages)
         self._page_responses = dict(page_responses or {})
@@ -262,6 +267,12 @@ class FakeLoopbackCdpServer:
         self._corrupt_eval_frame_urls = set(corrupt_eval_frame_urls or ())
         self._crash_urls = set(crash_urls or ())
         self._stale_about_blank_urls = set(stale_about_blank_urls or ())
+        self._nav_error_text = nav_error_text
+        # Full Chrome sends the document's response before the `Page.navigate` reply.
+        self._response_before_reply = response_order == "before_reply"
+        self._no_load_event_urls = set(no_load_event_urls or ())
+        self._network_noise = list(network_noise or ())
+        self._omit_frame_id = omit_frame_id
 
         self.connections_accepted: int = 0
         self.methods_seen: list[str] = []
@@ -424,6 +435,40 @@ class FakeLoopbackCdpServer:
         else:
             _ws_send_server_frame(conn, 0x1, raw, fin=True)
 
+    def _send_document_response(
+        self, conn: socket.socket, session_id: str, tid: str, req_url: str
+    ) -> None:
+        status_code, resp_headers = self._page_responses.get(req_url, (200, {}))
+        self._send_json_text(
+            conn,
+            {
+                "method": "Network.responseReceived",
+                "sessionId": session_id,
+                "params": {
+                    "requestId": f"req-{tid}",
+                    "frameId": "F1",
+                    "type": "Document",
+                    "response": {
+                        "url": self._pages.get(req_url, (req_url, ""))[0],
+                        "status": status_code,
+                        "headers": dict(resp_headers),
+                    },
+                },
+            },
+        )
+        if req_url in self._extra_info_headers:
+            self._send_json_text(
+                conn,
+                {
+                    "method": "Network.responseReceivedExtraInfo",
+                    "sessionId": session_id,
+                    "params": {
+                        "requestId": f"req-{tid}",
+                        "headers": dict(self._extra_info_headers[req_url]),
+                    },
+                },
+            )
+
     def _serve_ws(self, conn: socket.socket, buf: bytearray) -> None:
         conn.settimeout(0.5)
         sessions_to_target: dict[str, str] = {}
@@ -474,19 +519,32 @@ class FakeLoopbackCdpServer:
             elif method in {"Page.enable", "Network.enable"}:
                 self._send_json_text(conn, {"id": cmd_id, "sessionId": session_id, "result": {}})
 
+            elif method == "Page.getFrameTree":
+                frame = {} if self._omit_frame_id else {"id": "F1", "url": "about:blank"}
+                self._send_json_text(
+                    conn,
+                    {"id": cmd_id, "sessionId": session_id, "result": {"frameTree": {"frame": frame}}},
+                )
+
             elif method == "Page.navigate":
                 tid = sessions_to_target[session_id]
                 req_url = params["url"]
                 target_urls[tid] = req_url
+                for noise in self._network_noise:
+                    self._send_json_text(conn, {**noise, "sessionId": session_id})
+                if self._response_before_reply:
+                    self._send_document_response(conn, session_id, tid, req_url)
                 if req_url in self._nav_error_urls:
                     self._send_json_text(
                         conn,
                         {
                             "id": cmd_id,
                             "sessionId": session_id,
-                            "result": {"frameId": "F1", "errorText": "net::ERR_CONNECTION_REFUSED"},
+                            "result": {"frameId": "F1", "errorText": self._nav_error_text},
                         },
                     )
+                    if not self._response_before_reply and req_url in self._page_responses:
+                        self._send_document_response(conn, session_id, tid, req_url)
                 elif req_url in self._crash_urls:
                     self._send_json_text(
                         conn,
@@ -501,38 +559,8 @@ class FakeLoopbackCdpServer:
                         conn,
                         {"id": cmd_id, "sessionId": session_id, "result": {"frameId": "F1"}},
                     )
-                    final_url_for_ev = self._pages.get(req_url, (req_url, ""))[0]
-                    status_code, resp_headers = self._page_responses.get(req_url, (200, {}))
-                    main_req_id = f"req-{tid}"
-                    self._send_json_text(
-                        conn,
-                        {
-                            "method": "Network.responseReceived",
-                            "sessionId": session_id,
-                            "params": {
-                                "requestId": main_req_id,
-                                "frameId": "F1",
-                                "type": "Document",
-                                "response": {
-                                    "url": final_url_for_ev,
-                                    "status": status_code,
-                                    "headers": dict(resp_headers),
-                                },
-                            },
-                        },
-                    )
-                    if req_url in self._extra_info_headers:
-                        self._send_json_text(
-                            conn,
-                            {
-                                "method": "Network.responseReceivedExtraInfo",
-                                "sessionId": session_id,
-                                "params": {
-                                    "requestId": main_req_id,
-                                    "headers": dict(self._extra_info_headers[req_url]),
-                                },
-                            },
-                        )
+                    if not self._response_before_reply:
+                        self._send_document_response(conn, session_id, tid, req_url)
                     for idx, (res_type, res_status, res_headers) in enumerate(
                         self._subresource_responses.get(req_url, ())
                     ):
@@ -573,6 +601,8 @@ class FakeLoopbackCdpServer:
                                 },
                             },
                         )
+                    if req_url in self._no_load_event_urls:
+                        continue
                     self._send_json_text(
                         conn,
                         {"method": "Page.domContentEventFired", "sessionId": session_id, "params": {"timestamp": 1.0}},
@@ -1298,9 +1328,36 @@ def test_real_loopback_cdp_rejects_redirects_bad_ws_url_and_ignores_proxy_env(
         assert srv_ok.closed_targets == srv_ok.created_targets
 
 
-def test_subprocess_cli_get_and_list_over_real_loopback_cdp_piped_to_validator(
-    tmp_path: Path,
+def test_cli_get_and_list_over_real_loopback_cdp_piped_to_validator(
+    monkeypatch: pytest.MonkeyPatch,
+    capfdbinary: pytest.CaptureFixture[bytes],
 ) -> None:
+    import amazon_orders.cli as cli_mod
+
+    # Multi-page runs go through `main()` in-process, so pacing uses a fake clock and never sleeps.
+    clock = FakeClock()
+
+    class _FakeClockFetcher(BrowserPageFetcher):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(
+                monotonic_clock=clock.monotonic,
+                wall_clock=clock.wall,
+                sleeper=clock.sleep,
+                **kwargs,
+            )
+
+    monkeypatch.setattr(cli_mod, "BrowserPageFetcher", _FakeClockFetcher)
+    monkeypatch.delenv("AMAZON_ORDERS_HTML_DIR", raising=False)
+    monkeypatch.delenv("AMAZON_ORDERS_CDP_URL", raising=False)
+
+    def _run(*argv: str) -> tuple[bytes, str, list[float]]:
+        clock.sleeps.clear()
+        with pytest.raises(SystemExit) as exit_info:
+            cli_mod.main(argv)
+        assert exit_info.value.code == 0
+        captured = capfdbinary.readouterr()
+        return captured.out, captured.err.decode("utf-8"), list(clock.sleeps)
+
     u_hist = "https://www.amazon.com/your-orders/orders"
     u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
     u_inv = "https://www.amazon.com/gp/css/summary/print.html?orderID=111-0000001-0000001"
@@ -1330,77 +1387,33 @@ def test_subprocess_cli_get_and_list_over_real_loopback_cdp_piped_to_validator(
             u_tx: (u_tx, _fixture_html("related_transactions_multi_group.html")),
         }
     ) as server:
-        # Launch the 3 paced subprocess invocations concurrently (~15s total instead of ~40s)
-        # while verifying real unpatched CLI pacing, stderr page-count progress, and pure JSONL stdout.
-        proc_get = subprocess.Popen(
-            _cli_cmd() + ["get", "111-0000001-0000001", "--cdp-url", server.cdp_url],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=_clean_env({"XDG_STATE_HOME": str(tmp_path / "state_get")}),
-        )
-        proc_list = subprocess.Popen(
-            _cli_cmd()
-            + ["list", "--cdp-url", server.cdp_url, "--since", "2026-01-01", "--before", "2026-02-01"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=_clean_env({"XDG_STATE_HOME": str(tmp_path / "state_list")}),
-        )
-        proc_env = subprocess.Popen(
-            _cli_cmd() + ["list"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=_clean_env(
-                {
-                    "AMAZON_ORDERS_CDP_URL": server.cdp_url,
-                    "XDG_STATE_HOME": str(tmp_path / "state_env"),
-                }
-            ),
-        )
+        get_out, get_err, get_sleeps = _run("get", "111-0000001-0000001", "--cdp-url", server.cdp_url)
+        assert get_err == "fetched page 1/60\nfetched page 2/60\nfetched page 3/60\n"
+        assert get_sleeps == [pytest.approx(5.0)] * 2
 
-        get_out, get_err = proc_get.communicate(timeout=45)
-        list_out, list_err = proc_list.communicate(timeout=45)
-        env_out, env_err = proc_env.communicate(timeout=45)
+        list_out, list_err, list_sleeps = _run(
+            "list", "--cdp-url", server.cdp_url, "--since", "2026-01-01", "--before", "2026-02-01"
+        )
+        four_pages = "".join(f"fetched page {n}/60\n" for n in range(1, 5))
+        assert list_err == four_pages
+        assert list_sleeps == [pytest.approx(5.0)] * 3
 
-        assert proc_get.returncode == 0, get_err.decode("utf-8", errors="replace")
-        assert get_err.decode("utf-8") == "fetched page 1/60\nfetched page 2/60\nfetched page 3/60\n"
-        assert "111-0000001-0000001" not in get_err.decode("utf-8")
-        assert "amazon.com" not in get_err.decode("utf-8")
-        val_get = subprocess.run(
-            _validate_cmd() + ["--stream", "-", "--expect-source", "amazon"],
-            input=get_out,
-            capture_output=True,
-            check=False,
-        )
-        assert val_get.returncode == 0, val_get.stderr.decode("utf-8", errors="replace")
-        summary_get = json.loads(val_get.stdout.decode("utf-8"))
-        assert summary_get["ok"] is True
-        assert summary_get["records_validated"] == 2
-
-        assert proc_list.returncode == 0, list_err.decode("utf-8", errors="replace")
-        assert (
-            list_err.decode("utf-8")
-            == "fetched page 1/60\nfetched page 2/60\nfetched page 3/60\nfetched page 4/60\n"
-        )
-        val_list = subprocess.run(
-            _validate_cmd() + ["--stream", "-", "--expect-source", "amazon"],
-            input=list_out,
-            capture_output=True,
-            check=False,
-        )
-        assert val_list.returncode == 0, val_list.stderr.decode("utf-8", errors="replace")
-        summary_list = json.loads(val_list.stdout.decode("utf-8"))
-        assert summary_list["ok"] is True
-        assert summary_list["records_validated"] == 2
-
-        assert proc_env.returncode == 0, env_err.decode("utf-8", errors="replace")
-        assert (
-            env_err.decode("utf-8")
-            == "fetched page 1/60\nfetched page 2/60\nfetched page 3/60\nfetched page 4/60\n"
-        )
+        monkeypatch.setenv("AMAZON_ORDERS_CDP_URL", server.cdp_url)
+        env_out, env_err, _env_sleeps = _run("list")
+        assert env_err == four_pages
         assert len(env_out.decode("utf-8").splitlines()) == 2
+
+        for stream in (get_out, list_out):
+            validated = subprocess.run(
+                _validate_cmd() + ["--stream", "-", "--expect-source", "amazon"],
+                input=stream,
+                capture_output=True,
+                check=False,
+            )
+            assert validated.returncode == 0, validated.stderr.decode("utf-8", errors="replace")
+            summary = json.loads(validated.stdout.decode("utf-8"))
+            assert summary["ok"] is True
+            assert summary["records_validated"] == 2
 
         # Verify all ephemeral tabs across all 3 CLI invocations were closed cleanly!
         assert len(server.created_targets) > 0
@@ -2234,6 +2247,8 @@ def test_cdp_hydration_wait_and_2026_max_pages_defaults() -> None:
             return {"targetId": "t-1"}
         if method == "Target.attachToTarget":
             return {"sessionId": "s-1"}
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "f-1"}}}
         if method == "Target.closeTarget":
             return {"success": True}
         return {}
@@ -2878,9 +2893,27 @@ def test_ordinary_signin_and_off_marketplace_do_not_start_cooldown(tmp_path: Pat
                 url="https://evil.example/your-orders/orders",
                 html="<html><body>Spoofed</body></html>",
                 observed_at=OBS_T1,
-                http_status=429,
+                http_status=200,
             ),
             "off_marketplace_redirect",
+        ),
+        (
+            FetchedPage(
+                url="https://evil.example/your-orders/orders",
+                html="<html><head><title>Robot Check</title></head><body>Verify you are human</body></html>",
+                observed_at=OBS_T1,
+                http_status=200,
+            ),
+            "off_marketplace_redirect",
+        ),
+        (
+            FetchedPage(
+                url="https://www.amazon.com/ap/cvf/request?arb=x",
+                html="<html><body><form>Enter OTP <input id='cvf-input-code'></form></body></html>",
+                observed_at=OBS_T1,
+                http_status=200,
+            ),
+            "auth_required",
         ),
     ):
         t = MockBrowserTransport({u_hist: bad_page})
@@ -2889,3 +2922,506 @@ def test_ordinary_signin_and_off_marketplace_do_not_start_cooldown(tmp_path: Pat
                 fetcher.fetch_list_pages()
         assert exc_info.value.code == expected_code
         assert not cd_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# 9. Issue #27 Round 1 Review Regressions: Objections, Event Filtering & Cooldown State
+# ---------------------------------------------------------------------------
+
+U_HIST = "https://www.amazon.com/your-orders/orders"
+U_DIG = "https://www.amazon.com/gp/your-account/order-details?orderID=D01-0000005-0000004"
+WALL_T0 = _dt.datetime(2026, 3, 15, 12, 0, 0, tzinfo=_dt.timezone.utc)
+RETRY_48H = {"Retry-After": "172800"}
+EXPIRY_48H = "2026-03-17T12:00:00Z"
+PLAIN_BODY = "<html><body>Too Many Requests</body></html>"
+
+
+def _history_html(card_text: str = "", *, beside_cards: str = "", next_link: bool = False) -> str:
+    nav = '<a rel="next" href="/your-orders/orders?startIndex=10">Next</a>' if next_link else ""
+    return f"""<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <article class="order-card"><div class="order-header">
+        <span class="order-date">Order Placed: January 10, 2026</span>
+        <span class="order-total">Total: $43.20</span>
+        <span class="order-id">Order # 111-0000001-0000001</span>
+      </div>{card_text}</article>{beside_cards}{nav}
+    </main></body></html>"""
+
+
+@pytest.mark.parametrize("status_code", [429, 503])
+@pytest.mark.parametrize(
+    ("server_kwargs", "fetcher_kwargs"),
+    [
+        pytest.param(
+            {
+                "nav_error_urls": {U_DIG},
+                "nav_error_text": "net::ERR_HTTP_RESPONSE_CODE_FAILURE",
+                "response_order": "before_reply",
+            },
+            {},
+            id="empty-body-as-sent-by-chrome",
+        ),
+        pytest.param(
+            {"nav_error_urls": {U_DIG}, "nav_error_text": "net::ERR_HTTP_RESPONSE_CODE_FAILURE"},
+            {},
+            id="empty-body-status-after-reply",
+        ),
+        pytest.param(
+            {"nav_error_urls": {U_DIG}, "nav_error_text": "net::ERR_ABORTED", "response_order": "before_reply"},
+            {},
+            id="other-navigation-error",
+        ),
+        pytest.param({"no_load_event_urls": {U_DIG}}, {}, id="load-never-finishes"),
+        pytest.param({"crash_urls": {U_DIG}, "response_order": "before_reply"}, {}, id="tab-crash"),
+        pytest.param({"close_target_returns_false": True}, {}, id="tab-cleanup-failure"),
+        pytest.param({}, {"max_html_bytes": 5}, id="oversized-page"),
+        pytest.param({"pages": {U_DIG: ("chrome-error://chromewebdata/", "")}}, {}, id="error-url"),
+        pytest.param({"pages": {U_DIG: ("https://www.amazon.co.uk/", PLAIN_BODY)}}, {}, id="other-marketplace"),
+        pytest.param({"pages": {U_DIG: ("https://www.amazon.com/ap/signin", PLAIN_BODY)}}, {}, id="sign-in-url"),
+    ],
+)
+def test_http_objection_outranks_every_other_load_failure(
+    tmp_path: Path,
+    status_code: int,
+    server_kwargs: dict[str, Any],
+    fetcher_kwargs: dict[str, Any],
+) -> None:
+    kwargs = {"pages": {U_DIG: (U_DIG, PLAIN_BODY)}, **server_kwargs}
+    cd_path = tmp_path / "cooldown.json"
+    with FakeLoopbackCdpServer(page_responses={U_DIG: (status_code, RETRY_48H)}, **kwargs) as server:
+        with _fast_fetcher(cdp_url=server.cdp_url, cooldown_path=cd_path, **fetcher_kwargs) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_order_pages("D01-0000005-0000004")
+        assert server.methods_seen.count("Page.navigate") == 1
+        assert server.closed_targets == server.created_targets
+        assert server.server_errors == []
+    assert exc_info.value.code == f"http_{status_code}"
+    assert json.loads(cd_path.read_text(encoding="utf-8")) == {
+        "expires_at": EXPIRY_48H,
+        "reason": f"http_{status_code}",
+    }
+
+
+@pytest.mark.parametrize("final_url", ["https://www.amazon.co.uk/", "chrome-error://chromewebdata/", "https://www.amazon.com/ap/signin"])
+def test_http_objection_on_returned_page_outranks_url_and_size_checks(tmp_path: Path, final_url: str) -> None:
+    for idx, limits in enumerate(({}, {"max_html_bytes": 5}, {"max_total_bytes": 5})):
+        cd_path = tmp_path / f"cooldown_{idx}.json"
+        page = FetchedPage(url=final_url, html=PLAIN_BODY, observed_at=OBS_T1, http_status=503, retry_after="172800")
+        with _fast_fetcher(MockBrowserTransport({U_HIST: page}), cooldown_path=cd_path, **limits) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_list_pages()
+        assert exc_info.value.code == "http_503"
+        assert json.loads(cd_path.read_text(encoding="utf-8"))["expires_at"] == EXPIRY_48H
+
+
+def test_http_objection_survives_interrupt_during_tab_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _interrupted(_self: CdpBrowserTransport, _target_id: str) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(CdpBrowserTransport, "_close_target_verified", _interrupted)
+    with FakeLoopbackCdpServer(
+        {U_DIG: (U_DIG, PLAIN_BODY)}, page_responses={U_DIG: (429, RETRY_48H)}
+    ) as server:
+        with CdpBrowserTransport(server.cdp_url) as transport:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                transport.fetch_url(U_DIG)
+    assert exc_info.value.code == "http_429"
+
+
+def test_non_objection_status_with_empty_body_starts_no_cooldown(tmp_path: Path) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    with FakeLoopbackCdpServer(
+        {},
+        nav_error_urls={U_DIG},
+        nav_error_text="net::ERR_HTTP_RESPONSE_CODE_FAILURE",
+        response_order="before_reply",
+        page_responses={U_DIG: (404, RETRY_48H)},
+    ) as server:
+        with _fast_fetcher(cdp_url=server.cdp_url, cooldown_path=cd_path) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_order_pages("D01-0000005-0000004")
+    assert exc_info.value.code == "navigation_failed"
+    assert not cd_path.exists()
+
+
+def test_network_events_are_reduced_on_arrival_and_never_buffered(monkeypatch: pytest.MonkeyPatch) -> None:
+    from amazon_orders.fetch.cdp import _MainDocumentHttpTracker
+
+    canary = "CANARY_COOKIE_AND_HEADER_VALUE"
+    noise = [
+        {
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": {
+                "requestId": "r1",
+                "headers": {"Cookie": canary},
+                "associatedCookies": [{"cookie": {"value": canary}}],
+            },
+        },
+        {"method": "Network.requestWillBeSent", "params": {"requestId": "r1", "request": {"headers": {"X": canary}}}},
+        {"method": "Network.responseReceivedExtraInfo", "params": {"requestId": "r1", "headers": {"Set-Cookie": canary}}},
+        {"method": "Page.frameNavigated", "params": {"frame": {"url": canary}}},
+    ]
+    received: list[dict[str, Any]] = []
+    trackers: list[_MainDocumentHttpTracker] = []
+    real_recv = CdpBrowserTransport._recv_json_message
+
+    def _spy(self: CdpBrowserTransport, ws: Any, *, deadline: float) -> dict[str, Any]:
+        msg = real_recv(self, ws, deadline=deadline)
+        received.append(msg)
+        if self._tracker is not None and self._tracker not in trackers:
+            trackers.append(self._tracker)
+        return msg
+
+    monkeypatch.setattr(CdpBrowserTransport, "_recv_json_message", _spy)
+    with FakeLoopbackCdpServer(
+        {U_DIG: (U_DIG, _fixture_html("order_details_digital.html"))},
+        page_responses={U_DIG: (200, {"Set-Cookie": canary})},
+        extra_info_headers={U_DIG: {"Set-Cookie": canary}},
+        network_noise=noise,
+    ) as server:
+        with CdpBrowserTransport(server.cdp_url) as transport:
+            assert transport.fetch_url(U_DIG).http_status == 200
+    assert len(trackers) == 1
+    assert canary not in repr(received)
+    assert canary not in repr(vars(trackers[0]))
+    assert not any(str(msg.get("method", "")).startswith("Network.") for msg in received)
+
+
+def test_main_document_tracker_attribution_and_retry_after_latching() -> None:
+    from amazon_orders.fetch.cdp import _MainDocumentHttpTracker
+
+    def _response(req: str, frame: str, status: int, headers: dict[str, str] | None = None) -> dict[str, Any]:
+        return {
+            "method": "Network.responseReceived",
+            "sessionId": "S",
+            "params": {
+                "requestId": req,
+                "frameId": frame,
+                "type": "Document",
+                "response": {"url": U_HIST, "status": status, "headers": headers or {}},
+            },
+        }
+
+    def _extra(req: str, headers: dict[str, str]) -> dict[str, Any]:
+        return {
+            "method": "Network.responseReceivedExtraInfo",
+            "sessionId": "S",
+            "params": {"requestId": req, "headers": headers},
+        }
+
+    # No known main frame: a status is attributed to nothing.
+    unknown = _MainDocumentHttpTracker(session_id="S")
+    unknown.observe(_response("r1", "F1", 503, RETRY_48H))
+    assert (unknown.http_status, unknown.objection) == (None, None)
+
+    # An iframe document or another tab's session never counts.
+    tracker = _MainDocumentHttpTracker(session_id="S", main_frame_id="F1")
+    tracker.observe(_response("r1", "IFRAME", 503, RETRY_48H))
+    tracker.observe({**_response("r1", "F1", 503), "sessionId": "OTHER"})
+    assert tracker.objection is None
+
+    # The first objection is latched; later ones only ever lengthen `Retry-After`.
+    tracker.observe(_response("r2", "F1", 429, RETRY_48H))
+    tracker.observe(_response("r3", "F1", 503))
+    tracker.observe(_response("r4", "F1", 503, {"Retry-After": "60"}))
+    tracker.observe(_response("r5", "F1", 200, {"Retry-After": "900000"}))
+    assert (tracker.http_status, tracker.retry_after) == (429, "172800")
+    tracker.observe(_extra("r3", {"Retry-After": "259200"}))
+    assert (tracker.http_status, tracker.retry_after) == (429, "259200")
+    tracker.observe(_extra("unrelated", {"Retry-After": "900000"}))
+    assert tracker.retry_after == "259200"
+
+
+def test_unidentified_main_frame_fails_before_navigating() -> None:
+    with FakeLoopbackCdpServer({U_DIG: (U_DIG, "")}, omit_frame_id=True) as server:
+        with CdpBrowserTransport(server.cdp_url) as transport:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                transport.fetch_url(U_DIG)
+        assert exc_info.value.code == "cdp_protocol_error"
+        assert "Page.navigate" not in server.methods_seen
+        assert server.closed_targets == server.created_targets
+
+
+@pytest.mark.parametrize(
+    ("url", "html"),
+    [
+        ("https://www.amazon.com/ap/cvf/request?arb=x", "<p>Solve this puzzle to protect your account</p>"),
+        ("https://www.amazon.com/ap/signin", "<p>Enter the characters you see</p><input id='ap_password'>"),
+        ("https://www.amazon.com/ap/cvf/verify", "<div id='captcha-container'></div>"),
+        ("https://www.amazon.com/ax/claim", "<title>Human Verification</title>"),
+        ("https://account.amazon.com/challenge", "<p>Verify you are human</p>"),
+        (U_HIST, "<main id='ordersContainer'><p>Confirm you\u2019re not a robot</p><button>Go</button></main>"),
+        (U_HIST, _history_html(beside_cards="<div>Verify that you are human <button>Continue</button></div>")),
+        (
+            U_HIST,
+            _history_html(
+                card_text='<div role="dialog"><p>Verify that you are human</p><button>Continue</button></div>',
+                next_link=True,
+            ),
+        ),
+    ],
+)
+def test_human_verification_starts_cooldown_on_auth_paths_and_order_pages(
+    tmp_path: Path, url: str, html: str
+) -> None:
+    for name, limits in (("normal", {}), ("oversized", {"max_total_bytes": 5})):
+        cd_path = tmp_path / f"{name}.json"
+        transport = MockBrowserTransport({U_HIST: FetchedPage(url=url, html=html, observed_at=OBS_T1)})
+        with _fast_fetcher(transport, cooldown_path=cd_path, **limits) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_list_pages()
+        assert exc_info.value.code == "captcha_detected"
+        assert "stopped immediately with no retry" in exc_info.value.message
+        assert "and retry" not in exc_info.value.message
+        assert json.loads(cd_path.read_text(encoding="utf-8"))["reason"] == "captcha_detected"
+        assert transport.visited_urls == [U_HIST]
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "Verify that you are human",
+        "Verify that you are a human",
+        "Please verify you are a human.",
+        "Verifying you are human. This may take a few seconds.",
+        "Confirm that you're not a robot",
+        "Prove you are a real person",
+        "Make sure you're not a bot",
+        "Let\u2019s confirm you are human",
+    ],
+)
+def test_human_verification_phrase_variants(phrase: str) -> None:
+    page = FetchedPage(url=U_HIST, html=f"<html><body><p>{phrase}</p></body></html>", observed_at=OBS_T1)
+    with pytest.raises(BrowserFetchError) as exc_info:
+        check_fetched_page(page, marketplace="www.amazon.com")
+    assert exc_info.value.code == "captcha_detected"
+
+
+def test_human_verification_outranks_oversized_page_and_failed_tab_cleanup(tmp_path: Path) -> None:
+    challenge = "<html><head><title>Robot Check</title></head><body>" + "x" * 500 + "</body></html>"
+    for idx, (server_kwargs, limits) in enumerate(
+        (({}, {"max_html_bytes": 200}), ({"close_target_returns_false": True}, {}))
+    ):
+        cd_path = tmp_path / f"cooldown_{idx}.json"
+        with FakeLoopbackCdpServer({U_HIST: (U_HIST, challenge)}, **server_kwargs) as server:
+            with _fast_fetcher(cdp_url=server.cdp_url, cooldown_path=cd_path, **limits) as fetcher:
+                with pytest.raises(BrowserFetchError) as exc_info:
+                    fetcher.fetch_list_pages()
+        assert exc_info.value.code == "captcha_detected"
+        assert cd_path.is_file()
+
+
+def test_human_check_phrases_in_order_content_do_not_start_cooldown() -> None:
+    title = "Funny T-Shirt: Verify You Are Human"
+    details = _fixture_html("order_details_standard.html")
+    assert "Ceramic Mug" in details
+    invoice = _fixture_html("printable_invoice_standard.html")
+    assert "Ceramic Mug" in invoice
+    pages = [
+        _history_html(card_text=f"<div>{title}</div>"),
+        _history_html(card_text=f"<div>{title}</div><button>Buy it again</button>"),
+        _history_html(beside_cards=f'<a href="/dp/B000FIX01A">{title}</a>'),
+        _history_html().replace("</body>", f'<div class="a-carousel-container">{title}</div></body>'),
+        details.replace("Ceramic Mug", title),
+        invoice.replace("Ceramic Mug", title),
+        f"<header>Order # 111-0000001-0000001</header><div id='orderDetails'><p>{title}</p></div>",
+    ]
+    for html in pages:
+        assert title in html
+        check_fetched_page(FetchedPage(url=U_HIST, html=html, observed_at=OBS_T1), marketplace="www.amazon.com")
+
+
+def test_retry_after_cap_applies_to_both_forms_and_expiry_never_ends_early(tmp_path: Path) -> None:
+    one_year = WALL_T0 + _dt.timedelta(days=365)
+    for raw in ("34560000", "9" * 100, "Fri, 31 Dec 9999 23:59:59 GMT"):
+        assert parse_retry_after(raw, now=WALL_T0) == one_year
+        assert compute_cooldown_expiry(now=WALL_T0, retry_after=raw) == one_year
+
+    # Sub-second times: the stored expiry rounds up and the check uses the exact current time.
+    cd_path = tmp_path / "cooldown.json"
+    expires, written = write_cooldown(
+        "http_429", cooldown_path=cd_path, wall_clock=lambda: WALL_T0 + _dt.timedelta(milliseconds=900)
+    )
+    assert (expires, written) == ("2026-03-16T12:00:01Z", True)
+    just_before = WALL_T0 + _dt.timedelta(days=1, milliseconds=1)
+    with pytest.raises(BrowserFetchError) as exc_info:
+        check_cooldown(cd_path, wall_clock=lambda: just_before)
+    assert exc_info.value.code == "cooldown_active"
+
+
+def test_cooldown_writes_only_extend_the_expiry(tmp_path: Path) -> None:
+    cd_path = tmp_path / "cooldown.json"
+
+    def _write(reason: str, retry_after: str | None) -> tuple[str, bool]:
+        return write_cooldown(reason, cooldown_path=cd_path, wall_clock=lambda: WALL_T0, retry_after=retry_after)
+
+    assert _write("http_429", "864000") == ("2026-03-25T12:00:00Z", True)
+    # A later, shorter objection keeps the longer cooldown and reports the one in effect.
+    assert _write("captcha_detected", None) == ("2026-03-25T12:00:00Z", True)
+    assert json.loads(cd_path.read_text(encoding="utf-8")) == {
+        "expires_at": "2026-03-25T12:00:00Z",
+        "reason": "http_429",
+    }
+    assert _write("http_503", "1728000") == ("2026-04-04T12:00:00Z", True)
+    assert json.loads(cd_path.read_text(encoding="utf-8"))["reason"] == "http_503"
+
+    # Corrupt state already blocks every run, so it is never replaced by a shorter known expiry.
+    cd_path.write_text("{corrupt", encoding="utf-8")
+    assert _write("http_429", None) == ("2026-03-16T12:00:00Z", False)
+    assert cd_path.read_text(encoding="utf-8") == "{corrupt"
+
+
+def test_concurrent_process_cooldown_writes_keep_the_longest(tmp_path: Path) -> None:
+    cd_path = tmp_path / "state" / "cooldown.json"
+    script = (
+        "import datetime as dt, pathlib, sys\n"
+        "from amazon_orders.fetch import write_cooldown\n"
+        "now = dt.datetime(2026, 3, 15, 12, tzinfo=dt.timezone.utc)\n"
+        "print('ready', flush=True); sys.stdin.readline()\n"
+        "for days in map(int, sys.argv[2:]):\n"
+        "    _, ok = write_cooldown('http_429', cooldown_path=pathlib.Path(sys.argv[1]),\n"
+        "                           wall_clock=lambda: now, retry_after=str(days * 86400))\n"
+        "    assert ok\n"
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(cd_path), *map(str, days)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=_clean_env(),
+        )
+        for days in ([30, 2, 5], [3, 20, 4], [10, 9, 8], [2, 2, 2])
+    ]
+    for proc in procs:
+        assert proc.stdout is not None and proc.stdout.readline() == b"ready\n"
+    for proc in procs:
+        assert proc.stdin is not None
+        proc.stdin.write(b"go\n")
+        proc.stdin.flush()
+    for proc in procs:
+        proc.communicate(timeout=30)
+        assert proc.returncode == 0
+    assert json.loads(cd_path.read_text(encoding="utf-8"))["expires_at"] == "2026-04-14T12:00:00Z"
+    assert [p.name for p in cd_path.parent.iterdir()] == ["cooldown.json"]
+
+
+def test_expired_cooldown_removal_never_deletes_a_newer_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    from amazon_orders.fetch import cooldown as cooldown_mod
+
+    cd_path = tmp_path / "cooldown.json"
+    cd_path.write_text('{"expires_at":"2020-01-01T00:00:00Z","reason":"http_429"}\n', encoding="utf-8")
+    real_lock = cooldown_mod._state_lock
+    raced = False
+
+    @contextmanager
+    def _racing_lock(parent: Path) -> Any:
+        # Another process records a new objection between the expired read and the removal.
+        nonlocal raced
+        if not raced:
+            raced = True
+            assert write_cooldown("http_503", cooldown_path=cd_path, wall_clock=lambda: WALL_T0)[1]
+        with real_lock(parent):
+            yield
+
+    monkeypatch.setattr(cooldown_mod, "_state_lock", _racing_lock)
+    with pytest.raises(BrowserFetchError) as exc_info:
+        check_cooldown(cd_path, wall_clock=lambda: WALL_T0)
+    assert exc_info.value.code == "cooldown_active"
+    assert json.loads(cd_path.read_text(encoding="utf-8"))["reason"] == "http_503"
+
+
+def test_cooldown_lock_is_exclusive_and_a_stuck_holder_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from amazon_orders.fetch import cooldown as cooldown_mod
+
+    monkeypatch.setattr(cooldown_mod, "_LOCK_TIMEOUT_SECONDS", 0.0)
+    cd_path = tmp_path / "cooldown.json"
+    with cooldown_mod._state_lock(tmp_path):
+        assert write_cooldown("http_429", cooldown_path=cd_path, wall_clock=lambda: WALL_T0) == (
+            "2026-03-16T12:00:00Z",
+            False,
+        )
+    assert write_cooldown("http_429", cooldown_path=cd_path, wall_clock=lambda: WALL_T0)[1] is True
+
+
+def test_duplicate_keys_and_fifo_cooldown_state_fail_closed(tmp_path: Path) -> None:
+    dup = tmp_path / "dup.json"
+    dup.write_text(
+        '{"expires_at":"2099-01-01T00:00:00Z","expires_at":"2000-01-01T00:00:00Z","reason":"http_429"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(BrowserFetchError) as dup_exc:
+        check_cooldown(dup)
+    assert dup_exc.value.code == "cooldown_state_corrupt"
+
+    # Opening a FIFO with no writer would block forever, so probe it in a thread with a deadline.
+    fifo = tmp_path / "fifo.json"
+    os.mkfifo(fifo)
+    codes: list[str] = []
+
+    def _check() -> None:
+        try:
+            check_cooldown(fifo)
+        except BrowserFetchError as exc:
+            codes.append(exc.code)
+
+    worker = threading.Thread(target=_check, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert codes == ["cooldown_state_corrupt"]
+
+
+def test_page_budget_boundary_and_command_specific_advice(tmp_path: Path) -> None:
+    empty_tx = (
+        "<html><head><title>Your Payments - Transactions</title></head><body>"
+        '<main class="transactions-container"><h1>Related Transactions</h1><p>0 transactions</p></main></body></html>'
+    )
+    u_tx = "https://www.amazon.com/cpe/yourpayments/transactions"
+    routes: dict[str, FetchedPage | Exception] = {
+        U_DIG: FetchedPage(url=U_DIG, html=_fixture_html("order_details_digital.html"), observed_at=OBS_T1),
+        u_tx: FetchedPage(url=u_tx, html=empty_tx, observed_at=OBS_T1),
+    }
+    # `get` needs two pages: exactly two is enough, one is not.
+    with _fast_fetcher(MockBrowserTransport(routes), max_pages=2) as fetcher:
+        assert len(fetcher.fetch_order_pages("D01-0000005-0000004")) == 2
+    with _fast_fetcher(MockBrowserTransport(routes), max_pages=1) as fetcher:
+        with pytest.raises(BrowserFetchError) as get_exc:
+            fetcher.fetch_order_pages("D01-0000005-0000004")
+    assert get_exc.value.code == "page_limit_exceeded"
+    assert "needs more than the run limit of 1 pages" in get_exc.value.message
+    assert "--max-pages" in get_exc.value.message
+    assert "--since" not in get_exc.value.message  # `get` has no date flags
+
+    # Same boundary through the CLI: completing on the last allowed page exits 0.
+    empty_history = (
+        "<html><head><title>Your Orders</title></head><body>"
+        '<main id="ordersContainer" class="order-history"><p>0 orders</p></main></body></html>'
+    )
+    with FakeLoopbackCdpServer({U_HIST: (U_HIST, empty_history)}) as server:
+        proc = subprocess.run(
+            _cli_cmd() + ["list", "--cdp-url", server.cdp_url, "--max-pages", "1"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=_clean_env({"XDG_STATE_HOME": str(tmp_path / "state")}),
+            check=False,
+        )
+    assert (proc.returncode, proc.stdout) == (0, b"")
+    assert proc.stderr == b"fetched page 1/1\n"
+
+
+def test_progress_tolerates_closed_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+
+    from amazon_orders.cli import _write_stderr_progress
+
+    monkeypatch.setattr(sys, "stderr", None)
+    _write_stderr_progress(1, 60)
+    closed = io.StringIO()
+    closed.close()
+    monkeypatch.setattr(sys, "stderr", closed)
+    _write_stderr_progress(2, 60)
