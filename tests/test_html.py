@@ -1433,6 +1433,112 @@ def test_heading_only_address_box_does_not_remove_fresh_items(placement: str) ->
     assert _fresh_order(soup) == _fresh_order(_fresh_soup())
 
 
+@pytest.mark.parametrize(
+    ("cell", "markup"),
+    [
+        (1, '<div class="a-box a-alert-inline"><div class="a-alert-content">Substituted with Store Milk</div></div>'),
+        (1, '<span role="alert">Now <a href="/gp/product/B000NEW001">Store Milk</a></span>'),
+        (1, "<table><tr><td>Substituted for Original Milk</td></tr></table>"),
+        (0, "<span>Substituted</span>"),
+        (2, '<span class="a-alert-inline">2 out of stock</span>'),
+        (4, '<div class="a-alert">Refunded $3.00</div>'),
+        (None, '<div class="a-row">Substituted with Store Milk</div>'),
+    ],
+)
+def test_fresh_note_in_an_item_row_makes_lines_partial(cell: int | None, markup: str) -> None:
+    soup = _fresh_soup()
+    target = soup.find(id="synthetic-row-1") if cell is None else _fresh_row_cells(soup)[cell]
+    target.append(_fragment(markup))
+    order = _fresh_order(soup)
+    first = (order.lines or ())[0]
+    assert order.coverage.lines.state == "partial"
+    assert (first.title, first.product_ids is None) == ((None, True) if cell == 1 else ("Organic Oat Milk, 64 fl oz", False))
+    assert first.quantity == 4
+    assert first.extended_price is not None and first.extended_price.amount == Decimal("12.00")
+
+
+def test_fresh_hidden_alert_in_an_item_row_is_ignored() -> None:
+    soup = _fresh_soup()
+    _fresh_row_cells(soup)[1].append(_fragment('<div class="a-alert aok-hidden">Substituted with Store Milk</div>'))
+    assert _fresh_order(soup) == _fresh_order(_fresh_soup())
+
+
+@pytest.mark.parametrize("change", ["count", "weight"])
+def test_equally_recent_fresh_pages_merge_the_same_in_any_order(change: str) -> None:
+    changed = _fresh_soup()
+    if change == "count":
+        changed.find(id="ufpo-item-details-total-ordered-quantity").string = "(10)"
+    else:
+        _fresh_row_cells(changed)[3].string = "2 lb"
+    docs = [PageDocument(html=str(page), observed_at=OBS_T1) for page in (_fresh_soup(), changed)]
+    merged = [parse_pages(ordering)[0].data for ordering in (docs, docs[::-1])]
+    assert merged[0] == merged[1]
+    assert isinstance(merged[0], OrderData) and merged[0].coverage.lines.state == "partial"
+
+
+@pytest.mark.parametrize("weight", ["", "2.1 lb"])
+@pytest.mark.parametrize(
+    "attrs", [{"hidden": ""}, {"aria-hidden": "true"}, {"style": "display:none"}, {"class": "ufpo-item-weight-column aok-hidden"}]
+)
+def test_fresh_hidden_weight_column_keeps_the_items(weight: str, attrs: dict[str, str]) -> None:
+    soup = _fresh_soup()
+    for cell in soup.select(".ufpo-item-weight-column"):
+        cell.attrs.update(attrs)
+    _fresh_row_cells(soup)[3].string = weight
+    order = _fresh_order(soup)
+    assert [ln.quantity for ln in order.lines or ()] == [4, 2, 1, 2]
+    assert order.coverage.lines.state == ("partial" if weight else "complete")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ('<span class="summary-value">$0.00</span><span class="summary-value">$9.95</span>', None),
+        ('<span class="summary-value">$0</span><span>.</span><span>99</span>', Decimal("0.99")),
+        ('<span class="summary-value">$0.99</span><span>Details</span>', Decimal("0.99")),
+    ],
+)
+def test_summary_amount_uses_every_value_element_in_its_row(value: str, expected: Decimal | None) -> None:
+    page = _summary_page([("Item(s) Subtotal", "$10.00"), ("Delivery Fee", "@"), ("Grand Total", "$10.99")])
+    html = page.html.replace('<span class="summary-value">@</span>', value)
+    order = parse_pages([PageDocument(html=html, observed_at=OBS_T1)])[0].data
+    assert isinstance(order, OrderData)
+    assert _amounts(order) == ([("shipping", expected)] if expected is not None else [])
+    assert order.coverage.adjustments is not None
+    assert order.coverage.adjustments.state == ("complete" if expected is not None else "partial")
+
+
+@pytest.mark.parametrize("amount", ["<span>USD</span> -1.00", "<span>USD</span> <span>-</span><span>1.00</span>", "\u200e-$1.00"])
+def test_clear_signed_amounts_are_read_on_regular_pages(amount: str) -> None:
+    rows = [("Item(s) Subtotal", "$10.00"), ("Promotion Applied", amount), ("Grand Total", "$9.00")]
+    order = parse_pages([_summary_page(rows)])[0].data
+    assert isinstance(order, OrderData)
+    assert _amounts(order) == [("promotion", Decimal("-1.00"))]
+    assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "complete"
+
+
+def test_fresh_table_around_the_summary_list_or_status_supplies_nothing() -> None:
+    soup = _fresh_soup()
+    rows = soup.select_one("#order-summary dl")
+    rows.replace_with(
+        _fragment(f'<table><tr><td class="order-id">111-0000088-0000088</td><td>{rows}</td></tr></table>')
+    )
+    order = _fresh_order(soup)
+    assert not order.totals and order.coverage.lines.state == "partial"
+
+    soup = _fresh_soup()
+    status = soup.find(id="ufpo-order-status-secondary")
+    status.replace_with(_fragment('<table><tr><td id="ufpo-order-status-secondary">Cancelled</td></tr></table>'))
+    assert _fresh_order(soup).status == "unknown"
+
+
+def test_hidden_regular_container_does_not_stop_a_fresh_page() -> None:
+    soup = _fresh_soup()
+    soup.find(id="order-summary").parent["style"] = "display:none"
+    soup.find(id="ufpo-od-main-section").append(_fragment('<div class="orders-list" hidden></div>'))
+    assert _fresh_order(soup) == _fresh_order(_fresh_soup())
+
+
 def test_unrecognized_grocery_layout_stays_explicitly_unsupported() -> None:
     page = PageDocument(
         html="""<html lang="en-us"><head><title>Whole Foods Market Order Details</title></head><body>

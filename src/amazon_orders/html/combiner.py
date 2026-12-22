@@ -591,7 +591,11 @@ def _merge_order_views(
     # that merely lists items must not replace those lines or their coverage, only fill gaps in them.
     fresh_views = [v for v in ordered_views if v.view == "grocery_order_details" and v.lines]
     if fresh_views:
-        lines_winner = max(fresh_views, key=lambda v: _parse_utc_sort_key(v.observed_at))
+        # Equally recent pages that disagree: keep the more cautious one.
+        lines_winner = max(
+            fresh_views,
+            key=lambda v: (_parse_utc_sort_key(v.observed_at), -_COVERAGE_RANK[v.coverage.lines.state]),
+        )
     dg_winner = _pick_best_view_for_section(ordered_views, "delivery_groups")
     adj_winner = _pick_best_view_for_section(ordered_views, "adjustments")
     if adj_winner.coverage.adjustments is not None and adj_winner.coverage.adjustments.state == "partial":

@@ -942,6 +942,32 @@ def test_integers_nested_in_fresh_quantity_cells_are_masked(problem: str) -> Non
     assert "disallowed_text_node" in [f.code for f in audit_sanitized_html(str(out))]
 
 
+@pytest.mark.parametrize(
+    "problem", ["native_table", "alert_cell", "table_in_carousel", "list_in_alert", "list_in_dialog"]
+)
+def test_integers_in_fresh_cells_surrounded_by_other_regions_are_masked(problem: str) -> None:
+    def _change(html: str) -> str:
+        soup = BeautifulSoup(html, "html.parser")
+        table = soup.select_one(".ufpo-item-list-table")
+        cell = table.select_one("[role='gridcell']").find_parent(attrs={"role": "row"}).select("[role='gridcell']")[2]
+        cell.string = "742"
+        if problem == "native_table":
+            cell.replace_with(BeautifulSoup('<table><tr><td role="gridcell">742</td></tr></table>', "html.parser"))
+        elif problem == "alert_cell":
+            cell["class"] = "a-alert"
+        elif problem == "table_in_carousel":
+            table.wrap(soup.new_tag("div", attrs={"class": "a-carousel-card"}))
+        elif problem == "list_in_alert":
+            soup.find(id="item-list-page").wrap(soup.new_tag("div", attrs={"class": "a-alert"}))
+        else:
+            soup.find(id="item-list-page").wrap(soup.new_tag("div", attrs={"role": "dialog"}))
+        return str(soup)
+
+    assert "742" not in sanitize_html(_change(_fresh_html())).html
+    clean = sanitize_html(_fresh_html()).html
+    assert "disallowed_text_node" in [f.code for f in audit_sanitized_html(_change(clean))]
+
+
 # ---------------------------------------------------------------------------
 # Independent Allowlist Audit Tests
 # ---------------------------------------------------------------------------
