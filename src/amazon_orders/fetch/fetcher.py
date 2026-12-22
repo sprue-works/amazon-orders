@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 import datetime as _dt
+import math
+from pathlib import Path
 import re
-from typing import Any
+import time
+from typing import Any, NoReturn
 from urllib.parse import parse_qsl, urlsplit
 import warnings
 
@@ -28,8 +31,14 @@ from .cdp import (
     DEFAULT_NAVIGATION_TIMEOUT_SECONDS,
     CdpBrowserTransport,
 )
+from .cooldown import (
+    OBJECTION_ERROR_CODES,
+    check_cooldown,
+    utc_now,
+    write_cooldown,
+)
 from .errors import BrowserFetchError
-from .guards import check_fetched_page
+from .guards import check_fetched_page, check_fetched_page_head
 from .transport import BrowserTransport, FetchedPage
 from .urls import (
     AmazonLinkKind,
@@ -45,8 +54,11 @@ from .urls import (
     validate_marketplace,
 )
 
-DEFAULT_MAX_HISTORY_PAGES = 100
-DEFAULT_MAX_ORDERS = 1000
+DEFAULT_MAX_PAGES = 60
+MAX_PAGES_CEILING = 200
+MIN_PAGE_DELAY_SECONDS = 5.0
+DEFAULT_PAGE_DELAY_SECONDS = 5.0
+MAX_PAGE_DELAY_SECONDS = 3600.0
 
 _WS_RE = re.compile(r"\s+")
 _NEXT_EXPLICIT_TEXT_RE = re.compile(
@@ -476,20 +488,33 @@ def _extract_url_time_filter(url: str) -> str | None:
 
 
 class _FetchSession:
-    """Per-invocation in-memory fetch buffer with URL deduplication, view validation, and byte bounds."""
+    """Per-invocation in-memory fetch buffer with pacing, shared page budget, caching, and bounds."""
 
     def __init__(
         self,
         transport: BrowserTransport,
         *,
         marketplace: str,
+        max_pages: int,
         max_html_bytes: int,
         max_total_bytes: int,
+        wait_for_pacing: Callable[[], None],
+        mark_load_ended: Callable[[], None],
+        cooldown_path: Path | None,
+        wall_clock: Callable[[], _dt.datetime],
+        progress_callback: Callable[[int, int], None] | None,
     ) -> None:
         self._transport = transport
         self._marketplace = marketplace
+        self._max_pages = max_pages
         self._max_html_bytes = max_html_bytes
         self._max_total_bytes = max_total_bytes
+        self._wait_for_pacing = wait_for_pacing
+        self._mark_load_ended = mark_load_ended
+        self._cooldown_path = cooldown_path
+        self._wall_clock = wall_clock
+        self._progress_callback = progress_callback
+        self._pages_loaded = 0
         self._total_bytes = 0
         self._counter = 0
         self._tx_stream_counter = 0
@@ -499,6 +524,31 @@ class _FetchSession:
     def next_tx_stream_id(self) -> int:
         self._tx_stream_counter += 1
         return self._tx_stream_counter
+
+    def _report_progress(self) -> None:
+        if self._progress_callback is not None:
+            self._progress_callback(self._pages_loaded, self._max_pages)
+
+    def _handle_objection(
+        self,
+        exc: BrowserFetchError,
+        *,
+        retry_after: str | None,
+    ) -> NoReturn:
+        expires_str, written = write_cooldown(
+            exc.code,
+            cooldown_path=self._cooldown_path,
+            wall_clock=self._wall_clock,
+            retry_after=retry_after,
+        )
+        if written:
+            msg = f"{exc.message} Browser fetching is in cooldown until {expires_str}."
+        else:
+            msg = (
+                f"{exc.message} Warning: failed to write cooldown state file; "
+                f"do not retry before {expires_str}."
+            )
+        raise BrowserFetchError(exc.code, msg, source_label=exc.source_label) from None
 
     def fetch(
         self,
@@ -529,12 +579,44 @@ class _FetchSession:
             )
             return cached
 
-        raw_page = self._transport.fetch_url(canonical)
+        # Enforce the single shared run page budget BEFORE sleeping or loading the next page.
+        if self._pages_loaded >= self._max_pages:
+            if self._max_pages >= MAX_PAGES_CEILING:
+                limit_msg = (
+                    f"Browser fetch reached the maximum run limit of {self._max_pages} pages; "
+                    "narrow the date range with --since and --before."
+                )
+            else:
+                limit_msg = (
+                    f"Browser fetch reached the run limit of {self._max_pages} pages; "
+                    f"narrow the date range with --since and --before or raise --max-pages (up to {MAX_PAGES_CEILING})."
+                )
+            raise BrowserFetchError("page_limit_exceeded", limit_msg) from None
+
+        # Enforce sequential fixed pacing between end of previous page load and start of next.
+        self._wait_for_pacing()
+
+        try:
+            raw_page = self._transport.fetch_url(canonical)
+        finally:
+            self._mark_load_ended()
+
+        self._pages_loaded += 1
+
         if not isinstance(raw_page, FetchedPage):
             raise BrowserFetchError(
                 "invalid_fetched_page",
                 "Browser transport returned a non-FetchedPage object.",
             ) from None
+
+        # 1. Fail closed on off-marketplace redirects, HTTP 429/503, and URL-level CAPTCHA/auth
+        #    before size checks or HTML parsing so empty/oversized 429/503/CAPTCHA pages stop cleanly.
+        try:
+            check_fetched_page_head(raw_page, marketplace=self._marketplace)
+        except BrowserFetchError as exc:
+            if exc.code in OBJECTION_ERROR_CODES:
+                self._handle_objection(exc, retry_after=raw_page.retry_after)
+            raise
 
         html_bytes = len(raw_page.html.encode("utf-8", errors="strict"))
         if html_bytes > self._max_html_bytes:
@@ -548,10 +630,15 @@ class _FetchSession:
                 f"Total fetched HTML size exceeds maximum supported aggregate limit of {self._max_total_bytes} bytes.",
             ) from None
 
-        # 1. Fail closed on off-marketplace redirects, sign-in/MFA gates, or CAPTCHA challenges
-        check_fetched_page(raw_page, marketplace=self._marketplace)
+        # 2. Fail closed on DOM-level CAPTCHA/human-verification or sign-in/MFA gates.
+        try:
+            check_fetched_page(raw_page, marketplace=self._marketplace)
+        except BrowserFetchError as exc:
+            if exc.code in OBJECTION_ERROR_CODES:
+                self._handle_objection(exc, retry_after=raw_page.retry_after)
+            raise
 
-        # 2. Enforce that the post-redirect final URL STILL belongs to `allowed_kinds`
+        # 3. Enforce that the post-redirect final URL STILL belongs to `allowed_kinds`
         try:
             final_canonical = validate_amazon_url(
                 raw_page.url,
@@ -575,6 +662,7 @@ class _FetchSession:
                 source_label=doc.source_label,
             )
             self._cache[canonical] = existing_final
+            self._report_progress()
             return existing_final
 
         label = label_override if label_override is not None else f"browser-{self._counter + 1:03d}"
@@ -585,7 +673,7 @@ class _FetchSession:
             source_label=label,
         )
 
-        # 3. Validate parsed view and expected order identity/scope BEFORE accepting/caching
+        # 4. Validate parsed view and expected order identity/scope BEFORE accepting/caching
         parsed = parse_page(doc)
         self._validate_parsed_match(
             parsed,
@@ -601,6 +689,7 @@ class _FetchSession:
         self._cache[canonical] = entry
         self._cache[final_canonical] = entry
         self.docs.append(doc)
+        self._report_progress()
         return entry
 
     @staticmethod
@@ -644,13 +733,16 @@ class _FetchSession:
 
 
 class BrowserPageFetcher:
-    """Stateless local browser-backed `PageFetcher` conforming to `amazon_orders.sources.PageFetcher`.
+    """Local browser-backed `PageFetcher` conforming to `amazon_orders.sources.PageFetcher`.
 
     - Connects strictly to the owner's local browser via a `BrowserTransport` (default: loopback
       `CdpBrowserTransport`) without ever exporting cookies, passwords, MFA codes, or tokens.
+    - Enforces strictly sequential page loads with a fixed minimum 5-second delay between loads,
+      a single shared page budget per run (default 60, ceiling 200), and a persistent 24-hour
+      (or `Retry-After`) cooldown after HTTP 429, HTTP 503, or CAPTCHA/human-verification stops.
     - Keeps all fetched HTML strictly in memory as `PageDocument`s (never writes raw HTML to disk).
     - Fails closed on off-marketplace redirects, sign-in/MFA gates, CAPTCHA challenges,
-      mismatched views/orders, unsupported pagination, pagination cycles, and page/order/byte caps.
+      mismatched views/orders, unsupported pagination, pagination cycles, and page/byte caps.
     """
 
     def __init__(
@@ -659,12 +751,17 @@ class BrowserPageFetcher:
         *,
         cdp_url: str | None = None,
         marketplace: str = DEFAULT_MARKETPLACE,
-        max_pages: int = DEFAULT_MAX_HISTORY_PAGES,
-        max_orders: int = DEFAULT_MAX_ORDERS,
+        max_pages: int = DEFAULT_MAX_PAGES,
+        page_delay_seconds: float = DEFAULT_PAGE_DELAY_SECONDS,
         max_html_bytes: int = DEFAULT_MAX_HTML_BYTES,
         max_total_bytes: int = DEFAULT_MAX_TOTAL_HTML_BYTES,
         connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         navigation_timeout_seconds: float = DEFAULT_NAVIGATION_TIMEOUT_SECONDS,
+        cooldown_path: Path | None = None,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], _dt.datetime] = utc_now,
+        sleeper: Callable[[float], None] = time.sleep,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> None:
         if transport is not None and cdp_url is not None:
             raise BrowserFetchError(
@@ -674,9 +771,30 @@ class BrowserPageFetcher:
 
         self._marketplace = validate_marketplace(marketplace)
 
+        if (
+            isinstance(max_pages, bool)
+            or not isinstance(max_pages, int)
+            or max_pages < 1
+            or max_pages > MAX_PAGES_CEILING
+        ):
+            raise BrowserFetchError(
+                "invalid_config",
+                f"max_pages must be an integer between 1 and {MAX_PAGES_CEILING}.",
+            ) from None
+
+        if isinstance(page_delay_seconds, bool) or not isinstance(page_delay_seconds, (int, float)):
+            raise BrowserFetchError(
+                "invalid_config",
+                f"page_delay_seconds must be a number between {MIN_PAGE_DELAY_SECONDS:g} and {MAX_PAGE_DELAY_SECONDS:g}.",
+            ) from None
+        delay_val = float(page_delay_seconds)
+        if not math.isfinite(delay_val) or delay_val < MIN_PAGE_DELAY_SECONDS or delay_val > MAX_PAGE_DELAY_SECONDS:
+            raise BrowserFetchError(
+                "invalid_config",
+                f"page_delay_seconds must be between {MIN_PAGE_DELAY_SECONDS:g} and {MAX_PAGE_DELAY_SECONDS:g} seconds.",
+            ) from None
+
         for cfg_name, cfg_val in (
-            ("max_pages", max_pages),
-            ("max_orders", max_orders),
             ("max_html_bytes", max_html_bytes),
             ("max_total_bytes", max_total_bytes),
         ):
@@ -685,6 +803,30 @@ class BrowserPageFetcher:
                     "invalid_config",
                     f"{cfg_name} must be a positive integer.",
                 ) from None
+
+        if cooldown_path is not None:
+            if not isinstance(cooldown_path, Path) or "\x00" in str(cooldown_path):
+                raise BrowserFetchError(
+                    "invalid_config",
+                    "cooldown_path must be a valid pathlib.Path.",
+                ) from None
+
+        for fn_name, fn_val in (
+            ("monotonic_clock", monotonic_clock),
+            ("wall_clock", wall_clock),
+            ("sleeper", sleeper),
+        ):
+            if not callable(fn_val):
+                raise BrowserFetchError(
+                    "invalid_config",
+                    f"{fn_name} must be callable.",
+                ) from None
+
+        if progress_callback is not None and not callable(progress_callback):
+            raise BrowserFetchError(
+                "invalid_config",
+                "progress_callback must be callable.",
+            ) from None
 
         if transport is None:
             self._transport: BrowserTransport = CdpBrowserTransport(
@@ -702,15 +844,21 @@ class BrowserPageFetcher:
             self._transport = transport
 
         self._max_pages = max_pages
-        self._max_orders = max_orders
+        self._page_delay_seconds = delay_val
         self._max_html_bytes = max_html_bytes
         self._max_total_bytes = max_total_bytes
+        self._cooldown_path = cooldown_path
+        self._monotonic_clock = monotonic_clock
+        self._wall_clock = wall_clock
+        self._sleeper = sleeper
+        self._progress_callback = progress_callback
+        self._last_load_end: float | None = None
         self._closed = False
 
     def __repr__(self) -> str:
         return (
             f"BrowserPageFetcher(marketplace={self._marketplace!r}, "
-            f"max_pages={self._max_pages!r}, max_orders={self._max_orders!r})"
+            f"max_pages={self._max_pages!r}, page_delay_seconds={self._page_delay_seconds!r})"
         )
 
     def __enter__(self) -> BrowserPageFetcher:
@@ -725,17 +873,38 @@ class BrowserPageFetcher:
             self._closed = True
             self._transport.close()
 
-    def _new_session(self) -> _FetchSession:
+    def _wait_for_pacing(self) -> None:
+        if self._last_load_end is None:
+            return
+        elapsed = max(0.0, float(self._monotonic_clock()) - self._last_load_end)
+        remaining = self._page_delay_seconds - elapsed
+        if remaining > 0.0:
+            self._sleeper(remaining)
+
+    def _mark_load_ended(self) -> None:
+        self._last_load_end = float(self._monotonic_clock())
+
+    def _ensure_ready(self) -> None:
         if self._closed:
             raise BrowserFetchError(
                 "transport_closed",
                 "BrowserPageFetcher has already been closed.",
             ) from None
+        check_cooldown(self._cooldown_path, wall_clock=self._wall_clock)
+
+    def _new_session(self) -> _FetchSession:
+        self._ensure_ready()
         return _FetchSession(
             self._transport,
             marketplace=self._marketplace,
+            max_pages=self._max_pages,
             max_html_bytes=self._max_html_bytes,
             max_total_bytes=self._max_total_bytes,
+            wait_for_pacing=self._wait_for_pacing,
+            mark_load_ended=self._mark_load_ended,
+            cooldown_path=self._cooldown_path,
+            wall_clock=self._wall_clock,
+            progress_callback=self._progress_callback,
         )
 
     def _fetch_order_detail_and_invoice(
@@ -805,11 +974,6 @@ class BrowserPageFetcher:
                     "pagination_cycle",
                     "Related transactions pagination encountered a cycle.",
                 ) from None
-            if pages_fetched >= self._max_pages:
-                raise BrowserFetchError(
-                    "page_limit_exceeded",
-                    f"Related transactions pagination exceeded maximum supported limit of {self._max_pages} pages.",
-                ) from None
 
             visited.add(canonical)
             page_label = f"browser-tx{stream_id}-p{pages_fetched + 1:03d}"
@@ -868,11 +1032,6 @@ class BrowserPageFetcher:
             if order_view.order_id in seen_order_ids:
                 continue
             seen_order_ids.add(order_view.order_id)
-            if len(matching_orders) >= self._max_orders:
-                raise BrowserFetchError(
-                    "order_limit_exceeded",
-                    f"Matched order count exceeded maximum supported limit of {self._max_orders} orders.",
-                ) from None
             detail_url = card_detail_urls.get(order_view.order_id) or build_order_details_url(
                 self._marketplace,
                 order_view.order_id,
@@ -889,7 +1048,6 @@ class BrowserPageFetcher:
         before_val: _dt.date | None,
         matching_orders: list[tuple[str, str]],
         seen_order_ids: set[str],
-        total_pages_counter: list[int],
         expected_time_filter: str | None = None,
         disallowed_redirect_url: str | None = None,
         initial_page: tuple[PageDocument, str, ParsedPage, BeautifulSoup] | None = None,
@@ -918,11 +1076,6 @@ class BrowserPageFetcher:
                         "pagination_cycle",
                         "Order history pagination encountered a cycle.",
                     ) from None
-                if total_pages_counter[0] >= self._max_pages:
-                    raise BrowserFetchError(
-                        "page_limit_exceeded",
-                        f"Order history pagination exceeded maximum supported limit of {self._max_pages} pages.",
-                    ) from None
 
                 visited_in_stream.add(canonical)
                 hist_doc, final_hist_url, parsed = session.fetch(
@@ -930,7 +1083,6 @@ class BrowserPageFetcher:
                     allowed_kinds=("order_history",),
                 )
                 visited_in_stream.add(final_hist_url)
-                total_pages_counter[0] += 1
                 link_soup = _parse_link_soup(hist_doc.html)
 
             if expected_time_filter is not None:
@@ -1043,13 +1195,13 @@ class BrowserPageFetcher:
     ) -> tuple[PageDocument, ...]:
         """Paginate order history (including verified `timeFilter=year-YYYY` expansion) and fetch matched details/tx."""
         since_val, before_val = _validate_date_window(since, before)
+        self._ensure_ready()
         if since_val is not None and before_val is not None and since_val == before_val:
             return ()
 
         session = self._new_session()
         matching_orders: list[tuple[str, str]] = []
         seen_order_ids: set[str] = set()
-        total_history_pages = [0]
 
         # Fetch page 1 of default order history first so we inspect `timeFilter` BEFORE spending
         # pagination budget crawling pages 2..N of a rolling 3-month view.
@@ -1058,7 +1210,6 @@ class BrowserPageFetcher:
             start_url,
             allowed_kinds=("order_history",),
         )
-        total_history_pages[0] += 1
         first_soup = _parse_link_soup(first_doc.html)
         tf = _inspect_time_filter(first_soup)
 
@@ -1125,7 +1276,6 @@ class BrowserPageFetcher:
                         before_val=before_val,
                         matching_orders=matching_orders,
                         seen_order_ids=seen_order_ids,
-                        total_pages_counter=total_history_pages,
                         expected_time_filter=year_filter,
                         disallowed_redirect_url=final_first_url,
                     )
@@ -1138,7 +1288,6 @@ class BrowserPageFetcher:
                     before_val=before_val,
                     matching_orders=matching_orders,
                     seen_order_ids=seen_order_ids,
-                    total_pages_counter=total_history_pages,
                     initial_page=(first_doc, final_first_url, first_parsed, first_soup),
                 )
                 if selected_year is not None:
@@ -1156,7 +1305,6 @@ class BrowserPageFetcher:
                             before_val=before_val,
                             matching_orders=matching_orders,
                             seen_order_ids=seen_order_ids,
-                            total_pages_counter=total_history_pages,
                             expected_time_filter=year_filter,
                             disallowed_redirect_url=final_first_url,
                         )
@@ -1169,7 +1317,6 @@ class BrowserPageFetcher:
                 before_val=before_val,
                 matching_orders=matching_orders,
                 seen_order_ids=seen_order_ids,
-                total_pages_counter=total_history_pages,
                 initial_page=(first_doc, final_first_url, first_parsed, first_soup),
             )
 
@@ -1207,9 +1354,6 @@ class BrowserPageFetcher:
     ) -> tuple[PageDocument, ...]:
         """Fetch pages scoped by `order_ids` and/or `[since, before)`."""
         since_val, before_val = _validate_date_window(since, before)
-        if since_val is not None and before_val is not None and since_val == before_val:
-            return ()
-
         if order_ids is not None:
             if isinstance(order_ids, (str, bytes, bytearray)):
                 raise BrowserFetchError(
@@ -1223,13 +1367,9 @@ class BrowserPageFetcher:
                 if clean_oid not in seen_oids:
                     seen_oids.add(clean_oid)
                     deduped_ids.append(clean_oid)
-            if not deduped_ids:
+            self._ensure_ready()
+            if (since_val is not None and before_val is not None and since_val == before_val) or not deduped_ids:
                 return ()
-            if len(deduped_ids) > self._max_orders:
-                raise BrowserFetchError(
-                    "order_limit_exceeded",
-                    f"Requested order count exceeded maximum supported limit of {self._max_orders} orders.",
-                ) from None
 
             session = self._new_session()
             tx_requests: list[tuple[str, str | None]] = []
@@ -1287,6 +1427,9 @@ class BrowserPageFetcher:
 
 __all__ = [
     "BrowserPageFetcher",
-    "DEFAULT_MAX_HISTORY_PAGES",
-    "DEFAULT_MAX_ORDERS",
+    "DEFAULT_MAX_PAGES",
+    "DEFAULT_PAGE_DELAY_SECONDS",
+    "MAX_PAGES_CEILING",
+    "MAX_PAGE_DELAY_SECONDS",
+    "MIN_PAGE_DELAY_SECONDS",
 ]

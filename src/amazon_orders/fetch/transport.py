@@ -21,6 +21,8 @@ class FetchedPage:
     url: str
     html: str
     observed_at: str
+    http_status: int | None = None
+    retry_after: str | None = None
 
     def __post_init__(self) -> None:
         for field_name, val in (("url", self.url), ("html", self.html)):
@@ -48,6 +50,37 @@ class FetchedPage:
                 "Fetched page URL must be non-empty.",
             ) from None
 
+        if self.http_status is not None:
+            if (
+                isinstance(self.http_status, bool)
+                or not isinstance(self.http_status, int)
+                or self.http_status < 100
+                or self.http_status > 599
+            ):
+                raise BrowserFetchError(
+                    "invalid_fetched_page",
+                    "Fetched page http_status must be an HTTP status code between 100 and 599.",
+                ) from None
+
+        if self.retry_after is not None:
+            if not isinstance(self.retry_after, str):
+                raise BrowserFetchError(
+                    "invalid_fetched_page",
+                    "Fetched page retry_after must be a string.",
+                ) from None
+            try:
+                self.retry_after.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                raise BrowserFetchError(
+                    "invalid_fetched_page",
+                    "Fetched page retry_after contains invalid UTF-8 surrogates.",
+                ) from None
+            if "\x00" in self.retry_after or "\r" in self.retry_after or "\n" in self.retry_after:
+                raise BrowserFetchError(
+                    "invalid_fetched_page",
+                    "Fetched page retry_after must not contain control characters.",
+                ) from None
+
         try:
             normalized_ts = _normalize_observed_at(self.observed_at)
         except Exception:
@@ -60,7 +93,7 @@ class FetchedPage:
     def __repr__(self) -> str:
         return (
             f"FetchedPage(observed_at={self.observed_at!r}, "
-            f"html_length={len(self.html)})"
+            f"html_length={len(self.html)}, http_status={self.http_status!r})"
         )
 
 

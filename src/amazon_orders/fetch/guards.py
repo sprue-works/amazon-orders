@@ -34,17 +34,42 @@ _AUTH_FORM_ACTION_RE = re.compile(
 
 _CAPTCHA_TEXT_PHRASES: tuple[str, ...] = (
     "type the characters you see",
-    "enter the characters you see below",
+    "enter the characters you see",
+    "enter the characters shown",
     "sorry, we just need to make sure you're not a robot",
     "sorry, we just need to make sure you’re not a robot",
     "to discuss automated access to amazon data",
     "click the button below to continue shopping",
+    "solve this puzzle to protect your account",
+    "let's confirm you are human",
+    "let’s confirm you are human",
+    "please verify you are a human",
+    "verify that you are a human",
+    "verify you are human",
+    "verify you're human",
+    "verify you’re human",
+    "confirm you're human",
+    "confirm you’re human",
+    "confirm you're not a robot",
+    "confirm you’re not a robot",
+    "verify you're not a robot",
+    "verify you’re not a robot",
 )
 
 _CAPTCHA_TITLE_PHRASES: tuple[str, ...] = (
     "robot check",
     "bot check",
     "amazon captcha",
+    "human verification",
+    "verify you are human",
+    "are you a robot",
+)
+
+_CAPTCHA_ELEMENT_IDS: frozenset[str] = frozenset(
+    {
+        "captcha-container",
+        "amzn-captcha-verify-button",
+    }
 )
 
 _AUTH_TITLE_PHRASES: tuple[str, ...] = (
@@ -108,7 +133,12 @@ def _is_in_hidden_subtree(tag: Tag) -> bool:
     return False
 
 
-def _check_final_url(url: str, *, expected_marketplace: str) -> None:
+def _check_final_url_and_status(
+    url: str,
+    *,
+    http_status: int | None,
+    expected_marketplace: str,
+) -> None:
     try:
         parts = urlsplit(url)
     except ValueError:
@@ -130,12 +160,24 @@ def _check_final_url(url: str, *, expected_marketplace: str) -> None:
             "Browser navigated away from the configured Amazon marketplace.",
         ) from None
 
+    if http_status == 429:
+        raise BrowserFetchError(
+            "http_429",
+            "Amazon returned HTTP 429 (Too Many Requests); stopped immediately with no retry.",
+        ) from None
+
+    if http_status == 503:
+        raise BrowserFetchError(
+            "http_503",
+            "Amazon returned HTTP 503 (Service Unavailable); stopped immediately with no retry.",
+        ) from None
+
     decoded_path = unquote(parts.path or "").lower()
     # Check CAPTCHA paths before general /ap/ prefix so /ap/captcha reports captcha_detected.
     if any(marker in decoded_path for marker in _CAPTCHA_PATH_MARKERS):
         raise BrowserFetchError(
             "captcha_detected",
-            "Amazon presented a CAPTCHA or anti-bot challenge; resolve it manually in your local browser and retry.",
+            "Amazon presented a CAPTCHA or human-verification challenge; stopped immediately with no retry.",
         ) from None
 
     if any(
@@ -206,10 +248,18 @@ def _check_dom_gates(html: str) -> None:
                 "Amazon presented a CAPTCHA or anti-bot challenge; resolve it manually in your local browser and retry.",
             ) from None
 
+    for tag in soup.find_all(id=True):
+        tag_id = str(tag.get("id", "")).strip().lower()
+        if tag_id in _CAPTCHA_ELEMENT_IDS:
+            raise BrowserFetchError(
+                "captcha_detected",
+                "Amazon presented a CAPTCHA or human-verification challenge; stopped immediately with no retry.",
+            ) from None
+
     if any(phrase in visible_text for phrase in _CAPTCHA_TEXT_PHRASES):
         raise BrowserFetchError(
             "captcha_detected",
-            "Amazon presented a CAPTCHA or anti-bot challenge; resolve it manually in your local browser and retry.",
+            "Amazon presented a CAPTCHA or human-verification challenge; stopped immediately with no retry.",
         ) from None
 
     # 2. Sign-in / MFA / CVF gates (including visible inline verification dialogs/modals).
@@ -275,11 +325,20 @@ def _check_dom_gates(html: str) -> None:
             ) from None
 
 
-def check_fetched_page(page: FetchedPage, *, marketplace: str) -> None:
-    """Inspect a fetched page's final URL and DOM, failing closed on redirects, auth, or CAPTCHA."""
+def check_fetched_page_head(page: FetchedPage, *, marketplace: str) -> None:
+    """Inspect a fetched page's final URL and main-document HTTP status before HTML parsing."""
     expected_marketplace = validate_marketplace(marketplace)
-    _check_final_url(page.url, expected_marketplace=expected_marketplace)
+    _check_final_url_and_status(
+        page.url,
+        http_status=page.http_status,
+        expected_marketplace=expected_marketplace,
+    )
+
+
+def check_fetched_page(page: FetchedPage, *, marketplace: str) -> None:
+    """Inspect a fetched page's final URL, HTTP status, and DOM, failing closed on gates."""
+    check_fetched_page_head(page, marketplace=marketplace)
     _check_dom_gates(page.html)
 
 
-__all__ = ["check_fetched_page"]
+__all__ = ["check_fetched_page", "check_fetched_page_head"]

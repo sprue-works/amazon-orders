@@ -13,6 +13,7 @@ or session tokens, and never writes fetched HTML to disk.
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 import datetime as _dt
 import hashlib
 import hmac
@@ -61,6 +62,7 @@ _MAX_VERSION_BODY_BYTES = 1_048_576  # 1 MiB cap for /json/version
 _VERSION_READ_CHUNK_BYTES = 16_384
 _MAX_WS_HEADER_BYTES = 65_536  # 64 KiB cap for HTTP 101 handshake headers
 _MAX_CONTROL_FRAME_BYTES = 125
+_MAX_EXTRA_RETRY_AFTER_ENTRIES = 64
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 _EXTRACT_DOM_JS = (
@@ -1016,6 +1018,84 @@ def _needs_hydration_wait(html: str) -> bool:
     return False
 
 
+def _extract_retry_after_header(headers: Any) -> str | None:
+    """Extract only the `Retry-After` response header; never read cookies or other headers."""
+    if not isinstance(headers, dict):
+        return None
+    for raw_key, raw_val in headers.items():
+        if not isinstance(raw_key, str) or raw_key.lower() != "retry-after":
+            continue
+        if not isinstance(raw_val, str):
+            return None
+        if "\x00" in raw_val or "\r" in raw_val or "\n" in raw_val:
+            return None
+        cleaned = raw_val.strip()
+        if not cleaned or len(cleaned) > 128:
+            return None
+        return cleaned
+    return None
+
+
+class _MainDocumentHttpTracker:
+    """Track only HTTP status and `Retry-After` for the top-level document navigation."""
+
+    def __init__(self, *, session_id: str, main_frame_id: str | None) -> None:
+        self._session_id = session_id
+        self._main_frame_id = main_frame_id
+        self.http_status: int | None = None
+        self.retry_after: str | None = None
+        self._main_request_id: str | None = None
+        self._extra_retry_after_by_req: dict[str, str] = {}
+
+    def observe(self, ev: dict[str, Any]) -> None:
+        if ev.get("sessionId") != self._session_id:
+            return
+        method = ev.get("method")
+        ev_params = ev.get("params")
+        if not isinstance(ev_params, dict):
+            return
+
+        if method == "Network.responseReceived":
+            if ev_params.get("type") != "Document":
+                return
+            ev_frame = ev_params.get("frameId")
+            if self._main_frame_id is not None and ev_frame != self._main_frame_id:
+                return
+            resp = ev_params.get("response")
+            if not isinstance(resp, dict):
+                return
+            resp_url = resp.get("url")
+            if isinstance(resp_url, str) and resp_url.strip().lower() == "about:blank":
+                return
+            raw_status = resp.get("status")
+            if isinstance(raw_status, bool) or not isinstance(raw_status, int) or not (100 <= raw_status <= 599):
+                return
+            req_id = ev_params.get("requestId")
+            clean_req_id = req_id if isinstance(req_id, str) and req_id else None
+            ra = _extract_retry_after_header(resp.get("headers"))
+            if ra is None and clean_req_id is not None:
+                ra = self._extra_retry_after_by_req.pop(clean_req_id, None)
+            # Latch HTTP 429/503 so a subsequent client-side redirect cannot mask an objection.
+            if self.http_status not in (429, 503) or raw_status in (429, 503):
+                self.http_status = raw_status
+                self.retry_after = ra
+                self._main_request_id = clean_req_id
+            return
+
+        if method == "Network.responseReceivedExtraInfo":
+            req_id = ev_params.get("requestId")
+            if not isinstance(req_id, str) or not req_id:
+                return
+            ra = _extract_retry_after_header(ev_params.get("headers"))
+            if ra is None:
+                return
+            if req_id == self._main_request_id:
+                if self.retry_after is None:
+                    self.retry_after = ra
+            elif len(self._extra_retry_after_by_req) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
+                self._extra_retry_after_by_req[req_id] = ra
+
+
 class CdpBrowserTransport:
     """Loopback-only Chrome DevTools Protocol transport implementing `BrowserTransport`."""
 
@@ -1156,8 +1236,11 @@ class CdpBrowserTransport:
         target_id: str,
         pending_events: list[dict[str, Any]],
         deadline: float,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         def _inspect_event(ev: dict[str, Any]) -> bool:
+            if on_event is not None:
+                on_event(ev)
             method = ev.get("method")
             ev_session = ev.get("sessionId")
             ev_params = ev.get("params") if isinstance(ev.get("params"), dict) else {}
@@ -1289,6 +1372,18 @@ class CdpBrowserTransport:
                 session_id=session_id,
                 deadline=deadline,
             )
+            # Observe top-level document HTTP status and Retry-After without buffering bodies.
+            self._send_command(
+                ws,
+                "Network.enable",
+                {
+                    "maxTotalBufferSize": 0,
+                    "maxResourceBufferSize": 0,
+                    "maxPostDataSize": 0,
+                },
+                session_id=session_id,
+                deadline=deadline,
+            )
 
             pending_events: list[dict[str, Any]] = []
             nav_res = self._send_command(
@@ -1305,6 +1400,13 @@ class CdpBrowserTransport:
                     "Local browser failed to navigate to the requested Amazon page.",
                 ) from None
 
+            raw_frame_id = nav_res.get("frameId")
+            main_frame_id = raw_frame_id if isinstance(raw_frame_id, str) and raw_frame_id else None
+            http_tracker = _MainDocumentHttpTracker(
+                session_id=session_id,
+                main_frame_id=main_frame_id,
+            )
+
             # Wait for navigation load completion; if a stale about:blank load event raced
             # ahead of the real navigation, wait for the subsequent load event within deadline.
             final_url = ""
@@ -1316,6 +1418,7 @@ class CdpBrowserTransport:
                     target_id=target_id,
                     pending_events=pending_events,
                     deadline=deadline,
+                    on_event=http_tracker.observe,
                 )
                 final_url, html_text = self._extract_dom(
                     ws,
@@ -1337,6 +1440,7 @@ class CdpBrowserTransport:
             def _check_pending_terminal_events() -> None:
                 while pending_events:
                     ev = pending_events.pop(0)
+                    http_tracker.observe(ev)
                     method = ev.get("method")
                     ev_session = ev.get("sessionId")
                     ev_params = ev.get("params") if isinstance(ev.get("params"), dict) else {}
@@ -1358,7 +1462,13 @@ class CdpBrowserTransport:
                     return False
                 try:
                     check_fetched_page(
-                        FetchedPage(url=url_val, html=html_val, observed_at=_utc_now_rfc3339()),
+                        FetchedPage(
+                            url=url_val,
+                            html=html_val,
+                            observed_at=_utc_now_rfc3339(),
+                            http_status=http_tracker.http_status,
+                            retry_after=http_tracker.retry_after,
+                        ),
                         marketplace=nav_host,
                     )
                 except BrowserFetchError:
@@ -1435,6 +1545,8 @@ class CdpBrowserTransport:
                 url=final_url,
                 html=html_text,
                 observed_at=_utc_now_rfc3339(),
+                http_status=http_tracker.http_status,
+                retry_after=http_tracker.retry_after,
             )
         except BaseException as exc:
             primary_error = exc
