@@ -1561,12 +1561,14 @@ def test_cli_max_pages_flag_validation_and_forwarding() -> None:
         ["list", "--source", "browser", "--max-pages", "1.6"],
         ["list", "--source", "browser", "--max-pages", "0.9"],
         ["list", "--source", "browser", "--max-pages", "5.0e1"],
+        ["list", "--source", "browser", "--max-pages", "201"],
         ["list", "--source", "browser", "--max-pages", "10001"],
         ["list", "--from", "dummy.html", "--max-pages", "50"],
         ["list", "--source", "local", "--max-pages", "50"],
         ["list", "--max-pages", "50"],
         ["get", "111-0000001-0000001", "--source", "browser", "--max-pages", "0"],
         ["get", "111-0000001-0000001", "--source", "browser", "--max-pages", "2.3"],
+        ["get", "111-0000001-0000001", "--source", "browser", "--max-pages", "201"],
     ):
         proc = _run_cli(*bad_argv)
         assert proc.returncode == 2, f"argv={bad_argv} rc={proc.returncode} err={proc.stderr!r}"
@@ -1576,3 +1578,44 @@ def test_cli_max_pages_flag_validation_and_forwarding() -> None:
     assert isinstance(fetcher, cli_mod.BrowserPageFetcher)
     assert fetcher._max_pages == 42
     fetcher.close()
+
+    fetcher_cap = cli_mod._validate_and_resolve_source(source="browser", max_pages="200")
+    assert isinstance(fetcher_cap, cli_mod.BrowserPageFetcher)
+    assert fetcher_cap._max_pages == 200
+    fetcher_cap.close()
+
+
+def test_cli_delay_flag_validation_and_forwarding() -> None:
+    import amazon_orders.cli as cli_mod
+
+    for bad_argv in (
+        ["list", "--source", "browser", "--delay", "0"],
+        ["list", "--source", "browser", "--delay", "4"],
+        ["list", "--source", "browser", "--delay", "4.99"],
+        ["list", "--source", "browser", "--delay", "-5"],
+        ["list", "--source", "browser", "--delay", "+5"],
+        ["list", "--source", "browser", "--delay", "abc"],
+        ["list", "--source", "browser", "--delay", "1e2"],
+        ["list", "--source", "browser", "--delay", "nan"],
+        ["list", "--source", "browser", "--delay", "inf"],
+        ["list", "--source", "browser", "--delay", "3601"],
+        ["list", "--from", "dummy.html", "--delay", "5"],
+        ["list", "--source", "local", "--delay", "5"],
+        ["list", "--delay", "5"],
+        ["get", "111-0000001-0000001", "--source", "browser", "--delay", "4.9"],
+        ["get", "111-0000001-0000001", "--source", "browser", "--no-cooldown"],
+    ):
+        proc = _run_cli(*bad_argv)
+        assert proc.returncode == 2, f"argv={bad_argv} rc={proc.returncode} err={proc.stderr!r}"
+        assert proc.stdout == b""
+
+    fetcher_default = cli_mod._validate_and_resolve_source(source="browser")
+    assert isinstance(fetcher_default, cli_mod.BrowserPageFetcher)
+    assert fetcher_default._max_pages == 60
+    assert fetcher_default._page_delay_seconds == 5.0
+    fetcher_default.close()
+
+    fetcher_custom = cli_mod._validate_and_resolve_source(source="browser", delay="12.5")
+    assert isinstance(fetcher_custom, cli_mod.BrowserPageFetcher)
+    assert fetcher_custom._page_delay_seconds == 12.5
+    fetcher_custom.close()

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -22,13 +23,23 @@ from amazon_orders.fetch import (
     BrowserPageFetcher,
     BrowserTransport,
     CdpBrowserTransport,
+    DEFAULT_COOLDOWN_HOURS,
+    DEFAULT_MAX_PAGES,
+    DEFAULT_PAGE_DELAY_SECONDS,
     FetchedPage,
+    MAX_PAGES_CEILING,
+    MIN_PAGE_DELAY_SECONDS,
+    check_cooldown,
     check_fetched_page,
+    compute_cooldown_expiry,
+    parse_retry_after,
+    resolve_default_cooldown_path,
     validate_amazon_order_id,
     validate_amazon_url,
     validate_cdp_url,
     validate_cdp_ws_url,
     validate_marketplace,
+    write_cooldown,
 )
 from amazon_orders.query import get_order_snapshots, list_snapshots
 from amazon_orders.sources import PageFetcher
@@ -73,12 +84,62 @@ def _fixture_html(name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+class FakeClock:
+    """Deterministic monotonic + UTC wall clock and sleeper for fast offline pacing/cooldown tests."""
+
+    def __init__(
+        self,
+        *,
+        start_monotonic: float = 1000.0,
+        start_wall: _dt.datetime | None = None,
+    ) -> None:
+        self.now_monotonic: float = start_monotonic
+        self.now_wall: _dt.datetime = (
+            _dt.datetime(2026, 3, 15, 12, 0, 0, tzinfo=_dt.timezone.utc)
+            if start_wall is None
+            else start_wall
+        )
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now_monotonic
+
+    def wall(self) -> _dt.datetime:
+        return self.now_wall
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.advance(seconds)
+
+    def advance(self, seconds: float) -> None:
+        self.now_monotonic += seconds
+        self.now_wall = self.now_wall + _dt.timedelta(seconds=seconds)
+
+
+def _fast_fetcher(*args: Any, **kwargs: Any) -> BrowserPageFetcher:
+    """Construct a `BrowserPageFetcher` with an injected `FakeClock` for instantaneous unit tests."""
+    clock = FakeClock()
+    kwargs.setdefault("monotonic_clock", clock.monotonic)
+    kwargs.setdefault("wall_clock", clock.wall)
+    kwargs.setdefault("sleeper", clock.sleep)
+    return BrowserPageFetcher(*args, **kwargs)
+
+
 class MockBrowserTransport:
     """In-process deterministic `BrowserTransport` double for unit tests."""
 
-    def __init__(self, routes: dict[str, FetchedPage | Exception]) -> None:
+    def __init__(
+        self,
+        routes: dict[str, FetchedPage | Exception],
+        *,
+        clock: FakeClock | None = None,
+        load_duration: float = 0.0,
+    ) -> None:
         self._routes = dict(routes)
+        self._clock = clock
+        self._load_duration = load_duration
         self.visited_urls: list[str] = []
+        self.load_spans: list[tuple[str, float, float]] = []
         self.closed = False
 
     def __enter__(self) -> MockBrowserTransport:
@@ -91,7 +152,12 @@ class MockBrowserTransport:
         self.closed = True
 
     def fetch_url(self, url: str) -> FetchedPage:
+        start_t = self._clock.monotonic() if self._clock is not None else 0.0
         self.visited_urls.append(url)
+        if self._clock is not None and self._load_duration > 0.0:
+            self._clock.advance(self._load_duration)
+        end_t = self._clock.monotonic() if self._clock is not None else 0.0
+        self.load_spans.append((url, start_t, end_t))
         if url not in self._routes:
             raise AssertionError(f"Unexpected transport navigation to unmocked URL: {url}")
         outcome = self._routes[url]
@@ -117,10 +183,20 @@ def _ws_send_server_frame(conn: socket.socket, opcode: int, payload: bytes, *, f
     conn.sendall(header + payload)
 
 
-def _ws_recv_client_frame(conn: socket.socket, buf: bytearray) -> tuple[int, bytes, bool]:
+def _ws_recv_client_frame(
+    conn: socket.socket,
+    buf: bytearray,
+    *,
+    stop_event: threading.Event | None = None,
+) -> tuple[int, bytes, bool]:
     def _read_n(n: int) -> bytes:
         while len(buf) < n:
-            chunk = conn.recv(65536)
+            try:
+                chunk = conn.recv(65536)
+            except TimeoutError:
+                if stop_event is not None and not stop_event.is_set():
+                    continue
+                raise
             if not chunk:
                 raise EOFError("client closed socket")
             buf.extend(chunk)
@@ -152,6 +228,10 @@ class FakeLoopbackCdpServer:
         self,
         pages: dict[str, tuple[str, str]],
         *,
+        page_responses: dict[str, tuple[int, dict[str, str]]] | None = None,
+        extra_info_headers: dict[str, dict[str, str]] | None = None,
+        subresource_responses: dict[str, list[tuple[str, int, dict[str, str]]]] | None = None,
+        subframe_responses: dict[str, list[tuple[str, int, dict[str, str]]]] | None = None,
         version_redirect_to: str | None = None,
         override_ws_url: str | None = None,
         fragment_eval_bytes: int = 0,
@@ -166,6 +246,10 @@ class FakeLoopbackCdpServer:
         stale_about_blank_urls: set[str] | None = None,
     ) -> None:
         self._pages = dict(pages)
+        self._page_responses = dict(page_responses or {})
+        self._extra_info_headers = dict(extra_info_headers or {})
+        self._subresource_responses = dict(subresource_responses or {})
+        self._subframe_responses = dict(subframe_responses or {})
         self._version_redirect_to = version_redirect_to
         self._override_ws_url = override_ws_url
         self._fragment_eval_bytes = fragment_eval_bytes
@@ -179,6 +263,7 @@ class FakeLoopbackCdpServer:
         self._crash_urls = set(crash_urls or ())
         self._stale_about_blank_urls = set(stale_about_blank_urls or ())
 
+        self.connections_accepted: int = 0
         self.methods_seen: list[str] = []
         self.created_targets: list[str] = []
         self.closed_targets: list[str] = []
@@ -225,6 +310,8 @@ class FakeLoopbackCdpServer:
                 continue
             except OSError:
                 break
+            with self._lock:
+                self.connections_accepted += 1
             t = threading.Thread(target=self._handle_conn, args=(conn,), daemon=True)
             t.start()
             self._threads.append(t)
@@ -338,13 +425,14 @@ class FakeLoopbackCdpServer:
             _ws_send_server_frame(conn, 0x1, raw, fin=True)
 
     def _serve_ws(self, conn: socket.socket, buf: bytearray) -> None:
+        conn.settimeout(0.5)
         sessions_to_target: dict[str, str] = {}
         target_urls: dict[str, str] = {}
         stale_emitted: set[str] = set()
 
         while not self._stop.is_set():
             try:
-                opcode, payload, masked = _ws_recv_client_frame(conn, buf)
+                opcode, payload, masked = _ws_recv_client_frame(conn, buf, stop_event=self._stop)
             except (EOFError, TimeoutError, OSError):
                 break
             if not masked:
@@ -383,7 +471,7 @@ class FakeLoopbackCdpServer:
                 sessions_to_target[sid] = tid
                 self._send_json_text(conn, {"id": cmd_id, "result": {"sessionId": sid}})
 
-            elif method == "Page.enable":
+            elif method in {"Page.enable", "Network.enable"}:
                 self._send_json_text(conn, {"id": cmd_id, "sessionId": session_id, "result": {}})
 
             elif method == "Page.navigate":
@@ -413,6 +501,78 @@ class FakeLoopbackCdpServer:
                         conn,
                         {"id": cmd_id, "sessionId": session_id, "result": {"frameId": "F1"}},
                     )
+                    final_url_for_ev = self._pages.get(req_url, (req_url, ""))[0]
+                    status_code, resp_headers = self._page_responses.get(req_url, (200, {}))
+                    main_req_id = f"req-{tid}"
+                    self._send_json_text(
+                        conn,
+                        {
+                            "method": "Network.responseReceived",
+                            "sessionId": session_id,
+                            "params": {
+                                "requestId": main_req_id,
+                                "frameId": "F1",
+                                "type": "Document",
+                                "response": {
+                                    "url": final_url_for_ev,
+                                    "status": status_code,
+                                    "headers": dict(resp_headers),
+                                },
+                            },
+                        },
+                    )
+                    if req_url in self._extra_info_headers:
+                        self._send_json_text(
+                            conn,
+                            {
+                                "method": "Network.responseReceivedExtraInfo",
+                                "sessionId": session_id,
+                                "params": {
+                                    "requestId": main_req_id,
+                                    "headers": dict(self._extra_info_headers[req_url]),
+                                },
+                            },
+                        )
+                    for idx, (res_type, res_status, res_headers) in enumerate(
+                        self._subresource_responses.get(req_url, ())
+                    ):
+                        self._send_json_text(
+                            conn,
+                            {
+                                "method": "Network.responseReceived",
+                                "sessionId": session_id,
+                                "params": {
+                                    "requestId": f"subres-{tid}-{idx}",
+                                    "frameId": "F1",
+                                    "type": res_type,
+                                    "response": {
+                                        "url": "https://www.amazon.com/static/widget.js",
+                                        "status": res_status,
+                                        "headers": dict(res_headers),
+                                    },
+                                },
+                            },
+                        )
+                    for idx, (sf_id, sf_status, sf_headers) in enumerate(
+                        self._subframe_responses.get(req_url, ())
+                    ):
+                        self._send_json_text(
+                            conn,
+                            {
+                                "method": "Network.responseReceived",
+                                "sessionId": session_id,
+                                "params": {
+                                    "requestId": f"subframe-{tid}-{idx}",
+                                    "frameId": sf_id,
+                                    "type": "Document",
+                                    "response": {
+                                        "url": "https://www.amazon.com/iframe/ad",
+                                        "status": sf_status,
+                                        "headers": dict(sf_headers),
+                                    },
+                                },
+                            },
+                        )
                     self._send_json_text(
                         conn,
                         {"method": "Page.domContentEventFired", "sessionId": session_id, "params": {"timestamp": 1.0}},
@@ -772,7 +932,7 @@ def test_browser_fetcher_get_order_follows_allowlisted_invoice_and_rejects_malic
     )
     assert isinstance(transport, BrowserTransport)
 
-    with BrowserPageFetcher(transport) as fetcher:
+    with _fast_fetcher(transport) as fetcher:
         assert isinstance(fetcher, PageFetcher)
         records = get_order_snapshots(fetcher, "111-0000001-0000001")
 
@@ -861,7 +1021,7 @@ def test_browser_fetcher_list_pagination_early_stopping_and_tx_deduplication() -
         }
     )
 
-    with BrowserPageFetcher(transport) as fetcher:
+    with _fast_fetcher(transport) as fetcher:
         records = list_snapshots(fetcher, since="2026-02-01", before="2026-03-01")
 
     # Early stop: page 3 never fetched; Jan 10 and Mar 10 details never fetched; transactions fetched ONCE!
@@ -917,7 +1077,7 @@ def test_browser_fetcher_mixed_linked_and_default_transactions_urls() -> None:
         }
     )
 
-    with BrowserPageFetcher(transport) as fetcher:
+    with _fast_fetcher(transport) as fetcher:
         docs = fetcher.fetch_pages()
 
     assert transport.visited_urls == [u_hist, u_a, u_b, u_tx_a, u_tx_default]
@@ -947,10 +1107,11 @@ def test_browser_fetcher_bounded_max_pages_and_byte_limits() -> None:
             u_hist1: FetchedPage(url=u_hist1, html=p1, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_pages, max_pages=1) as fetcher:
+    with _fast_fetcher(t_pages, max_pages=1) as fetcher:
         with pytest.raises(BrowserFetchError) as page_lim_exc:
             fetcher.fetch_pages()
     assert page_lim_exc.value.code == "page_limit_exceeded"
+    assert "--since" in page_lim_exc.value.message
     assert t_pages.visited_urls == [u_hist1]
 
     # 2. max_html_bytes exceeded fails closed
@@ -959,7 +1120,7 @@ def test_browser_fetcher_bounded_max_pages_and_byte_limits() -> None:
             u_dig: FetchedPage(url=u_dig, html=_fixture_html("order_details_digital.html"), observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_big, max_html_bytes=100) as fetcher:
+    with _fast_fetcher(t_big, max_html_bytes=100) as fetcher:
         with pytest.raises(BrowserFetchError) as exc_info:
             fetcher.fetch_order_pages("D01-0000005-0000004")
     assert exc_info.value.code == "page_too_large"
@@ -972,14 +1133,14 @@ def test_browser_fetcher_bounded_max_pages_and_byte_limits() -> None:
             u_tx: FetchedPage(url=u_tx, html=empty_tx, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_total, max_html_bytes=len(dig_html) + 100, max_total_bytes=len(dig_html) + 5) as fetcher:
+    with _fast_fetcher(t_total, max_html_bytes=len(dig_html) + 100, max_total_bytes=len(dig_html) + 5) as fetcher:
         with pytest.raises(BrowserFetchError) as total_exc:
             fetcher.fetch_order_pages("D01-0000005-0000004")
     assert total_exc.value.code == "total_size_exceeded"
 
     # 4. Empty half-open window [d, d) makes zero browser calls (even when order_ids supplied)
     t_empty = MockBrowserTransport({})
-    with BrowserPageFetcher(t_empty) as fetcher:
+    with _fast_fetcher(t_empty) as fetcher:
         assert fetcher.fetch_list_pages(since=_dt.date(2026, 2, 1), before=_dt.date(2026, 2, 1)) == ()
         assert (
             fetcher.fetch_pages(
@@ -1006,34 +1167,23 @@ def test_browser_fetcher_bounded_max_pages_and_byte_limits() -> None:
             u_hist1: FetchedPage(url=u_hist1, html=p_cycle, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_cycle, max_pages=5) as fetcher:
+    with _fast_fetcher(t_cycle, max_pages=5) as fetcher:
         with pytest.raises(BrowserFetchError) as cyc_exc:
             fetcher.fetch_pages()
     assert cyc_exc.value.code == "pagination_cycle"
 
-    # 6. max_orders exceeded fails closed
-    t_max_ord = MockBrowserTransport(
-        {
-            u_hist1: FetchedPage(url=u_hist1, html=_fixture_html("order_history_multi.html"), observed_at=OBS_T1),
-        }
-    )
-    with BrowserPageFetcher(t_max_ord, max_orders=1) as fetcher:
-        with pytest.raises(BrowserFetchError) as ord_exc:
-            fetcher.fetch_list_pages()
-    assert ord_exc.value.code == "order_limit_exceeded"
-
-    # 7. fetch_pages(order_ids=...) rejects bare string, deduplicates BEFORE max_orders, and enforces date bounds
+    # 6. fetch_pages(order_ids=...) rejects bare string, deduplicates IDs, and enforces date bounds
     t_oids = MockBrowserTransport(
         {
             u_dig: FetchedPage(url=u_dig, html=_fixture_html("order_details_digital.html"), observed_at=OBS_T1),
             u_tx: FetchedPage(url=u_tx, html=empty_tx, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_oids, max_orders=1) as fetcher:
+    with _fast_fetcher(t_oids, max_pages=2) as fetcher:
         with pytest.raises(BrowserFetchError) as bare_exc:
             fetcher.fetch_pages(order_ids="D01-0000005-0000004")  # type: ignore[arg-type]
         assert bare_exc.value.code == "invalid_filter"
-        # Duplicate IDs deduplicated before max_orders=1 check
+        # Duplicate IDs deduplicated before fetching -> 2 pages total (details + tx) fits max_pages=2
         oid_docs = fetcher.fetch_pages(order_ids=["D01-0000005-0000004", "D01-0000005-0000004"])
         assert len(oid_docs) == 2
         # Combined order_ids + out-of-window date filter returns ()
@@ -1066,7 +1216,7 @@ def test_real_loopback_cdp_transport_fragmented_frames_ping_pong_and_tab_cleanup
         fragment_eval_bytes=16_384,
         send_ping_before_eval=b"ping-canary-42",
     ) as server:
-        with BrowserPageFetcher(cdp_url=server.cdp_url) as fetcher:
+        with _fast_fetcher(cdp_url=server.cdp_url) as fetcher:
             records = get_order_snapshots(fetcher, "111-0000001-0000001")
 
         assert [r.kind for r in records] == ["order", "charge"]
@@ -1077,9 +1227,10 @@ def test_real_loopback_cdp_transport_fragmented_frames_ping_pong_and_tab_cleanup
         # Every created ephemeral tab was closed!
         assert len(server.created_targets) == 2
         assert server.closed_targets == server.created_targets
-        # NEVER requests cookies or storage!
+        # NEVER requests cookies, storage, request headers, or response bodies (only Network.enable)!
         assert not any("cookie" in m.lower() for m in server.methods_seen)
-        assert not any(m.startswith("Network.") for m in server.methods_seen)
+        network_methods = {m for m in server.methods_seen if m.startswith("Network.")}
+        assert network_methods == {"Network.enable"}
 
     # Also test a single unfragmented > 65535-byte frame (64-bit RFC 6455 extended length)
     with FakeLoopbackCdpServer(
@@ -1089,7 +1240,7 @@ def test_real_loopback_cdp_transport_fragmented_frames_ping_pong_and_tab_cleanup
         },
         fragment_eval_bytes=0,
     ) as server_64:
-        with BrowserPageFetcher(cdp_url=server_64.cdp_url) as fetcher:
+        with _fast_fetcher(cdp_url=server_64.cdp_url) as fetcher:
             records_64 = get_order_snapshots(fetcher, "111-0000001-0000001")
         assert [r.kind for r in records_64] == ["order", "charge"]
         assert server_64.closed_targets == server_64.created_targets
@@ -1147,7 +1298,9 @@ def test_real_loopback_cdp_rejects_redirects_bad_ws_url_and_ignores_proxy_env(
         assert srv_ok.closed_targets == srv_ok.created_targets
 
 
-def test_subprocess_cli_get_and_list_over_real_loopback_cdp_piped_to_validator() -> None:
+def test_subprocess_cli_get_and_list_over_real_loopback_cdp_piped_to_validator(
+    tmp_path: Path,
+) -> None:
     u_hist = "https://www.amazon.com/your-orders/orders"
     u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
     u_inv = "https://www.amazon.com/gp/css/summary/print.html?orderID=111-0000001-0000001"
@@ -1177,19 +1330,47 @@ def test_subprocess_cli_get_and_list_over_real_loopback_cdp_piped_to_validator()
             u_tx: (u_tx, _fixture_html("related_transactions_multi_group.html")),
         }
     ) as server:
-        # 1. `amazon-orders get ... --cdp-url ... | amazon-orders-validate --stream -`
-        p_get = subprocess.run(
+        # Launch the 3 paced subprocess invocations concurrently (~15s total instead of ~40s)
+        # while verifying real unpatched CLI pacing, stderr page-count progress, and pure JSONL stdout.
+        proc_get = subprocess.Popen(
             _cli_cmd() + ["get", "111-0000001-0000001", "--cdp-url", server.cdp_url],
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            env=_clean_env(),
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_clean_env({"XDG_STATE_HOME": str(tmp_path / "state_get")}),
         )
-        assert p_get.returncode == 0, p_get.stderr.decode("utf-8", errors="replace")
-        assert p_get.stderr == b""
+        proc_list = subprocess.Popen(
+            _cli_cmd()
+            + ["list", "--cdp-url", server.cdp_url, "--since", "2026-01-01", "--before", "2026-02-01"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_clean_env({"XDG_STATE_HOME": str(tmp_path / "state_list")}),
+        )
+        proc_env = subprocess.Popen(
+            _cli_cmd() + ["list"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_clean_env(
+                {
+                    "AMAZON_ORDERS_CDP_URL": server.cdp_url,
+                    "XDG_STATE_HOME": str(tmp_path / "state_env"),
+                }
+            ),
+        )
+
+        get_out, get_err = proc_get.communicate(timeout=45)
+        list_out, list_err = proc_list.communicate(timeout=45)
+        env_out, env_err = proc_env.communicate(timeout=45)
+
+        assert proc_get.returncode == 0, get_err.decode("utf-8", errors="replace")
+        assert get_err.decode("utf-8") == "fetched page 1/60\nfetched page 2/60\nfetched page 3/60\n"
+        assert "111-0000001-0000001" not in get_err.decode("utf-8")
+        assert "amazon.com" not in get_err.decode("utf-8")
         val_get = subprocess.run(
             _validate_cmd() + ["--stream", "-", "--expect-source", "amazon"],
-            input=p_get.stdout,
+            input=get_out,
             capture_output=True,
             check=False,
         )
@@ -1198,20 +1379,14 @@ def test_subprocess_cli_get_and_list_over_real_loopback_cdp_piped_to_validator()
         assert summary_get["ok"] is True
         assert summary_get["records_validated"] == 2
 
-        # 2. `amazon-orders list --cdp-url ... --since ... --before ... | amazon-orders-validate --stream -`
-        p_list = subprocess.run(
-            _cli_cmd()
-            + ["list", "--cdp-url", server.cdp_url, "--since", "2026-01-01", "--before", "2026-02-01"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            env=_clean_env(),
-            check=False,
+        assert proc_list.returncode == 0, list_err.decode("utf-8", errors="replace")
+        assert (
+            list_err.decode("utf-8")
+            == "fetched page 1/60\nfetched page 2/60\nfetched page 3/60\nfetched page 4/60\n"
         )
-        assert p_list.returncode == 0, p_list.stderr.decode("utf-8", errors="replace")
-        assert p_list.stderr == b""
         val_list = subprocess.run(
             _validate_cmd() + ["--stream", "-", "--expect-source", "amazon"],
-            input=p_list.stdout,
+            input=list_out,
             capture_output=True,
             check=False,
         )
@@ -1220,27 +1395,25 @@ def test_subprocess_cli_get_and_list_over_real_loopback_cdp_piped_to_validator()
         assert summary_list["ok"] is True
         assert summary_list["records_validated"] == 2
 
-        # 3. `AMAZON_ORDERS_CDP_URL` env var infers browser mode cleanly
-        p_env = subprocess.run(
-            _cli_cmd() + ["list"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            env=_clean_env({"AMAZON_ORDERS_CDP_URL": server.cdp_url}),
-            check=False,
+        assert proc_env.returncode == 0, env_err.decode("utf-8", errors="replace")
+        assert (
+            env_err.decode("utf-8")
+            == "fetched page 1/60\nfetched page 2/60\nfetched page 3/60\nfetched page 4/60\n"
         )
-        assert p_env.returncode == 0, p_env.stderr.decode("utf-8", errors="replace")
-        assert p_env.stderr == b""
-        assert len(p_env.stdout.decode("utf-8").splitlines()) == 2
+        assert len(env_out.decode("utf-8").splitlines()) == 2
 
         # Verify all ephemeral tabs across all 3 CLI invocations were closed cleanly!
         assert len(server.created_targets) > 0
-        assert server.closed_targets == server.created_targets
+        assert sorted(server.closed_targets) == sorted(server.created_targets)
 
 
-def test_subprocess_cli_auth_captcha_and_unreachable_fail_closed_redacted() -> None:
+def test_subprocess_cli_auth_captcha_and_unreachable_fail_closed_redacted(
+    tmp_path: Path,
+) -> None:
     u_hist = "https://www.amazon.com/your-orders/orders"
 
-    # 1. Auth redirect fails closed with exit 1, zero stdout, zero canary leak, tab closed
+    # 1. Auth redirect fails closed with exit 1, zero stdout, zero canary leak, tab closed, NO cooldown
+    auth_state = tmp_path / "state_auth"
     with FakeLoopbackCdpServer(
         {
             u_hist: (
@@ -1253,7 +1426,7 @@ def test_subprocess_cli_auth_captcha_and_unreachable_fail_closed_redacted() -> N
             _cli_cmd() + ["list", "--cdp-url", srv_auth.cdp_url],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            env=_clean_env(),
+            env=_clean_env({"XDG_STATE_HOME": str(auth_state)}),
             check=False,
         )
         assert proc.returncode == 1
@@ -1264,8 +1437,10 @@ def test_subprocess_cli_auth_captcha_and_unreachable_fail_closed_redacted() -> N
         assert "CANARY_SECRET_HTML_888" not in err
         assert "Traceback" not in err
         assert srv_auth.closed_targets == srv_auth.created_targets
+        assert not (auth_state / "amazon-orders" / "cooldown.json").exists()
 
-    # 2. CAPTCHA challenge fails closed with exit 1, zero stdout, zero canary leak
+    # 2. CAPTCHA challenge fails closed with exit 1, zero stdout, zero canary leak, AND starts cooldown
+    cap_state = tmp_path / "state_cap"
     with FakeLoopbackCdpServer(
         {
             u_hist: (
@@ -1278,17 +1453,23 @@ def test_subprocess_cli_auth_captcha_and_unreachable_fail_closed_redacted() -> N
             _cli_cmd() + ["list", "--cdp-url", srv_cap.cdp_url],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            env=_clean_env(),
+            env=_clean_env({"XDG_STATE_HOME": str(cap_state)}),
             check=False,
         )
         assert proc.returncode == 1
         assert proc.stdout == b""
         err = proc.stderr.decode("utf-8")
         assert "error [captcha_detected]:" in err
+        assert "cooldown until" in err
         assert "CANARY_CAP_999" not in err
         assert srv_cap.closed_targets == srv_cap.created_targets
+        cd_file = cap_state / "amazon-orders" / "cooldown.json"
+        assert cd_file.is_file()
+        cd_payload = json.loads(cd_file.read_text(encoding="utf-8"))
+        assert cd_payload["reason"] == "captcha_detected"
 
     # 3. Unreachable local CDP port exits 1 cleanly with instant ECONNREFUSED
+    down_state = tmp_path / "state_down"
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         unused_port = s.getsockname()[1]
@@ -1296,13 +1477,14 @@ def test_subprocess_cli_auth_captcha_and_unreachable_fail_closed_redacted() -> N
         _cli_cmd() + ["list", "--cdp-url", f"http://127.0.0.1:{unused_port}"],
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        env=_clean_env(),
+        env=_clean_env({"XDG_STATE_HOME": str(down_state)}),
         timeout=15,
         check=False,
     )
     assert proc_down.returncode == 1
     assert proc_down.stdout == b""
     assert "error [browser_unreachable]:" in proc_down.stderr.decode("utf-8")
+    assert not (down_state / "amazon-orders" / "cooldown.json").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1336,7 +1518,7 @@ def test_r1_related_transactions_pagination_and_unsupported_next_control() -> No
             u_tx2: FetchedPage(url=u_tx2, html=tx_page2, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(transport) as fetcher:
+    with _fast_fetcher(transport) as fetcher:
         recs = get_order_snapshots(fetcher, "111-0000001-0000001")
     assert transport.visited_urls == [u_det, u_tx1, u_tx2]
     assert [r.kind for r in recs] == ["order", "charge"]
@@ -1352,7 +1534,7 @@ def test_r1_related_transactions_pagination_and_unsupported_next_control() -> No
             u_tx1: FetchedPage(url=u_tx1, html=tx_form_next, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_unsup) as fetcher:
+    with _fast_fetcher(t_unsup) as fetcher:
         with pytest.raises(BrowserFetchError) as exc_info:
             fetcher.fetch_order_pages("111-0000001-0000001")
     assert exc_info.value.code == "unsupported_pagination"
@@ -1406,7 +1588,7 @@ def test_r1_time_filter_year_expansion_undated_cards_empty_pages_and_ascending_d
             u_tx: FetchedPage(url=u_tx, html=_fixture_html("related_transactions_multi_group.html"), observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t) as fetcher:
+    with _fast_fetcher(t) as fetcher:
         recs = list_snapshots(fetcher, since="2025-06-01", before="2026-02-01")
     # Crawled months-3 -> year-2026 -> year-2025 -> year-2025 p2 (and skipped year-2024!),
     # recovered undated card's date from details page!
@@ -1440,7 +1622,7 @@ def test_r1_time_filter_year_expansion_undated_cards_empty_pages_and_ascending_d
             ),
         }
     )
-    with BrowserPageFetcher(t_asc) as fetcher:
+    with _fast_fetcher(t_asc) as fetcher:
         asc_recs = list_snapshots(fetcher, since="2026-01-19", before="2026-03-01")
     assert u_p2 in t_asc.visited_urls
     assert [r.id for r in asc_recs if r.kind == "order"] == ["D01-0000005-0000004"]
@@ -1474,7 +1656,7 @@ def test_r1_view_and_order_mismatch_and_popover_invoice_and_scoped_tx_preference
             ),
         }
     )
-    with BrowserPageFetcher(t_ok) as fetcher:
+    with _fast_fetcher(t_ok) as fetcher:
         recs = get_order_snapshots(fetcher, "111-0000001-0000001")
     assert t_ok.visited_urls == [u_det, u_inv, u_tx_scoped]
     assert [r.kind for r in recs] == ["order", "charge"]
@@ -1485,7 +1667,7 @@ def test_r1_view_and_order_mismatch_and_popover_invoice_and_scoped_tx_preference
             u_det: FetchedPage(url=u_det, html=_fixture_html("order_details_digital.html"), observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_wrong_ord) as fetcher:
+    with _fast_fetcher(t_wrong_ord) as fetcher:
         with pytest.raises(BrowserFetchError) as mismatch_exc:
             fetcher.fetch_order_pages("111-0000001-0000001")
     assert mismatch_exc.value.code == "order_mismatch"
@@ -1501,7 +1683,7 @@ def test_r1_view_and_order_mismatch_and_popover_invoice_and_scoped_tx_preference
             ),
         }
     )
-    with BrowserPageFetcher(t_bad_redir) as fetcher:
+    with _fast_fetcher(t_bad_redir) as fetcher:
         with pytest.raises(BrowserFetchError) as redir_exc:
             fetcher.fetch_order_pages("111-0000001-0000001")
     assert redir_exc.value.code == "unexpected_redirect"
@@ -1650,7 +1832,7 @@ def test_r2_split_twin_debits_preserved_across_paginated_transactions() -> None:
             u_tx2: FetchedPage(url=u_tx2, html=tx_p2, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t) as fetcher:
+    with _fast_fetcher(t) as fetcher:
         recs = get_order_snapshots(fetcher, "111-0000004-0000004")
 
     charges = [r for r in recs if r.kind == "charge"]
@@ -1692,7 +1874,7 @@ def test_r2_continuation_controls_amazon_payment_widget_and_hidden_carousel_excl
             u_tx: FetchedPage(url=u_tx, html=empty_tx, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_ok) as fetcher:
+    with _fast_fetcher(t_ok) as fetcher:
         recs = list_snapshots(fetcher)
     # Followed ?page=2 AND ignored hidden/carousel Next buttons on final page!
     assert t_ok.visited_urls == [u_hist, u_hist_p2, u_det, u_tx]
@@ -1709,7 +1891,7 @@ def test_r2_continuation_controls_amazon_payment_widget_and_hidden_carousel_excl
         html_unsup = f"""<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
         <main id="ordersContainer" class="order-history"><p>0 orders</p>{snippet}</main></body></html>"""
         t_bad = MockBrowserTransport({u_hist: FetchedPage(url=u_hist, html=html_unsup, observed_at=OBS_T1)})
-        with BrowserPageFetcher(t_bad) as fetcher:
+        with _fast_fetcher(t_bad) as fetcher:
             with pytest.raises(BrowserFetchError) as exc_info:
                 fetcher.fetch_list_pages()
         assert exc_info.value.code == "unsupported_pagination", f"snippet={snippet!r}"
@@ -1737,7 +1919,7 @@ def test_r2_time_filter_fail_closed_redirect_verification_and_budget_efficiency(
             u_y2025: FetchedPage(url=u_hist, html=hist_months3_with_next, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_redir) as fetcher:
+    with _fast_fetcher(t_redir) as fetcher:
         with pytest.raises(BrowserFetchError) as exc_info:
             fetcher.fetch_list_pages(since=_dt.date(2025, 1, 1), before=_dt.date(2026, 1, 1))
     assert exc_info.value.code == "incomplete_history_window"
@@ -1763,7 +1945,7 @@ def test_r2_time_filter_fail_closed_redirect_verification_and_budget_efficiency(
     ]
     for bad_html in bad_tf_pages:
         t_tf = MockBrowserTransport({u_hist: FetchedPage(url=u_hist, html=bad_html, observed_at=OBS_T1)})
-        with BrowserPageFetcher(t_tf) as fetcher:
+        with _fast_fetcher(t_tf) as fetcher:
             with pytest.raises(BrowserFetchError) as tf_exc:
                 fetcher.fetch_list_pages(since=_dt.date(2020, 1, 1))
         assert tf_exc.value.code == "incomplete_history_window"
@@ -1803,7 +1985,7 @@ def test_r2_singleton_early_stop_scoped_tx_mismatch_and_invoice_dated_fetch_page
             u_tx: FetchedPage(url=u_tx, html=empty_tx, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_sing) as fetcher:
+    with _fast_fetcher(t_sing) as fetcher:
         recs = list_snapshots(fetcher, since="2026-02-01", before="2026-03-01")
     assert u_hist_p2 in t_sing.visited_urls
     assert [r.id for r in recs if r.kind == "order"] == ["D01-0000005-0000004"]
@@ -1826,7 +2008,7 @@ def test_r2_singleton_early_stop_scoped_tx_mismatch_and_invoice_dated_fetch_page
             ),
         }
     )
-    with BrowserPageFetcher(t_tx_mismatch) as fetcher:
+    with _fast_fetcher(t_tx_mismatch) as fetcher:
         with pytest.raises(BrowserFetchError) as tx_mm_exc:
             fetcher.fetch_order_pages("111-0000001-0000001")
     assert tx_mm_exc.value.code == "order_mismatch"
@@ -1848,7 +2030,7 @@ def test_r2_singleton_early_stop_scoped_tx_mismatch_and_invoice_dated_fetch_page
             u_tx: FetchedPage(url=u_tx, html=_fixture_html("related_transactions_multi_group.html"), observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_inv_date) as fetcher:
+    with _fast_fetcher(t_inv_date) as fetcher:
         docs = fetcher.fetch_pages(
             order_ids=["111-0000001-0000001"],
             since=_dt.date(2026, 1, 1),
@@ -1914,7 +2096,7 @@ def test_r3_year_subpage_redirect_text_30d_aria_next_standalone_btn_dup_oid_and_
             u_y2025_p2: FetchedPage(url=u_hist, html=hist_m3, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_sub) as fetcher:
+    with _fast_fetcher(t_sub) as fetcher:
         with pytest.raises(BrowserFetchError) as sub_exc:
             fetcher.fetch_list_pages(since=_dt.date(2025, 1, 1), before=_dt.date(2026, 1, 1))
     assert sub_exc.value.code == "incomplete_history_window"
@@ -1923,7 +2105,7 @@ def test_r3_year_subpage_redirect_text_30d_aria_next_standalone_btn_dup_oid_and_
     hist_30d = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
     <main id="ordersContainer" class="order-history"><p>0 orders placed in last 30 days</p></main></body></html>"""
     t_30d = MockBrowserTransport({u_hist: FetchedPage(url=u_hist, html=hist_30d, observed_at=OBS_T1)})
-    with BrowserPageFetcher(t_30d) as fetcher:
+    with _fast_fetcher(t_30d) as fetcher:
         with pytest.raises(BrowserFetchError) as d30_exc:
             fetcher.fetch_list_pages(since=_dt.date(2026, 1, 15))
     assert d30_exc.value.code == "incomplete_history_window"
@@ -1942,14 +2124,14 @@ def test_r3_year_subpage_redirect_text_30d_aria_next_standalone_btn_dup_oid_and_
             u_p2: FetchedPage(url=u_p2, html=hist_done, observed_at=OBS_T1),
         }
     )
-    with BrowserPageFetcher(t_aria) as fetcher:
+    with _fast_fetcher(t_aria) as fetcher:
         fetcher.fetch_list_pages()
     assert t_aria.visited_urls == [u_hist, u_p2]
 
     hist_btn_next = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
     <main id="ordersContainer" class="order-history"><p>0 orders</p><button>Next</button></main></body></html>"""
     t_btn = MockBrowserTransport({u_hist: FetchedPage(url=u_hist, html=hist_btn_next, observed_at=OBS_T1)})
-    with BrowserPageFetcher(t_btn) as fetcher:
+    with _fast_fetcher(t_btn) as fetcher:
         with pytest.raises(BrowserFetchError) as btn_exc:
             fetcher.fetch_list_pages()
     assert btn_exc.value.code == "unsupported_pagination"
@@ -1971,7 +2153,7 @@ def test_r3_year_subpage_redirect_text_30d_aria_next_standalone_btn_dup_oid_and_
             ),
         }
     )
-    with BrowserPageFetcher(t_dup_oid) as fetcher:
+    with _fast_fetcher(t_dup_oid) as fetcher:
         with pytest.raises(BrowserFetchError) as dup_exc:
             fetcher.fetch_order_pages("111-0000001-0000001")
     assert dup_exc.value.code == "order_mismatch"
@@ -2010,10 +2192,11 @@ def test_r3_year_subpage_redirect_text_30d_aria_next_standalone_btn_dup_oid_and_
 
 def test_cdp_hydration_wait_and_2026_max_pages_defaults() -> None:
     from amazon_orders.fetch.cdp import _needs_hydration_wait
-    from amazon_orders.fetch.fetcher import DEFAULT_MAX_HISTORY_PAGES, DEFAULT_MAX_ORDERS
 
-    assert DEFAULT_MAX_HISTORY_PAGES == 100
-    assert DEFAULT_MAX_ORDERS == 1000
+    assert DEFAULT_MAX_PAGES == 60
+    assert MAX_PAGES_CEILING == 200
+    assert MIN_PAGE_DELAY_SECONDS == 5.0
+    assert DEFAULT_PAGE_DELAY_SECONDS == 5.0
 
     # Unhydrated Amazon client-side widgets trigger wait; hydrated widgets and normal pages do not.
     # Scripts, footers, promo links, and partial rows without amounts MUST NOT suppress waiting!
@@ -2115,3 +2298,594 @@ def test_cdp_hydration_wait_and_2026_max_pages_defaults() -> None:
     with pytest.raises(BrowserFetchError) as detach_exc:
         transport.fetch_url("https://www.amazon.com/cpe/yourpayments/transactions")
     assert detach_exc.value.code == "target_detached"
+
+
+# ---------------------------------------------------------------------------
+# 8. Issue #27: Pacing, Shared Budget, Stop-on-Objection & Cooldown Tests
+# ---------------------------------------------------------------------------
+
+
+def test_paced_delay_between_page_loads_across_kinds_and_cached_pages_free(tmp_path: Path) -> None:
+    u_hist = "https://www.amazon.com/your-orders/orders"
+    u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
+    u_inv = "https://www.amazon.com/gp/css/summary/print.html?orderID=111-0000001-0000001"
+    u_tx = "https://www.amazon.com/cpe/yourpayments/transactions"
+
+    hist_one = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <article class="order-card"><div class="order-header">
+        <span class="order-date">Order Placed: January 10, 2026</span>
+        <span class="order-total">Total: $43.20</span>
+        <span class="order-id">Order # 111-0000001-0000001</span>
+      </div></article>
+    </main></body></html>"""
+    det_with_inv = _fixture_html("order_details_standard.html").replace(
+        "</main>",
+        '<a href="/gp/css/summary/print.html?orderID=111-0000001-0000001">Print invoice</a></main>',
+    )
+
+    clock = FakeClock()
+    transport = MockBrowserTransport(
+        {
+            u_hist: FetchedPage(url=u_hist, html=hist_one, observed_at=OBS_T1),
+            u_det: FetchedPage(url=u_det, html=det_with_inv, observed_at=OBS_T1),
+            u_inv: FetchedPage(url=u_inv, html=_fixture_html("printable_invoice_standard.html"), observed_at=OBS_T1),
+            u_tx: FetchedPage(url=u_tx, html=_fixture_html("related_transactions_multi_group.html"), observed_at=OBS_T1),
+        },
+        clock=clock,
+        load_duration=1.25,
+    )
+    progress: list[tuple[int, int]] = []
+    with BrowserPageFetcher(
+        transport,
+        cooldown_path=tmp_path / "cooldown.json",
+        monotonic_clock=clock.monotonic,
+        wall_clock=clock.wall,
+        sleeper=clock.sleep,
+        progress_callback=lambda loaded, limit: progress.append((loaded, limit)),
+    ) as fetcher:
+        docs = fetcher.fetch_list_pages()
+
+    assert len(docs) == 4
+    assert progress == [(1, 60), (2, 60), (3, 60), (4, 60)]
+    # 4 page loads -> 3 inter-page waits, each exactly 5.0 seconds (no random jitter)
+    assert clock.sleeps == [5.0, 5.0, 5.0]
+    # Strictly sequential: start of load i+1 is >= end of load i + 5.0
+    for i in range(len(transport.load_spans) - 1):
+        _url_a, _start_a, end_a = transport.load_spans[i]
+        _url_b, start_b, _end_b = transport.load_spans[i + 1]
+        assert start_b - end_a == pytest.approx(5.0)
+
+    # Raised custom delay (12.5s) is deterministic and exact
+    clock2 = FakeClock()
+    transport2 = MockBrowserTransport(
+        {
+            u_det: FetchedPage(url=u_det, html=det_with_inv, observed_at=OBS_T1),
+            u_inv: FetchedPage(url=u_inv, html=_fixture_html("printable_invoice_standard.html"), observed_at=OBS_T1),
+            u_tx: FetchedPage(url=u_tx, html=_fixture_html("related_transactions_multi_group.html"), observed_at=OBS_T1),
+        },
+        clock=clock2,
+        load_duration=0.4,
+    )
+    with BrowserPageFetcher(
+        transport2,
+        page_delay_seconds=12.5,
+        cooldown_path=tmp_path / "cooldown2.json",
+        monotonic_clock=clock2.monotonic,
+        wall_clock=clock2.wall,
+        sleeper=clock2.sleep,
+    ) as fetcher2:
+        fetcher2.fetch_order_pages("111-0000001-0000001")
+    assert clock2.sleeps == [12.5, 12.5]
+
+    # Cached page costs zero delay, zero budget, and zero progress callbacks
+    clock3 = FakeClock()
+    t_cache = MockBrowserTransport(
+        {
+            u_det: FetchedPage(url=u_det, html=_fixture_html("order_details_standard.html"), observed_at=OBS_T1),
+        },
+        clock=clock3,
+    )
+    progress3: list[tuple[int, int]] = []
+    with BrowserPageFetcher(
+        t_cache,
+        max_pages=1,
+        cooldown_path=tmp_path / "cooldown3.json",
+        monotonic_clock=clock3.monotonic,
+        wall_clock=clock3.wall,
+        sleeper=clock3.sleep,
+        progress_callback=lambda loaded, limit: progress3.append((loaded, limit)),
+    ) as fetcher3:
+        session = fetcher3._new_session()
+        first = session.fetch(u_det, allowed_kinds=("order_details",), expected_order_id="111-0000001-0000001")
+        second = session.fetch(u_det, allowed_kinds=("order_details",), expected_order_id="111-0000001-0000001")
+        assert first is second
+    assert t_cache.visited_urls == [u_det]
+    assert clock3.sleeps == []
+    assert progress3 == [(1, 1)]
+
+
+def test_delay_and_budget_config_validation() -> None:
+    t = MockBrowserTransport({})
+    for bad_delay in (0, 4, 4.999, -5.0, float("nan"), float("inf"), 3600.1, True, "5"):
+        with pytest.raises(BrowserFetchError) as exc_info:
+            BrowserPageFetcher(t, page_delay_seconds=bad_delay)  # type: ignore[arg-type]
+        assert exc_info.value.code == "invalid_config"
+
+    for bad_max_pages in (0, -1, 201, 1000, True, "60"):
+        with pytest.raises(BrowserFetchError) as exc_info:
+            BrowserPageFetcher(t, max_pages=bad_max_pages)  # type: ignore[arg-type]
+        assert exc_info.value.code == "invalid_config"
+
+
+def test_shared_page_budget_covers_all_page_kinds_without_extra_sleep(tmp_path: Path) -> None:
+    u_hist = "https://www.amazon.com/your-orders/orders"
+    u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
+    u_inv = "https://www.amazon.com/gp/css/summary/print.html?orderID=111-0000001-0000001"
+    u_tx = "https://www.amazon.com/cpe/yourpayments/transactions"
+
+    hist_one = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
+    <main id="ordersContainer" class="order-history">
+      <article class="order-card"><div class="order-header">
+        <span class="order-date">Order Placed: January 10, 2026</span>
+        <span class="order-total">Total: $43.20</span>
+        <span class="order-id">Order # 111-0000001-0000001</span>
+      </div></article>
+    </main></body></html>"""
+    det_with_inv = _fixture_html("order_details_standard.html").replace(
+        "</main>",
+        '<a href="/gp/css/summary/print.html?orderID=111-0000001-0000001">Print invoice</a></main>',
+    )
+
+    # Full list needs 4 pages (history + details + invoice + tx). With max_pages=3 it stops
+    # before loading transactions, without wasting a 3rd sleep!
+    clock = FakeClock()
+    transport = MockBrowserTransport(
+        {
+            u_hist: FetchedPage(url=u_hist, html=hist_one, observed_at=OBS_T1),
+            u_det: FetchedPage(url=u_det, html=det_with_inv, observed_at=OBS_T1),
+            u_inv: FetchedPage(url=u_inv, html=_fixture_html("printable_invoice_standard.html"), observed_at=OBS_T1),
+            # u_tx intentionally omitted: must NOT be requested!
+        },
+        clock=clock,
+    )
+    with BrowserPageFetcher(
+        transport,
+        max_pages=3,
+        cooldown_path=tmp_path / "cooldown.json",
+        monotonic_clock=clock.monotonic,
+        wall_clock=clock.wall,
+        sleeper=clock.sleep,
+    ) as fetcher:
+        with pytest.raises(BrowserFetchError) as exc_info:
+            fetcher.fetch_list_pages()
+    assert exc_info.value.code == "page_limit_exceeded"
+    assert "--since" in exc_info.value.message
+    assert "--before" in exc_info.value.message
+    assert transport.visited_urls == [u_hist, u_det, u_inv]
+    assert clock.sleeps == [5.0, 5.0]
+    assert not (tmp_path / "cooldown.json").exists()
+
+    # Subprocess CLI reaching --max-pages 1 exits 1 with empty stdout and date-range advice
+    with FakeLoopbackCdpServer({u_hist: (u_hist, hist_one)}) as server:
+        proc = subprocess.run(
+            _cli_cmd() + ["list", "--cdp-url", server.cdp_url, "--max-pages", "1"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=_clean_env({"XDG_STATE_HOME": str(tmp_path / "cli_budget_state")}),
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert proc.stdout == b""
+        err = proc.stderr.decode("utf-8")
+        assert "fetched page 1/1\n" in err
+        assert "error [page_limit_exceeded]:" in err
+        assert "--since" in err
+        assert len(server.created_targets) == 1
+        assert server.closed_targets == server.created_targets
+
+
+@pytest.mark.parametrize(
+    ("status_code", "html", "expected_code"),
+    [
+        (429, "<html><body>Too Many Requests</body></html>", "http_429"),
+        (429, "", "http_429"),
+        (503, "<html><body>Service Unavailable</body></html>", "http_503"),
+        (503, "", "http_503"),
+        (
+            200,
+            '<html><head><title>Human Verification</title></head><body><p>Solve this puzzle to protect your account</p></body></html>',
+            "captcha_detected",
+        ),
+        (
+            200,
+            '<html><body><div id="captcha-container"><button id="amzn-captcha-verify-button">Verify</button></div></body></html>',
+            "captcha_detected",
+        ),
+        (
+            200,
+            "<html><body><p>Let's confirm you are human</p></body></html>",
+            "captcha_detected",
+        ),
+    ],
+)
+def test_stop_on_objection_no_further_loads_and_cooldown_written(
+    tmp_path: Path,
+    status_code: int,
+    html: str,
+    expected_code: str,
+) -> None:
+    u_hist = "https://www.amazon.com/your-orders/orders"
+    u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
+    u_det2 = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000099-0000099"
+
+    hist_two = _fixture_html("order_history_multi.html")
+    cd_path = tmp_path / "amazon-orders" / "cooldown.json"
+    clock = FakeClock(start_wall=_dt.datetime(2026, 3, 15, 12, 0, 0, tzinfo=_dt.timezone.utc))
+
+    # Page 1 (history) succeeds, page 2 (order 1 details) returns objection -> order 2 NEVER loaded!
+    transport = MockBrowserTransport(
+        {
+            u_hist: FetchedPage(url=u_hist, html=hist_two, observed_at=OBS_T1, http_status=200),
+            u_det: FetchedPage(url=u_det, html=html, observed_at=OBS_T1, http_status=status_code),
+            # u_det2 intentionally absent: must NEVER be fetched after objection!
+        },
+        clock=clock,
+    )
+    with BrowserPageFetcher(
+        transport,
+        cooldown_path=cd_path,
+        monotonic_clock=clock.monotonic,
+        wall_clock=clock.wall,
+        sleeper=clock.sleep,
+    ) as fetcher:
+        with pytest.raises(BrowserFetchError) as exc_info:
+            fetcher.fetch_list_pages()
+
+    assert exc_info.value.code == expected_code
+    assert "2026-03-16T12:00:05Z" in exc_info.value.message
+    assert transport.visited_urls == [u_hist, u_det]
+    assert u_det2 not in transport.visited_urls
+
+    # Cooldown file exists with owner-only 0600 permissions and ONLY expires_at + reason
+    assert cd_path.is_file()
+    mode = stat.S_IMODE(os.lstat(cd_path).st_mode)
+    assert mode == 0o600
+    raw_text = cd_path.read_text(encoding="utf-8")
+    payload = json.loads(raw_text)
+    assert set(payload.keys()) == {"expires_at", "reason"}
+    assert payload == {"expires_at": "2026-03-16T12:00:05Z", "reason": expected_code}
+    # Never stores order IDs, URLs, or page HTML
+    assert "111-0000001-0000001" not in raw_text
+    assert "amazon.com" not in raw_text
+
+    # Before expiry: browser fetcher refuses to start BEFORE touching transport!
+    refuse_transport = MockBrowserTransport({})
+    with BrowserPageFetcher(
+        refuse_transport,
+        cooldown_path=cd_path,
+        monotonic_clock=clock.monotonic,
+        wall_clock=clock.wall,
+        sleeper=clock.sleep,
+    ) as blocked_fetcher:
+        with pytest.raises(BrowserFetchError) as cd_exc:
+            blocked_fetcher.fetch_order_pages("111-0000001-0000001")
+    assert cd_exc.value.code == "cooldown_active"
+    assert "2026-03-16T12:00:05Z" in cd_exc.value.message
+    assert refuse_transport.visited_urls == []
+
+    # Advance wall clock past expiry -> fetching is permitted again and expired file is removed!
+    clock.advance(DEFAULT_COOLDOWN_HOURS * 3600)
+    u_tx = "https://www.amazon.com/cpe/yourpayments/transactions"
+    ok_transport = MockBrowserTransport(
+        {
+            u_det: FetchedPage(url=u_det, html=_fixture_html("order_details_standard.html"), observed_at=OBS_T1),
+            u_tx: FetchedPage(url=u_tx, html=_fixture_html("related_transactions_multi_group.html"), observed_at=OBS_T1),
+        },
+        clock=clock,
+    )
+    with BrowserPageFetcher(
+        ok_transport,
+        cooldown_path=cd_path,
+        monotonic_clock=clock.monotonic,
+        wall_clock=clock.wall,
+        sleeper=clock.sleep,
+    ) as resumed_fetcher:
+        docs = resumed_fetcher.fetch_order_pages("111-0000001-0000001")
+    assert len(docs) == 2
+    assert not cd_path.exists()
+
+
+def test_retry_after_parsing_and_cdp_top_level_status_vs_subresource_and_subframe(
+    tmp_path: Path,
+) -> None:
+    now = _dt.datetime(2026, 3, 15, 12, 0, 0, tzinfo=_dt.timezone.utc)
+    # Short Retry-After (60s) -> 24h floor wins
+    assert compute_cooldown_expiry(now=now, retry_after="60") == _dt.datetime(
+        2026, 3, 16, 12, 0, 0, tzinfo=_dt.timezone.utc
+    )
+    # Longer Retry-After (48h in seconds) -> 48h wins
+    assert compute_cooldown_expiry(now=now, retry_after="172800") == _dt.datetime(
+        2026, 3, 17, 12, 0, 0, tzinfo=_dt.timezone.utc
+    )
+    # Longer Retry-After HTTP-date (36h later) -> HTTP-date wins
+    assert compute_cooldown_expiry(
+        now=now, retry_after="Tue, 17 Mar 2026 00:00:00 GMT"
+    ) == _dt.datetime(2026, 3, 17, 0, 0, 0, tzinfo=_dt.timezone.utc)
+    # Past or malformed Retry-After -> 24h floor wins
+    assert parse_retry_after("not-a-date", now=now) is None
+    assert compute_cooldown_expiry(now=now, retry_after="not-a-date") == _dt.datetime(
+        2026, 3, 16, 12, 0, 0, tzinfo=_dt.timezone.utc
+    )
+
+    u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=D01-0000005-0000004"
+    u_tx = "https://www.amazon.com/cpe/yourpayments/transactions"
+    empty_tx = '<!DOCTYPE html><html lang="en"><head><title>Your Payments - Transactions</title></head><body><main class="transactions-container"><h1>Related Transactions</h1><p>0 transactions</p></main></body></html>'
+
+    # 1. Subresource 429 and subframe 503 are IGNORED when main document is HTTP 200
+    with FakeLoopbackCdpServer(
+        {
+            u_det: (u_det, _fixture_html("order_details_digital.html")),
+            u_tx: (u_tx, empty_tx),
+        },
+        page_responses={
+            u_det: (200, {"Set-Cookie": "CANARY_COOKIE_NEVER_READ=1"}),
+            u_tx: (200, {}),
+        },
+        subresource_responses={u_det: [("Script", 429, {"Retry-After": "999999"})]},
+        subframe_responses={u_det: [("SUBFRAME_2", 503, {"Retry-After": "999999"})]},
+    ) as srv_ok:
+        with _fast_fetcher(cdp_url=srv_ok.cdp_url, cooldown_path=tmp_path / "cd_ok.json") as fetcher:
+            docs = fetcher.fetch_order_pages("D01-0000005-0000004")
+        assert len(docs) == 2
+        assert not (tmp_path / "cd_ok.json").exists()
+
+    # 2. Top-level Document HTTP 429 with Retry-After in responseReceivedExtraInfo sets 48h cooldown
+    clock = FakeClock(start_wall=now)
+    cd_429 = tmp_path / "cd_429.json"
+    with FakeLoopbackCdpServer(
+        {u_det: (u_det, "<html><body>Rate limited</body></html>")},
+        page_responses={u_det: (429, {"Set-Cookie": "CANARY_SECRET_COOKIE=xyz"})},
+        extra_info_headers={u_det: {"Retry-After": "172800", "Set-Cookie": "CANARY_EXTRA_COOKIE=1"}},
+    ) as srv_429:
+        with BrowserPageFetcher(
+            cdp_url=srv_429.cdp_url,
+            cooldown_path=cd_429,
+            monotonic_clock=clock.monotonic,
+            wall_clock=clock.wall,
+            sleeper=clock.sleep,
+        ) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_429:
+                fetcher.fetch_order_pages("D01-0000005-0000004")
+        assert exc_429.value.code == "http_429"
+        assert "2026-03-17T12:00:00Z" in exc_429.value.message
+        assert "CANARY_SECRET_COOKIE" not in exc_429.value.message
+        assert "CANARY_EXTRA_COOKIE" not in exc_429.value.message
+        assert srv_429.closed_targets == srv_429.created_targets
+    payload_429 = json.loads(cd_429.read_text(encoding="utf-8"))
+    assert payload_429 == {"expires_at": "2026-03-17T12:00:00Z", "reason": "http_429"}
+
+    # 3. Top-level Document HTTP 503 with HTTP-date Retry-After extends cooldown to that date
+    cd_503 = tmp_path / "cd_503.json"
+    with FakeLoopbackCdpServer(
+        {u_det: (u_det, "")},
+        page_responses={u_det: (503, {"Retry-After": "Tue, 17 Mar 2026 00:00:00 GMT"})},
+    ) as srv_503:
+        with BrowserPageFetcher(
+            cdp_url=srv_503.cdp_url,
+            cooldown_path=cd_503,
+            monotonic_clock=clock.monotonic,
+            wall_clock=clock.wall,
+            sleeper=clock.sleep,
+        ) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_503:
+                fetcher.fetch_order_pages("D01-0000005-0000004")
+        assert exc_503.value.code == "http_503"
+        assert "2026-03-17T00:00:00Z" in exc_503.value.message
+    assert json.loads(cd_503.read_text(encoding="utf-8")) == {
+        "expires_at": "2026-03-17T00:00:00Z",
+        "reason": "http_503",
+    }
+
+
+def test_cooldown_persistence_across_subprocesses_expiry_and_local_mode_unaffected(
+    tmp_path: Path,
+) -> None:
+    u_hist = "https://www.amazon.com/your-orders/orders"
+    state_home = tmp_path / "xdg_state_shared"
+    cd_file = state_home / "amazon-orders" / "cooldown.json"
+
+    # Process 1 hits HTTP 429 -> writes cooldown file under XDG_STATE_HOME
+    with FakeLoopbackCdpServer(
+        {u_hist: (u_hist, "<html><body>Too Many Requests</body></html>")},
+        page_responses={u_hist: (429, {})},
+    ) as srv_429:
+        p1 = subprocess.run(
+            _cli_cmd() + ["list", "--cdp-url", srv_429.cdp_url],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=_clean_env({"XDG_STATE_HOME": str(state_home)}),
+            check=False,
+        )
+        assert p1.returncode == 1
+        assert p1.stdout == b""
+        assert "error [http_429]:" in p1.stderr.decode("utf-8")
+        assert srv_429.connections_accepted > 0
+        assert cd_file.is_file()
+        assert stat.S_IMODE(os.lstat(cd_file).st_mode) == 0o600
+        assert stat.S_IMODE(os.lstat(cd_file.parent).st_mode) == 0o700
+        expires_at = json.loads(cd_file.read_text(encoding="utf-8"))["expires_at"]
+
+    # Process 2 (fresh process) refuses BEFORE connecting to CDP and reports expiry time
+    empty_hist = '<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body><main id="ordersContainer" class="order-history"><p>0 orders</p></main></body></html>'
+    with FakeLoopbackCdpServer({u_hist: (u_hist, empty_hist)}) as srv_blocked:
+        p2 = subprocess.run(
+            _cli_cmd() + ["list", "--cdp-url", srv_blocked.cdp_url],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=_clean_env({"XDG_STATE_HOME": str(state_home)}),
+            check=False,
+        )
+        assert p2.returncode == 1
+        assert p2.stdout == b""
+        err2 = p2.stderr.decode("utf-8")
+        assert "error [cooldown_active]:" in err2
+        assert expires_at in err2
+        # Cooldown check ran BEFORE any socket connection to the browser!
+        assert srv_blocked.connections_accepted == 0
+
+    # Local mode (--from and --html-dir) is completely unaffected by active cooldown!
+    p_local_from = subprocess.run(
+        _cli_cmd() + ["list", "--from", str(FIXTURES_DIR / "order_details_digital.html")],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=_clean_env({"XDG_STATE_HOME": str(state_home)}),
+        check=False,
+    )
+    assert p_local_from.returncode == 0
+    assert p_local_from.stderr == b""
+    assert len(p_local_from.stdout.decode("utf-8").splitlines()) == 1
+
+    local_dir = tmp_path / "local_html"
+    local_dir.mkdir()
+    (local_dir / "digital.html").write_text(_fixture_html("order_details_digital.html"), encoding="utf-8")
+    p_local_dir = subprocess.run(
+        _cli_cmd() + ["list", "--html-dir", str(local_dir)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=_clean_env({"XDG_STATE_HOME": str(state_home)}),
+        check=False,
+    )
+    assert p_local_dir.returncode == 0
+    assert p_local_dir.stderr == b""
+    assert len(p_local_dir.stdout.decode("utf-8").splitlines()) == 1
+
+    # Process 3: once cooldown has expired, browser mode runs again cleanly!
+    cd_file.write_text('{"expires_at":"2020-01-01T00:00:00Z","reason":"http_429"}\n', encoding="utf-8")
+    with FakeLoopbackCdpServer({u_hist: (u_hist, empty_hist)}) as srv_resumed:
+        p3 = subprocess.run(
+            _cli_cmd() + ["list", "--cdp-url", srv_resumed.cdp_url],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=_clean_env({"XDG_STATE_HOME": str(state_home)}),
+            check=False,
+        )
+        assert p3.returncode == 0, p3.stderr.decode("utf-8", errors="replace")
+        assert p3.stdout == b""
+        assert p3.stderr.decode("utf-8") == "fetched page 1/60\n"
+        assert srv_resumed.connections_accepted > 0
+        assert not cd_file.exists()
+
+
+def test_corrupt_unreadable_and_unwritable_cooldown_state_fails_closed(
+    tmp_path: Path,
+) -> None:
+    # 1. Corrupt cooldown payloads fail closed BEFORE connecting to browser
+    corrupt_cases = [
+        b"not json at all",
+        b"{}",
+        b'{"expires_at":"2099-01-01T00:00:00Z","reason":"http_429","extra":"bad"}',
+        b'{"expires_at":"2099-01-01T00:00:00Z","reason":"unknown_reason"}',
+        b'{"expires_at":"not-a-timestamp","reason":"http_429"}',
+        b" " * 2048,
+    ]
+    for idx, bad_bytes in enumerate(corrupt_cases):
+        bad_path = tmp_path / f"corrupt_{idx}" / "cooldown.json"
+        bad_path.parent.mkdir(parents=True)
+        bad_path.write_bytes(bad_bytes)
+        t_unused = MockBrowserTransport({})
+        with _fast_fetcher(t_unused, cooldown_path=bad_path) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_list_pages()
+        assert exc_info.value.code == "cooldown_state_corrupt"
+        assert t_unused.visited_urls == []
+
+    # 2. Symlink cooldown file fails closed BEFORE connecting to browser
+    real_target = tmp_path / "real_cd.json"
+    real_target.write_text('{"expires_at":"2020-01-01T00:00:00Z","reason":"http_429"}\n', encoding="utf-8")
+    sym_cd = tmp_path / "sym_dir" / "cooldown.json"
+    sym_cd.parent.mkdir()
+    sym_cd.symlink_to(real_target)
+    t_sym = MockBrowserTransport({})
+    with _fast_fetcher(t_sym, cooldown_path=sym_cd) as fetcher:
+        with pytest.raises(BrowserFetchError) as sym_exc:
+            fetcher.fetch_list_pages()
+    assert sym_exc.value.code == "cooldown_state_corrupt"
+    assert t_sym.visited_urls == []
+
+    # 3. Local mode is STILL unaffected even when browser cooldown state is corrupt!
+    corrupt_xdg = tmp_path / "corrupt_xdg"
+    (corrupt_xdg / "amazon-orders").mkdir(parents=True)
+    (corrupt_xdg / "amazon-orders" / "cooldown.json").write_text("{corrupt", encoding="utf-8")
+    p_local = subprocess.run(
+        _cli_cmd() + ["list", "--from", str(FIXTURES_DIR / "order_details_digital.html")],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=_clean_env({"XDG_STATE_HOME": str(corrupt_xdg)}),
+        check=False,
+    )
+    assert p_local.returncode == 0
+    assert p_local.stderr == b""
+
+    # 4. Unreadable cooldown file fails closed (skip if running as root)
+    if os.geteuid() != 0:
+        unreadable_cd = tmp_path / "unreadable_dir" / "cooldown.json"
+        unreadable_cd.parent.mkdir()
+        unreadable_cd.write_text('{"expires_at":"2020-01-01T00:00:00Z","reason":"http_429"}\n', encoding="utf-8")
+        unreadable_cd.chmod(0)
+        try:
+            with pytest.raises(BrowserFetchError) as unread_exc:
+                check_cooldown(unreadable_cd)
+            assert unread_exc.value.code == "cooldown_state_unreadable"
+        finally:
+            unreadable_cd.chmod(stat.S_IRUSR | stat.S_IWUSR)
+
+        # 5. Unwritable cooldown state directory reports the write failure without leaking paths!
+        ro_dir = tmp_path / "CANARY_RO_STATE_DIR_777"
+        ro_dir.mkdir()
+        ro_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
+        try:
+            u_hist = "https://www.amazon.com/your-orders/orders"
+            t_429 = MockBrowserTransport(
+                {u_hist: FetchedPage(url=u_hist, html="<html>429</html>", observed_at=OBS_T1, http_status=429)}
+            )
+            with _fast_fetcher(t_429, cooldown_path=ro_dir / "cooldown.json") as fetcher:
+                with pytest.raises(BrowserFetchError) as unwritable_exc:
+                    fetcher.fetch_list_pages()
+            assert unwritable_exc.value.code == "http_429"
+            assert "failed to write cooldown state file" in unwritable_exc.value.message
+            assert "CANARY_RO_STATE_DIR_777" not in unwritable_exc.value.message
+        finally:
+            ro_dir.chmod(stat.S_IRWXU)
+
+
+def test_ordinary_signin_and_off_marketplace_do_not_start_cooldown(tmp_path: Path) -> None:
+    u_hist = "https://www.amazon.com/your-orders/orders"
+    cd_path = tmp_path / "no_cooldown.json"
+
+    for bad_page, expected_code in (
+        (
+            FetchedPage(
+                url="https://www.amazon.com/ap/signin",
+                html="<html><head><title>Amazon Sign-In</title></head><body>Sign in</body></html>",
+                observed_at=OBS_T1,
+                http_status=200,
+            ),
+            "auth_required",
+        ),
+        (
+            FetchedPage(
+                url="https://evil.example/your-orders/orders",
+                html="<html><body>Spoofed</body></html>",
+                observed_at=OBS_T1,
+                http_status=429,
+            ),
+            "off_marketplace_redirect",
+        ),
+    ):
+        t = MockBrowserTransport({u_hist: bad_page})
+        with _fast_fetcher(t, cooldown_path=cd_path) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_list_pages()
+        assert exc_info.value.code == expected_code
+        assert not cd_path.exists()

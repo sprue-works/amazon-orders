@@ -4,7 +4,7 @@ Stateless, retailer-neutral order history snapshot producer and public `v1` JSON
 
 ## Stateless CLI (`amazon-orders`)
 
-Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/) (zero Node/npm dependencies, zero local database or persistent state).
+Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/) (zero Node/npm dependencies, zero local database or order cache; live browser mode stores only a small cooldown marker under the user state directory if Amazon objects).
 
 ### Development Usage (`uv run`)
 
@@ -64,11 +64,12 @@ uv run --frozen amazon-orders list \
   --since 2026-02-01 \
   --before 2026-03-01
 
-# Specify a custom loopback CDP URL, marketplace, or pagination page cap
+# Specify a custom loopback CDP URL, marketplace, shared page budget, or inter-page delay
 uv run --frozen amazon-orders get 111-0000001-0000001 \
   --cdp-url http://127.0.0.1:9222 \
   --marketplace www.amazon.co.uk \
-  --max-pages 100
+  --max-pages 60 \
+  --delay 5
 
 # Or set AMAZON_ORDERS_CDP_URL when --from / --html-dir are omitted
 AMAZON_ORDERS_CDP_URL=http://127.0.0.1:9222 uv run --frozen amazon-orders list \
@@ -76,10 +77,18 @@ AMAZON_ORDERS_CDP_URL=http://127.0.0.1:9222 uv run --frozen amazon-orders list \
   | uv run --frozen amazon-orders-validate --stream - --expect-source amazon
 ```
 
+**Pacing, run limits, and cooldown (browser mode only):**
+- **Fixed sequential pacing (`--delay`):** Pages are loaded strictly one at a time with at least `5` seconds between the end of one page load and the start of the next across every page kind (history, details, invoices, and transactions). In-memory cached pages within a run cost no delay. You can raise the delay with `--delay SECONDS` (up to `3600`), but cannot go below `5` seconds. Timing is fixed (no random jitter, fingerprint modification, or proxy rotation).
+- **Shared page budget (`--max-pages`):** One shared budget covers every page loaded in a run (default `60`, hard ceiling `200`). Reaching the limit exits `1` with empty `stdout` and a diagnostic suggesting a narrower `--since` / `--before` window.
+- **Progress on `stderr`:** Because paced runs can take minutes, browser mode writes page-count-only progress lines (`fetched page N/M`) to `stderr` while keeping `stdout` strictly UTF-8 JSON Lines.
+- **Stop on objection & 24-hour cooldown:** The first HTTP `429`, HTTP `503`, CAPTCHA, or other human-verification page stops the run immediately with no retry and starts a 24-hour cooldown (or until `Retry-After` if later). The cooldown is checked before connecting to the browser, has no bypass flag, and reports when it ends. Ordinary sign-in/MFA redirects fail closed with exit `1` but do **not** start a cooldown. Cooldown state stores only the UTC expiry timestamp and reason code in an owner-only (`0600`) file at `$XDG_STATE_HOME/amazon-orders/cooldown.json` (default `~/.local/state/amazon-orders/cooldown.json`), written atomically; a corrupt or unreadable file fails closed.
+- **Local mode unaffected:** `--from` and `--html-dir` never apply pacing delays, page budgets, progress lines, or cooldown checks.
+- **Older history & terms note:** For older or bulk order history, prefer saved HTML pages (`--from` / `--html-dir`) or Amazon's own data export (*Request Your Data*) rather than large live browser crawls. Slower fetching is intended to keep load light and stop promptly when Amazon objects; it does not by itself make automated access permitted under Amazon's terms of use.
+
 **Security & fail-closed guarantees:**
 - **Loopback-only CDP:** `--cdp-url` / `AMAZON_ORDERS_CDP_URL` accept only loopback HTTP endpoints (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), bypass `HTTP_PROXY`/`ALL_PROXY`, reject redirects, and verify resolved IPs are loopback.
-- **No credential or cookie handling:** Sign-in and MFA stay strictly inside your local browser; `amazon-orders` never prompts for passwords/MFA codes, never calls `Network.getCookies`, and never writes raw HTML to disk.
-- **Ephemeral tabs & fail-closed gates:** Each page fetch opens a temporary background tab, extracts rendered DOM HTML, and closes the tab in a `finally` block (including best-effort reconnect if the WebSocket dropped, failing closed if the browser refuses tab cleanup). Sign-in redirects, MFA prompts, CAPTCHA/anti-bot challenges, off-marketplace redirects, pagination caps/cycles, and unexpected page views immediately fail closed with exit code `1` and a redacted `stderr` message (never attempting to bypass or solve CAPTCHAs).
+- **No credential or cookie handling:** Sign-in and MFA stay strictly inside your local browser; `amazon-orders` never prompts for passwords/MFA codes, never calls `Network.getCookies`, never reads request headers or cookies, and never writes raw HTML to disk.
+- **Ephemeral tabs & fail-closed gates:** Each page fetch opens a temporary background tab, captures only the top-level document's HTTP status and `Retry-After` alongside rendered DOM HTML, and closes the tab in a `finally` block (including best-effort reconnect if the WebSocket dropped, failing closed if the browser refuses tab cleanup). HTTP `429`/`503`, CAPTCHA/human-verification challenges, sign-in/MFA prompts, off-marketplace redirects, pagination caps/cycles, and unexpected page views immediately fail closed with exit code `1` and a redacted `stderr` message (never attempting to bypass or solve CAPTCHAs).
 
 ### Installed Tool Usage (`uv tool install`) & Unix Pipeline Validation
 
