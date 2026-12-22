@@ -59,6 +59,16 @@ _COVERAGE_RANK: dict[str, int] = {
     "complete": 2,
 }
 
+
+def _is_unsupported(view: ParsedOrderView) -> bool:
+    return any(key == "unsupported_layout" for key, _ in view.extensions_amazon)
+
+
+def _view_rank(view: ParsedOrderView) -> int:
+    """Rank a view for merging. An unsupported page ranks last, so it only fills what no other page has."""
+    return 0 if _is_unsupported(view) else _VIEW_PRECEDENCE.get(view.view, 0)
+
+
 _UTC_TS_RE = re.compile(
     r"\A(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z\Z",
     re.ASCII,
@@ -188,7 +198,7 @@ def _section_rank(
     entry: CoverageEntry | None,
 ) -> tuple[int, int, tuple[int, int, int, int, int, int, Decimal, str], tuple[int, int, int, int, int, int, str]]:
     cov_rank = _COVERAGE_RANK[entry.state] if entry is not None else 0
-    view_rank = _VIEW_PRECEDENCE.get(view.view, 0)
+    view_rank = _view_rank(view)
     ts_key = _parse_utc_sort_key(
         entry.observed_at if entry is not None and entry.observed_at else view.observed_at
     )
@@ -436,7 +446,7 @@ def _merge_planned_tenders(
         views_with_tenders,
         key=lambda v: (
             _parse_utc_sort_key(v.observed_at),
-            _VIEW_PRECEDENCE.get(v.view, 0),
+            _view_rank(v),
             _order_view_tiebreak_key(v),
         ),
         reverse=True,
@@ -567,7 +577,7 @@ def _merge_order_views(
     ordered_views = sorted(
         views,
         key=lambda v: (
-            _VIEW_PRECEDENCE.get(v.view, 0),
+            _view_rank(v),
             _parse_utc_sort_key(v.observed_at),
             _order_view_tiebreak_key(v),
         ),
@@ -575,7 +585,8 @@ def _merge_order_views(
     )
     primary = ordered_views[0]
 
-    lines_winner = _pick_best_view_for_section(ordered_views, "lines")
+    # An item table nobody could read (`()`) must not hide lines another view has.
+    lines_winner = _pick_best_view_for_section([v for v in ordered_views if v.lines] or ordered_views, "lines")
     dg_winner = _pick_best_view_for_section(ordered_views, "delivery_groups")
     adj_winner = _pick_best_view_for_section(ordered_views, "adjustments")
     if adj_winner.coverage.adjustments is not None and adj_winner.coverage.adjustments.state == "partial":
@@ -625,6 +636,19 @@ def _merge_order_views(
             selected_lines,
             ordered_views,
             base_view=lines_winner,
+        )
+
+    # A Fresh page checks its lines against its own item count and subtotal, and flags weights. When that
+    # fails, another view that merely lists items cannot make the lines complete.
+    fresh_states = {
+        v.coverage.lines.state for v in ordered_views if v.view == "grocery_order_details" and v.lines is not None
+    }
+    if lines_cov.state == "complete" and fresh_states == {"partial"}:
+        lines_cov = CoverageEntry(
+            state="partial",
+            scope=lines_cov.scope,
+            view=lines_cov.view,
+            observed_at=lines_cov.observed_at,
         )
 
     line_ids = {ln.id for ln in selected_lines} if selected_lines is not None else set()
@@ -736,7 +760,7 @@ def _merge_order_views(
         ordered_views,
         key=lambda v: (
             _parse_utc_sort_key(v.observed_at),
-            _VIEW_PRECEDENCE.get(v.view, 0),
+            _view_rank(v),
             _order_view_tiebreak_key(v),
         ),
         reverse=True,
@@ -750,7 +774,7 @@ def _merge_order_views(
     for v in reversed(ordered_views):
         for k, val in v.extensions_amazon:
             ext_amazon[k] = val
-    if selected_lines is not None and ext_amazon.get("unsupported_layout") == "grocery":
+    if selected_lines is not None and not _is_unsupported(lines_winner) and lines_winner.view != "order_history":
         ext_amazon.pop("unsupported_layout", None)
 
     ts_candidates = [v.observed_at for v in ordered_views]

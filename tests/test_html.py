@@ -937,8 +937,7 @@ def test_fresh_reordered_columns_are_not_read_by_position() -> None:
     headers = soup.select("[role='columnheader']")
     headers[1].string, headers[3].string = "Total", "Quantity"
     order = _fresh_order(soup)
-    assert [ln.title for ln in order.lines or ()][0] == "Organic Oat Milk, 64 fl oz"
-    assert all(ln.quantity is None and ln.extended_price is None for ln in order.lines or ())
+    assert order.lines == ()
     assert order.coverage.lines.state == "partial"
 
 
@@ -983,6 +982,247 @@ def test_fresh_partial_lines_win_over_order_history_titles() -> None:
     data = records[0].data
     assert isinstance(data, OrderData)
     assert [ln.quantity for ln in data.lines or ()] == [4, 2, 1, 2]
+
+
+def _fragment(html: str) -> BeautifulSoup:
+    return BeautifulSoup(html, "html.parser")
+
+
+def _set(el: Tag, html: str) -> None:
+    el.clear()
+    el.append(_fragment(html))
+
+
+def _fresh_invoice() -> str:
+    """Return a printable invoice for the Fresh order whose own line coverage is complete."""
+    items = "".join(
+        f'<div class="order-item"><a href="/dp/B000FRS00{i}">Item {i}</a><span class="qty">{q}</span></div>'
+        for i, q in enumerate((4, 2, 1, 2), 1)
+    )
+    return (
+        '<html lang="en-us"><body><div id="printable-invoice">'
+        f'<span class="order-id">111-0000007-0000007</span>{items}</div></body></html>'
+    )
+
+
+def test_hidden_fresh_fragment_never_exposes_its_siblings() -> None:
+    hidden = """<div hidden><div id="item-list-page"><div class="ufpo-item-list-table"></div></div>
+    <span class="order-id">111-0000088-0000088</span></div>"""
+    regular = (FIXTURES_DIR / "order_details_standard.html").read_text(encoding="utf-8")
+    page = parse_page(PageDocument(html=regular.replace("<h1>", hidden + "<h1>", 1), observed_at=OBS_T1))
+    assert page.orders[0].order_id == "111-0000001-0000001"
+
+    soup = _fresh_soup()
+    holder = soup.find(id="order-summary").parent
+    holder["style"] = "display:none"
+    holder.append(_fragment('<div id="ufpo-order-status-secondary">Cancelled</div>'))
+    assert _fresh_order(soup) == _fresh_order(_fresh_soup())
+
+
+@pytest.mark.parametrize("decoy", ["carousel_in_table", "alert_in_table", "summary_in_alert", "alert_in_summary"])
+def test_fresh_decoys_inside_or_around_sections_supply_nothing(decoy: str) -> None:
+    soup = _fresh_soup()
+    rows = "<div role='row'>" + str(soup.find(id="synthetic-row-2")) + "</div>"
+    rows = rows.replace("B000FRS002", "B000BUY009").replace("Sourdough Bread Loaf", "Decoy")
+    table = soup.select_one(".ufpo-item-list-table")
+    if decoy == "carousel_in_table":
+        table.append(_fragment(f'<div id="ufpo-repeat-items-widget">{rows}</div>'))
+    elif decoy == "alert_in_table":
+        table.append(_fragment(f'<div class="a-box a-alert">{rows}</div><div role="table">{rows}</div>'))
+    elif decoy == "summary_in_alert":
+        soup.body.append(
+            _fragment(
+                """<div class="a-alert aok-hidden"><div id="order-summary"><span>Order #: 111-0000066-0000066</span>
+                <dl class="ufpo-order-summary-list"><dt>Delivery Fee:</dt><dd>$6.00</dd></dl></div></div>"""
+            )
+        )
+    else:
+        soup.find(id="order-summary").insert(
+            0,
+            _fragment(
+                """<div class="a-alert"><span class="order-id">Order #: 111-0000066-0000066</span>
+                <span>Ordered March 1, 2026 1:00AM</span></div>"""
+            ),
+        )
+    assert _fresh_order(soup) == _fresh_order(_fresh_soup())
+
+
+def test_fresh_status_in_a_decoy_or_with_conflicts_is_not_used() -> None:
+    cancelled = '<h4 id="ufpo-order-status-secondary">Cancelled</h4>'
+    soup = _fresh_soup()
+    soup.body.insert(0, _fragment(f'<div class="a-box a-alert">{cancelled}</div>'))
+    assert _fresh_order(soup) == _fresh_order(_fresh_soup())
+
+    soup = _fresh_soup()
+    soup.body.append(_fragment(cancelled))
+    assert _fresh_order(soup).status == "unknown"
+
+
+def test_fresh_order_id_comes_only_from_the_summary() -> None:
+    soup = _fresh_soup()
+    soup.find(id="order-summary")["id"] = "summary-new"
+    soup.find(id="ufpo-repeat-items-widget").append(_fragment('<span class="order-id">111-0000066-0000066</span>'))
+    with pytest.raises(HtmlParseError) as exc_info:
+        parse_pages([PageDocument(html=str(soup), observed_at=OBS_T1)])
+    assert exc_info.value.code == "missing_order_id"
+
+
+def test_fresh_duplicate_summary_is_read_once_and_conflicting_ones_never() -> None:
+    soup = _fresh_soup()
+    clone = _fragment(str(soup.find(id="order-summary")))
+    soup.find(id="ufpo-od-readonly-widget-container").append(clone)
+    assert _fresh_order(soup) == _fresh_order(_fresh_soup())
+
+    _fresh_summary_value(soup, "Driver tip:").string = "$9.00"
+    with pytest.raises(HtmlParseError):
+        parse_pages([PageDocument(html=str(soup), observed_at=OBS_T1)])
+
+
+def test_fresh_amount_split_across_elements_keeps_its_cents() -> None:
+    soup = _fresh_soup()
+    _set(_fresh_row_cells(soup)[4], "<span>$</span><span>12</span><span>.</span><span>00</span>")
+    _set(_fresh_summary_value(soup, "Grand Total:"), "<span>$</span> <span>37</span><span>.</span><span>73</span>")
+    assert _fresh_order(soup) == _fresh_order(_fresh_soup())
+
+
+@pytest.mark.parametrize(
+    "markup",
+    ["$12<sup>00</sup>", "Refunded $12.00", "$12.00/lb", "$12.00 $12.00", "<s>$12.00</s>", "$12.00 <b>50</b>"],
+)
+def test_fresh_line_total_must_be_one_whole_amount(markup: str) -> None:
+    soup = _fresh_soup()
+    _set(_fresh_row_cells(soup)[4], markup)
+    order = _fresh_order(soup)
+    assert (order.lines or ())[0].extended_price is None
+    assert order.coverage.lines.state == "partial"
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        '<span style="text-decoration: line-through">$9.95</span>',
+        '<span style="text-decoration:line-through">$9.95</span> Waived',
+        "<del>$9.95</del> FREE on orders over $35.00",
+    ],
+)
+def test_fresh_unclear_fee_is_not_emitted(markup: str) -> None:
+    soup = _fresh_soup()
+    _set(_fresh_summary_value(soup, "Delivery Fee:"), markup)
+    order = _fresh_order(soup)
+    assert [t for t, _ in _amounts(order)] == ["tax", "tip"]
+    assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "partial"
+
+
+@pytest.mark.parametrize("invoice", [False, True])
+@pytest.mark.parametrize("strike", ['class="a-text-strike"', 'style="text-decoration: line-through"'])
+def test_struck_amounts_are_ignored_on_regular_pages(invoice: bool, strike: str) -> None:
+    rows = [("Item(s) Subtotal", "$10.00"), ("Delivery Fee", f"<span {strike}>$9.95</span> $0.00"), ("Grand Total", "$10.00")]
+    order = parse_pages([_summary_page(rows, invoice=invoice)])[0].data
+    assert isinstance(order, OrderData)
+    assert _amounts(order) == [("shipping", Decimal("0.00"))]
+    assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "complete"
+
+
+def test_fresh_linked_image_does_not_hide_the_title() -> None:
+    soup = _fresh_soup()
+    _fresh_row_cells(soup)[0].find("img").wrap(soup.new_tag("a", href="/gp/product/B000OTHER1"))
+    assert _fresh_order(soup) == _fresh_order(_fresh_soup())
+
+
+@pytest.mark.parametrize("problem", ["blank_title", "two_products", "missing_cell", "hidden_weight"])
+def test_fresh_incomplete_row_makes_lines_partial(problem: str) -> None:
+    soup = _fresh_soup()
+    cells = _fresh_row_cells(soup)
+    if problem == "blank_title":
+        cells[1].find("span").string = ""
+    elif problem == "two_products":
+        cells[1].insert(0, _fragment('Substituted for <a href="/gp/product/B000OLD001">Original Milk</a>'))
+    elif problem == "missing_cell":
+        cells[2].decompose()
+    else:
+        _set(cells[3], '<span class="aok-hidden">2.1 lb</span>')
+    order = _fresh_order(soup)
+    assert order.coverage.lines.state == "partial"
+    assert "Original Milk" not in {ln.title for ln in order.lines or ()}
+    assert len(order.lines or ()) == (3 if problem == "missing_cell" else 4)
+
+
+def test_fresh_table_without_readable_rows_is_partial_and_keeps_history_lines() -> None:
+    soup = _fresh_soup()
+    for row in soup.select("[id^='synthetic-row-']"):
+        row.decompose()
+    order = _fresh_order(soup)
+    assert order.lines == () and order.coverage.lines.state == "partial"
+
+    history = """<html><body><div class="order-history"><div class="order-card">
+    <span class="order-id">111-0000007-0000007</span><span class="order-total">$37.73</span>
+    <a href="/dp/B000FRS001">Organic Oat Milk, 64 fl oz</a></div></div></body></html>"""
+    records = parse_pages([PageDocument(html=h, observed_at=OBS_T1) for h in (history, str(soup))])
+    data = records[0].data
+    assert isinstance(data, OrderData)
+    assert [ln.title for ln in data.lines or ()] == ["Organic Oat Milk, 64 fl oz"]
+
+
+@pytest.mark.parametrize("label", ["Gift Card Amount:", "Rewards Points:"])
+def test_fresh_deduction_is_emitted_as_a_planned_tender(label: str) -> None:
+    soup = _fresh_soup()
+    grand = _fresh_summary_value(soup, "Grand Total:")
+    grand.string = "$27.73"
+    grand.find_previous_sibling("dt").insert_before(_fragment(f"<dt>{label}</dt><dd>-$10.00</dd>"))
+    order = _fresh_order(soup)
+    assert [t.amount.amount for t in order.planned_tenders or () if t.amount] == [Decimal("10.00")]
+    assert order.coverage.planned_tenders.state == "complete"
+    final = (order.totals or ())[-1]
+    assert final.basis == "remaining_due"
+    assert final.applied_tender_ids == tuple(t.id for t in order.planned_tenders or ())
+    assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "complete"
+
+
+@pytest.mark.parametrize("reason", ["weight", "count", None])
+def test_invoice_never_upgrades_partial_fresh_lines(reason: str | None) -> None:
+    soup = _fresh_soup()
+    if reason == "weight":
+        _fresh_row_cells(soup)[3].string = "1.5 lb"
+    elif reason == "count":
+        soup.find(id="ufpo-item-details-total-ordered-quantity").string = "(10)"
+    docs = [PageDocument(html=h, observed_at=OBS_T1) for h in (str(soup), _fresh_invoice())]
+    for ordering in (docs, docs[::-1]):
+        records = parse_pages(ordering)
+        _assert_contract_valid(records)
+        data = records[0].data
+        assert isinstance(data, OrderData)
+        assert data.coverage.lines.state == ("partial" if reason else "complete")
+
+
+@pytest.mark.parametrize("root", ['class="wfm-order"', 'class="ufg-order"', 'data-component="grocery-order"'])
+def test_known_grocery_containers_stay_unsupported(root: str) -> None:
+    page = PageDocument(
+        html=f"""<html lang="en-us"><head><title>Order Details</title></head><body><main {root}>
+        <h1>Order Details</h1><span class="order-id">111-0000017-0000017</span>
+        <div class="order-item"><a href="/dp/B000WFM001">Bananas 2.1 lb</a><span class="item-price">$1.24</span></div>
+        </main></body></html>""",
+        observed_at=OBS_T1,
+    )
+    record = parse_pages([page])[0]
+    assert isinstance(record.data, OrderData) and record.data.lines is None
+    assert record.extensions is not None and record.extensions["amazon"]["unsupported_layout"] == "grocery"
+
+
+def test_unsupported_grocery_page_never_overrides_history() -> None:
+    unsupported = """<html lang="en-us"><head><title>Whole Foods Order Details</title></head><body>
+    <div>Order #: 111-0000007-0000007</div><div>Order placed: March 1, 2026</div></body></html>"""
+    history = """<html><body><div class="order-history"><div class="order-card">
+    <span>Order placed February 15, 2026</span><span class="order-id">111-0000007-0000007</span>
+    <span class="order-total">CA$37.73</span><a href="/dp/B000FRS001">Oat Milk</a></div></div></body></html>"""
+    docs = [PageDocument(html=unsupported, observed_at=OBS_T2), PageDocument(html=history, observed_at=OBS_T1)]
+    record = parse_pages(docs)[0]
+    assert isinstance(record.data, OrderData)
+    assert (record.data.currency, record.data.placed) == ("CAD", _dt.date(2026, 2, 15))
+    assert [ln.title for ln in record.data.lines or ()] == ["Oat Milk"]
+    assert record.extensions is not None and record.extensions["amazon"]["unsupported_layout"] == "grocery"
+
+    with_invoice = parse_pages([*docs, PageDocument(html=_fresh_invoice(), observed_at=OBS_T1)])[0]
+    assert with_invoice.extensions is None
 
 
 def test_unrecognized_grocery_layout_stays_explicitly_unsupported() -> None:

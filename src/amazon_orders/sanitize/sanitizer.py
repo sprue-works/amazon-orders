@@ -1232,6 +1232,10 @@ def _match_typed_value(value: str, context: SanitizationContext) -> str | None:
     return None
 
 
+def _norm_text(text: str) -> str:
+    return re.sub(r"[\s\u00a0]+", " ", text).strip()
+
+
 def _is_ordered_at_line(norm: str) -> bool:
     """Return True for a whole "Ordered <real calendar date> <h:mm AM/PM>" text node."""
     m = _ORDERED_AT_RE.fullmatch(norm)
@@ -1241,32 +1245,44 @@ def _is_ordered_at_line(norm: str) -> bool:
 def _is_fresh_count_node(node: NavigableString, norm: str) -> bool:
     """Return True for a small plain integer that is an Amazon Fresh item count or table quantity.
 
-    A bare integer could be a house or apartment number, so its position decides: the item count element,
-    or the only text of the cell left of the Weight column in a table headed Quantity, Weight.
+    A bare integer could be a house or apartment number, so its position decides. It must be the entire
+    text of the item count element, or of the quantity cell in a structurally complete item row.
     """
     parent = node.parent
     if not isinstance(parent, Tag):
         return False
     if parent.get("id") == _FRESH_ITEM_COUNT_ID:
-        return _FRESH_ITEM_COUNT_RE.fullmatch(norm) is not None
+        return _FRESH_ITEM_COUNT_RE.fullmatch(norm) is not None and _norm_text(parent.get_text()) == norm
     if not _FRESH_QUANTITY_RE.fullmatch(norm):
         return False
 
     cell = parent if parent.get("role") == "gridcell" else parent.find_parent(attrs={"role": "gridcell"})
-    if cell is None or cell.get_text().strip() != norm:
+    row = cell.find_parent(attrs={"role": "row"}) if cell is not None else None
+    table = row.find_parent(class_="ufpo-item-list-table") if row is not None else None
+    if cell is None or row is None or table is None or table.find_parent(id="item-list-page") is None:
         return False
-    row = cell.find_parent(attrs={"role": "row"})
-    table = cell.find_parent(class_="ufpo-item-list-table")
-    if row is None or table is None or table.find_parent(id="item-list-page") is None:
-        return False
+    # Image, title, quantity, weight, total
     cells = row.find_all(attrs={"role": "gridcell"})
-    weight_idx = next(
-        (i for i, c in enumerate(cells) if "ufpo-item-weight-column" in (c.get("class") or [])), None
-    )
-    if not weight_idx or cells[weight_idx - 1] is not cell:
+    if (
+        len(cells) != 5
+        or cells[2] is not cell
+        or _norm_text(cell.get_text()) != norm
+        or "ufpo-item-image-column" not in (cells[0].get("class") or [])
+        or "ufpo-item-weight-column" not in (cells[3].get("class") or [])
+    ):
         return False
+    for ancestor in row.parents:
+        if ancestor is table:
+            break
+        classes = " ".join(ancestor.get("class") or [])
+        if ancestor.get("role") in {"row", "table", "grid", "alert", "dialog"} or re.search(
+            r"a-(?:carousel|alert)", classes
+        ):
+            return False
+        if ancestor.get("id") == "ufpo-repeat-items-widget":
+            return False
     headings = [
-        h.get_text().strip().rstrip(":").casefold() for h in table.find_all(attrs={"role": "columnheader"})
+        _norm_text(h.get_text()).rstrip(":").casefold() for h in table.find_all(attrs={"role": "columnheader"})
     ]
     return headings[-3:] == ["quantity", "weight", "total"]
 
@@ -1766,9 +1782,13 @@ def _sanitize_prepared_soup(
             node, (Doctype, Comment, CData, ProcessingInstruction, Declaration)
         ):
             original_str = str(node)
-            if _is_fresh_count_node(node, re.sub(r"[\s\u00a0]+", " ", original_str).strip()):
-                continue
-            sanitized_str = _sanitize_text_node(original_str, ctx)
+            norm = _norm_text(original_str)
+            if _is_fresh_count_node(node, norm):
+                leading_ws = " " if original_str[0].isspace() else ""
+                trailing_ws = " " if original_str[-1].isspace() else ""
+                sanitized_str = f"{leading_ws}{norm}{trailing_ws}"
+            else:
+                sanitized_str = _sanitize_text_node(original_str, ctx)
             if sanitized_str != original_str:
                 node.replace_with(NavigableString(sanitized_str))
 
