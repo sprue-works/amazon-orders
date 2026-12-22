@@ -3425,3 +3425,260 @@ def test_progress_tolerates_closed_stderr(monkeypatch: pytest.MonkeyPatch) -> No
     closed.close()
     monkeypatch.setattr(sys, "stderr", closed)
     _write_stderr_progress(2, 60)
+
+
+
+# ---------------------------------------------------------------------------
+# 10. Issue #27 Round 2 Review Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_r2_verification_form_inside_order_details_stops_before_transactions(tmp_path: Path) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    details_with_form = _fixture_html("order_details_digital.html").replace(
+        "</main>",
+        "<form><p>Verify that you are human</p><button>Continue</button></form></main>",
+    )
+    transport = MockBrowserTransport(
+        {U_DIG: FetchedPage(url=U_DIG, html=details_with_form, observed_at=OBS_T1)}
+    )
+    with _fast_fetcher(transport, cooldown_path=cd_path) as fetcher:
+        with pytest.raises(BrowserFetchError) as exc_info:
+            fetcher.fetch_order_pages("D01-0000005-0000004")
+    assert exc_info.value.code == "captcha_detected"
+    assert transport.visited_urls == [U_DIG]
+    assert json.loads(cd_path.read_text(encoding="utf-8"))["reason"] == "captcha_detected"
+
+
+def test_r2_explicit_captcha_url_survives_load_timeout_with_retry_after(tmp_path: Path) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    cap_url = "https://www.amazon.com/errors/validateCaptcha"
+    with FakeLoopbackCdpServer(
+        {U_DIG: (cap_url, "<html><body>Captcha</body></html>")},
+        page_responses={U_DIG: (200, RETRY_48H)},
+        no_load_event_urls={U_DIG},
+    ) as server:
+        with _fast_fetcher(
+            cdp_url=server.cdp_url,
+            cooldown_path=cd_path,
+            navigation_timeout_seconds=0.15,
+        ) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_order_pages("D01-0000005-0000004")
+        assert server.closed_targets == server.created_targets
+    assert exc_info.value.code == "captcha_detected"
+    assert json.loads(cd_path.read_text(encoding="utf-8")) == {
+        "expires_at": EXPIRY_48H,
+        "reason": "captcha_detected",
+    }
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<html><head><title>Amazon.com</title></head><body><h1>Human verification</h1><p>Are you a robot?</p><button>Continue</button></body></html>",
+        "<html><body><h1>Robot Check</h1><button>Continue</button></body></html>",
+        "<html><body><main id='orderDetails'><h1>Order Details</h1><span>Order # 111-0000001-0000001</span><form><h2>Human Verification</h2><button>Continue</button></form></main></body></html>",
+    ],
+)
+def test_r2_standalone_human_verification_heading_triggers_cooldown(tmp_path: Path, html: str) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    transport = MockBrowserTransport({U_HIST: FetchedPage(url=U_HIST, html=html, observed_at=OBS_T1)})
+    with _fast_fetcher(transport, cooldown_path=cd_path) as fetcher:
+        with pytest.raises(BrowserFetchError) as exc_info:
+            fetcher.fetch_list_pages()
+    assert exc_info.value.code == "captcha_detected"
+    assert json.loads(cd_path.read_text(encoding="utf-8"))["reason"] == "captcha_detected"
+
+
+def test_r2_product_titles_across_all_parser_layouts_never_start_cooldown(tmp_path: Path) -> None:
+    title = "Funny T-Shirt: Verify You Are Human"
+    details = _fixture_html("order_details_standard.html")
+    cd_path = tmp_path / "cooldown.json"
+
+    # Guard-level checks across every parser-accepted layout & product-quoting dialog/form.
+    pages = [
+        f"<html><body><table class='invoice-summary'><tr><td>Order # 111-0000001-0000001</td><td>{title}</td></tr></table></body></html>",
+        f"<html><body><div data-component='printable-invoice'><span>Order # 111-0000001-0000001</span><p>{title}</p></div></body></html>",
+        f"<html><body><div data-component='order-details'><span>Order # 111-0000001-0000001</span><p>{title}</p></div></body></html>",
+        f"<html><body><div class='digital-order-details' data-order-id='D01-0000005-0000004'><span class='item-title'>{title} (eBook)</span></div></body></html>",
+        f"<html><head><title>Amazon.com</title></head><body><h1>Final Details for Order #111-0000001-0000001</h1><div>{title}</div></body></html>",
+        details.replace(
+            "</main>",
+            f'<div role="dialog"><span class="item-title">{title}</span><button>Close</button></div></main>',
+        ),
+        details.replace(
+            "</main>",
+            f'<div role="dialog"><a href="/dp/B000FIX01A">{title}</a><button>Close</button></div></main>',
+        ),
+        f"<html><body><form action='/cart'>{details.replace('Ceramic Mug', title)}</form></body></html>",
+    ]
+    for html in pages:
+        assert title in html
+        check_fetched_page(FetchedPage(url=U_HIST, html=html, observed_at=OBS_T1), marketplace="www.amazon.com")
+
+    # End-to-end check: heading-only invoice with no #printable-invoice container loads cleanly.
+    u_det = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
+    u_inv = "https://www.amazon.com/gp/css/summary/print.html?orderID=111-0000001-0000001"
+    u_tx = "https://www.amazon.com/cpe/yourpayments/transactions"
+    det_with_inv = details.replace("Ceramic Mug", title).replace(
+        "</main>",
+        '<a href="/gp/css/summary/print.html?orderID=111-0000001-0000001">Print invoice</a></main>',
+    )
+    heading_only_invoice = (
+        _fixture_html("printable_invoice_standard.html")
+        .replace('id="printable-invoice" class="printable-invoice"', "")
+        .replace("Printable Order Summary", "Final Details for Order #111-0000001-0000001")
+        .replace("Ceramic Mug", title)
+    )
+    transport = MockBrowserTransport(
+        {
+            u_det: FetchedPage(url=u_det, html=det_with_inv, observed_at=OBS_T1),
+            u_inv: FetchedPage(url=u_inv, html=heading_only_invoice, observed_at=OBS_T1),
+            u_tx: FetchedPage(url=u_tx, html=_fixture_html("related_transactions_multi_group.html"), observed_at=OBS_T1),
+        }
+    )
+    with _fast_fetcher(transport, cooldown_path=cd_path) as fetcher:
+        docs = fetcher.fetch_order_pages("111-0000001-0000001")
+    assert len(docs) == 3
+    assert not cd_path.exists()
+
+
+def test_r2_cooldown_lock_fallback_when_flock_unsupported_and_no_unlocked_unlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno as _errno
+
+    from amazon_orders.fetch import cooldown as cooldown_mod
+
+    def _enotsup(_fd: int, _op: int) -> None:
+        raise OSError(_errno.ENOTSUP, "Operation not supported")
+
+    monkeypatch.setattr(cooldown_mod.fcntl, "flock", _enotsup)
+    monkeypatch.setattr(cooldown_mod, "_LOCK_TIMEOUT_SECONDS", 0.0)
+
+    cd_path = tmp_path / "state" / "cooldown.json"
+    cd_path.parent.mkdir()
+
+    # 1. Fallback atomic lockfile serializes writes when flock raises ENOTSUP, leaving no lockfile behind.
+    assert write_cooldown("http_429", cooldown_path=cd_path, wall_clock=lambda: WALL_T0, retry_after="864000") == (
+        "2026-03-25T12:00:00Z",
+        True,
+    )
+    assert [p.name for p in cd_path.parent.iterdir()] == ["cooldown.json"]
+
+    # 2. When the fallback lockfile is held, a concurrent writer fails cleanly instead of racing unlocked.
+    with cooldown_mod._state_lock(cd_path.parent):
+        assert write_cooldown("http_429", cooldown_path=cd_path, wall_clock=lambda: WALL_T0) == (
+            "2026-03-16T12:00:00Z",
+            False,
+        )
+    assert json.loads(cd_path.read_text(encoding="utf-8"))["expires_at"] == "2026-03-25T12:00:00Z"
+
+    # 3. Expired cooldown is NOT unlinked when lock acquisition fails (never unlinks unlocked).
+    cd_path.write_text('{"expires_at":"2020-01-01T00:00:00Z","reason":"http_429"}\n', encoding="utf-8")
+    with cooldown_mod._state_lock(cd_path.parent):
+        check_cooldown(cd_path, wall_clock=lambda: WALL_T0)
+    assert cd_path.is_file()
+
+
+def test_r2_extra_info_only_status_code_on_main_request_triggers_cooldown() -> None:
+    from amazon_orders.fetch.cdp import _MainDocumentHttpTracker
+
+    tracker = _MainDocumentHttpTracker(session_id="S", main_frame_id="F1")
+    # Subframe request + extra-info 503 must be ignored.
+    tracker.observe(
+        {
+            "method": "Network.requestWillBeSent",
+            "sessionId": "S",
+            "params": {"requestId": "iframe-req", "frameId": "IFRAME", "type": "Document", "request": {"url": U_HIST}},
+        }
+    )
+    tracker.observe(
+        {
+            "method": "Network.responseReceivedExtraInfo",
+            "sessionId": "S",
+            "params": {"requestId": "iframe-req", "statusCode": 503, "headers": RETRY_48H},
+        }
+    )
+    assert tracker.objection is None
+
+    # Main-frame request + extra-info-only 503 latches objection and Retry-After.
+    tracker.observe(
+        {
+            "method": "Network.requestWillBeSent",
+            "sessionId": "S",
+            "params": {"requestId": "main-req", "frameId": "F1", "type": "Document", "request": {"url": U_HIST}},
+        }
+    )
+    tracker.observe(
+        {
+            "method": "Network.responseReceivedExtraInfo",
+            "sessionId": "S",
+            "params": {"requestId": "main-req", "statusCode": 503, "headers": RETRY_48H},
+        }
+    )
+    assert tracker.objection is not None
+    assert (tracker.objection.code, tracker.objection.retry_after) == ("http_503", "172800")
+
+
+def test_r2_oversized_page_structural_captcha_beyond_prefix_triggers_cooldown(tmp_path: Path) -> None:
+    padded_captcha = (
+        "<html><head><style>"
+        + ("a{color:red;}" * 30)
+        + '</style></head><body><form action="/errors/validateCaptcha">'
+        + '<input id="captchacharacters" name="field-keywords"></form></body></html>'
+    )
+    assert len(padded_captcha) > 200
+
+    cd_mock = tmp_path / "cd_mock.json"
+    t = MockBrowserTransport({U_HIST: FetchedPage(url=U_HIST, html=padded_captcha, observed_at=OBS_T1)})
+    with _fast_fetcher(t, max_html_bytes=200, cooldown_path=cd_mock) as fetcher:
+        with pytest.raises(BrowserFetchError) as mock_exc:
+            fetcher.fetch_list_pages()
+    assert mock_exc.value.code == "captcha_detected"
+    assert json.loads(cd_mock.read_text(encoding="utf-8"))["reason"] == "captcha_detected"
+
+    cd_cdp = tmp_path / "cd_cdp.json"
+    with FakeLoopbackCdpServer({U_HIST: (U_HIST, padded_captcha)}) as server:
+        with _fast_fetcher(cdp_url=server.cdp_url, max_html_bytes=200, cooldown_path=cd_cdp) as fetcher:
+            with pytest.raises(BrowserFetchError) as cdp_exc:
+                fetcher.fetch_list_pages()
+    assert cdp_exc.value.code == "captcha_detected"
+    assert json.loads(cd_cdp.read_text(encoding="utf-8"))["reason"] == "captcha_detected"
+
+
+def test_r2_stalled_captcha_page_without_load_event_triggers_cooldown(tmp_path: Path) -> None:
+    cd_cap = tmp_path / "cd_cap.json"
+    captcha_html = "<html><head><title>Robot Check</title></head><body><p>Enter the characters you see</p></body></html>"
+    with FakeLoopbackCdpServer(
+        {U_HIST: (U_HIST, captcha_html)},
+        no_load_event_urls={U_HIST},
+    ) as srv_cap:
+        with _fast_fetcher(
+            cdp_url=srv_cap.cdp_url,
+            cooldown_path=cd_cap,
+            navigation_timeout_seconds=0.15,
+        ) as fetcher:
+            with pytest.raises(BrowserFetchError) as cap_exc:
+                fetcher.fetch_list_pages()
+        assert srv_cap.closed_targets == srv_cap.created_targets
+    assert cap_exc.value.code == "captcha_detected"
+    assert json.loads(cd_cap.read_text(encoding="utf-8"))["reason"] == "captcha_detected"
+
+    # A stalled ordinary page still raises browser_timeout with no cooldown.
+    cd_ok = tmp_path / "cd_ok.json"
+    with FakeLoopbackCdpServer(
+        {U_HIST: (U_HIST, _history_html())},
+        no_load_event_urls={U_HIST},
+    ) as srv_ok:
+        with _fast_fetcher(
+            cdp_url=srv_ok.cdp_url,
+            cooldown_path=cd_ok,
+            navigation_timeout_seconds=0.15,
+        ) as fetcher:
+            with pytest.raises(BrowserFetchError) as to_exc:
+                fetcher.fetch_list_pages()
+        assert srv_ok.closed_targets == srv_ok.created_targets
+    assert to_exc.value.code == "browser_timeout"
+    assert not cd_ok.exists()

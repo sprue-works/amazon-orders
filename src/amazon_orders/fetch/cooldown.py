@@ -282,17 +282,45 @@ def _read_cooldown(path: Path) -> tuple[_dt.datetime, str] | None:
 
 
 @contextmanager
-def _state_lock(parent: Path) -> Iterator[None]:
-    """Serialize cooldown changes across processes with an exclusive lock on the state directory.
+def _lockfile_lock(parent: Path) -> Iterator[None]:
+    """Portable cross-process fallback lock using an atomic `O_CREAT | O_EXCL` lockfile."""
+    lock_path = parent / ".cooldown.lock"
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+    while True:
+        try:
+            lock_fd = os.open(lock_path, open_flags, 0o600)
+            os.close(lock_fd)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Cooldown state is locked by another process") from None
+            time.sleep(_LOCK_POLL_SECONDS)
+    try:
+        yield
+    finally:
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
 
-    Raises `TimeoutError` if another process keeps holding it. Locking the directory itself leaves
-    no extra file behind; a filesystem without directory locks falls back to unlocked updates,
-    because recording a cooldown matters more than serializing it.
+
+@contextmanager
+def _state_lock(parent: Path) -> Iterator[None]:
+    """Serialize cooldown changes across processes with an exclusive lock.
+
+    Uses `flock` on the state directory when supported (leaving no extra file behind). If the
+    filesystem does not support directory `flock`, falls back to an atomic `O_CREAT | O_EXCL`
+    lockfile so concurrent writes and expired-file removals still serialize. Never proceeds
+    unlocked: if serialization cannot be obtained, raises `OSError` / `TimeoutError`.
     """
     if fcntl is None:  # pragma: no cover - non-POSIX platforms
-        yield
+        with _lockfile_lock(parent):
+            yield
         return
+
     fd = os.open(parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    flock_unsupported = False
     try:
         deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
         while True:
@@ -303,11 +331,24 @@ def _state_lock(parent: Path) -> Iterator[None]:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Cooldown state is locked by another process") from None
                 time.sleep(_LOCK_POLL_SECONDS)
-            except OSError:
-                break
-        yield
+            except OSError as exc:
+                if exc.errno in {
+                    errno.ENOTSUP,
+                    errno.EOPNOTSUPP,
+                    errno.ENOSYS,
+                    errno.EINVAL,
+                }:
+                    flock_unsupported = True
+                    break
+                raise
+        if not flock_unsupported:
+            yield
     finally:
-        os.close(fd)  # also releases the lock
+        os.close(fd)  # also releases any held flock
+
+    if flock_unsupported:
+        with _lockfile_lock(parent):
+            yield
 
 
 def _raise_if_active(state: tuple[_dt.datetime, str] | None, *, now_utc: _dt.datetime) -> None:
