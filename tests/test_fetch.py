@@ -1040,6 +1040,39 @@ def test_fresh_order_redirect_from_regular_details_url_over_fake_cdp() -> None:
     assert exc_info.value.code == "order_mismatch"
 
 
+def test_fresh_details_page_with_hidden_alerts_does_not_start_a_cooldown(tmp_path: Path) -> None:
+    regular = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000007-0000007"
+    tx_url = "https://www.amazon.com/cpe/yourpayments/transactions"
+    cooldown_path = tmp_path / "cooldown.json"
+
+    def _fetch(html: str) -> list[Any]:
+        routes: dict[str, FetchedPage | Exception] = {
+            regular: FetchedPage(url=FRESH_URL, html=html, observed_at=OBS_T1, http_status=200),
+            tx_url: FetchedPage(
+                url=tx_url, html=_fixture_html("related_transactions_multi_group.html"), observed_at=OBS_T1
+            ),
+        }
+        with _fast_fetcher(MockBrowserTransport(routes), cooldown_path=cooldown_path) as fetcher:
+            return list(get_order_snapshots(fetcher, "111-0000007-0000007"))
+
+    fresh_html = _fixture_html("grocery_order_fresh.html")
+    assert "a-alert aok-hidden" in fresh_html and "a-alert-error aok-hidden" in fresh_html
+    assert _fetch(fresh_html)[0].data.coverage.lines.state == "complete"
+    # Hidden alerts and product names may even use the words of a challenge.
+    worded = fresh_html.replace("Sourdough Bread Loaf", "Are You a Robot? Lunch Box").replace(
+        "Your order was cancelled.", "Verify you are human."
+    )
+    assert worded.count("Verify you are human.") == 1
+    assert _fetch(worded)[0].data.coverage.lines.state == "complete"
+    assert not cooldown_path.exists()
+
+    # The same alert shown on the page is a real objection.
+    with pytest.raises(BrowserFetchError) as exc_info:
+        _fetch(worded.replace('a-alert aok-hidden">Verify', 'a-alert">Verify'))
+    assert exc_info.value.code == "captcha_detected"
+    assert cooldown_path.exists()
+
+
 def test_fresh_order_link_counts_as_a_transaction_order_link() -> None:
     from amazon_orders.fetch.cdp import _needs_hydration_wait
 
