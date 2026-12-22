@@ -126,8 +126,11 @@ _PRODUCT_TEXT_SELECTOR = (
     ".item-title, .product-title, .yohtmlc-product-title, [data-component='item-title'], "
     ".a-carousel-container, .a-carousel"
 )
+_DIALOG_CHALLENGE_SELECTOR = (
+    "dialog[open], [role='dialog'], [role='alertdialog'], .a-modal-scroller"
+)
 _INTERACTIVE_CHALLENGE_SELECTOR = (
-    "[role='dialog'], [role='alertdialog'], .a-modal-scroller, .auth-workflow, form"
+    f"{_DIALOG_CHALLENGE_SELECTOR}, .auth-workflow, form"
 )
 _ORDER_PAGE_TITLE_TOKENS: tuple[str, ...] = (
     "amazon fresh",
@@ -344,11 +347,16 @@ def _has_human_check_prompt(soup: BeautifulSoup) -> bool:
     # A challenge dialog or verification form can be rendered inside an order container
     # (or on a title-recognized order page). Exclude product titles, item rows, and nested
     # order containers inside it so product-quoting dialogs or outer forms never false-positive.
+    # Open dialogs outside individual order items are checked even without buttons/inputs
+    # (e.g. automatic verification interstitials); dialogs inside an item row keep the control check.
     inner_excluded = product_text | item_rows | order_cards | order_content
+    dialog_ids = {id(tag) for tag in soup.select(_DIALOG_CHALLENGE_SELECTOR)}
     for container in soup.select(_INTERACTIVE_CHALLENGE_SELECTOR):
         if id(container) in inner_excluded:
             continue
-        if container.find(["input", "button", "iframe"]) is None:
+        is_dialog = id(container) in dialog_ids
+        inside_item_row = any(id(anc) in item_rows for anc in container.parents)
+        if (not is_dialog or inside_item_row) and container.find(["input", "button", "iframe"]) is None:
             continue
         if _has_human_check_text(
             _text_without(container, inner_excluded)

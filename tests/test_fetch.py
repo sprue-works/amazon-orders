@@ -3527,10 +3527,15 @@ def test_r2_product_titles_across_all_parser_layouts_never_start_cooldown(tmp_pa
     )
     heading_only_invoice = (
         _fixture_html("printable_invoice_standard.html")
-        .replace('id="printable-invoice" class="printable-invoice"', "")
+        .replace('class="printable-invoice"', "")
+        .replace('id="printable-invoice"', "")
         .replace("Printable Order Summary", "Final Details for Order #111-0000001-0000001")
         .replace("Ceramic Mug", title)
     )
+    from bs4 import BeautifulSoup
+    from amazon_orders.fetch.guards import _KNOWN_ORDER_PAGE_SELECTOR
+
+    assert BeautifulSoup(heading_only_invoice, "html.parser").select_one(_KNOWN_ORDER_PAGE_SELECTOR) is None
     transport = MockBrowserTransport(
         {
             u_det: FetchedPage(url=u_det, html=det_with_inv, observed_at=OBS_T1),
@@ -3682,3 +3687,165 @@ def test_r2_stalled_captcha_page_without_load_event_triggers_cooldown(tmp_path: 
         assert srv_ok.closed_targets == srv_ok.created_targets
     assert to_exc.value.code == "browser_timeout"
     assert not cd_ok.exists()
+
+
+
+# ---------------------------------------------------------------------------
+# 11. Issue #27 Round 3 Final Fix Regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("early_status", [200, 302])
+def test_r3_extra_info_non_objection_does_not_mask_late_503(
+    tmp_path: Path, early_status: int
+) -> None:
+    cd_path = tmp_path / f"cooldown_{early_status}.json"
+    noise = [
+        {
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-target-1",
+                "frameId": "F1",
+                "type": "Document",
+                "request": {"url": U_DIG},
+            },
+        },
+        {
+            "method": "Network.responseReceivedExtraInfo",
+            "params": {
+                "requestId": "req-target-1",
+                "statusCode": early_status,
+                "headers": {},
+            },
+        },
+    ]
+    with FakeLoopbackCdpServer(
+        {U_DIG: (U_DIG, "")},
+        nav_error_urls={U_DIG},
+        nav_error_text="net::ERR_HTTP_RESPONSE_CODE_FAILURE",
+        page_responses={U_DIG: (503, RETRY_48H)},
+        network_noise=noise,
+    ) as server:
+        with _fast_fetcher(cdp_url=server.cdp_url, cooldown_path=cd_path) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_order_pages("D01-0000005-0000004")
+        assert server.closed_targets == server.created_targets
+    assert exc_info.value.code == "http_503"
+    assert json.loads(cd_path.read_text(encoding="utf-8")) == {
+        "expires_at": EXPIRY_48H,
+        "reason": "http_503",
+    }
+
+
+@pytest.mark.parametrize(
+    ("final_url", "html"),
+    [
+        pytest.param(
+            "https://www.amazon.com/errors/validateCaptcha",
+            "<html><body>Captcha</body></html>",
+            id="captcha-url",
+        ),
+        pytest.param(
+            U_DIG,
+            "<html><head><title>Robot Check</title></head><body><p>Enter the characters you see</p></body></html>",
+            id="captcha-dom",
+        ),
+    ],
+)
+def test_r3_early_200_extra_info_retry_after_survives_captcha_response(
+    tmp_path: Path, final_url: str, html: str
+) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    noise = [
+        {
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-target-1",
+                "frameId": "F1",
+                "type": "Document",
+                "request": {"url": U_DIG},
+            },
+        },
+        {
+            "method": "Network.responseReceivedExtraInfo",
+            "params": {
+                "requestId": "req-target-1",
+                "statusCode": 200,
+                "headers": RETRY_48H,
+            },
+        },
+    ]
+    with FakeLoopbackCdpServer(
+        {U_DIG: (final_url, html)},
+        page_responses={U_DIG: (200, {})},
+        network_noise=noise,
+    ) as server:
+        with _fast_fetcher(cdp_url=server.cdp_url, cooldown_path=cd_path) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_order_pages("D01-0000005-0000004")
+        assert server.closed_targets == server.created_targets
+    assert exc_info.value.code == "captcha_detected"
+    assert json.loads(cd_path.read_text(encoding="utf-8")) == {
+        "expires_at": EXPIRY_48H,
+        "reason": "captcha_detected",
+    }
+
+
+@pytest.mark.parametrize(
+    "dialog_markup",
+    [
+        pytest.param(
+            "<dialog open><h2>Human verification</h2><p>Verify that you are human</p><button>Continue</button></dialog>",
+            id="native-open-dialog",
+        ),
+        pytest.param(
+            '<div role="dialog"><p>Verifying you are human. This may take a few seconds.</p></div>',
+            id="controlless-role-dialog",
+        ),
+        pytest.param(
+            "<dialog open><p>Verifying you are human. Please wait.</p></dialog>",
+            id="controlless-native-open-dialog",
+        ),
+    ],
+)
+def test_r3_native_open_and_controlless_verification_dialogs_inside_order_details(
+    tmp_path: Path, dialog_markup: str
+) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    details_with_dialog = _fixture_html("order_details_digital.html").replace(
+        "</main>",
+        f"{dialog_markup}</main>",
+    )
+    transport = MockBrowserTransport(
+        {U_DIG: FetchedPage(url=U_DIG, html=details_with_dialog, observed_at=OBS_T1)}
+    )
+    with _fast_fetcher(transport, cooldown_path=cd_path) as fetcher:
+        with pytest.raises(BrowserFetchError) as exc_info:
+            fetcher.fetch_order_pages("D01-0000005-0000004")
+    assert exc_info.value.code == "captcha_detected"
+    assert transport.visited_urls == [U_DIG]
+    assert json.loads(cd_path.read_text(encoding="utf-8"))["reason"] == "captcha_detected"
+
+
+def test_r3_ordinary_closed_and_item_row_dialogs_do_not_start_cooldown() -> None:
+    base = _fixture_html("order_details_digital.html")
+    harmless_pages = [
+        base.replace(
+            "</main>",
+            "<dialog open><h2>Order help</h2><p>Need help with your digital order?</p><button>Close</button></dialog></main>",
+        ),
+        base.replace(
+            "</main>",
+            '<div role="dialog"><p>Loading order summary...</p></div></main>',
+        ),
+        base.replace(
+            "</main>",
+            "<dialog><h2>Human verification</h2><p>Verify that you are human</p><button>Continue</button></dialog></main>",
+        ),
+        base.replace(
+            "</main>",
+            '<div class="order-item"><div role="dialog"><p>Funny T-Shirt: Verify You Are Human</p></div></div></main>',
+        ),
+    ]
+    for html in harmless_pages:
+        check_fetched_page(FetchedPage(url=U_DIG, html=html, observed_at=OBS_T1), marketplace="www.amazon.com")

@@ -1111,8 +1111,9 @@ class _MainDocumentHttpTracker:
         if len(self._known_main_request_ids) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
             self._known_main_request_ids.add(req_id)
         buffered_status = self._extra_status_by_req.pop(req_id, None)
-        buffered_retry = self._extra_retry_after_by_req.pop(req_id, None)
-        if buffered_status is not None:
+        if http_objection(buffered_status, None) is not None:
+            buffered_retry = self._extra_retry_after_by_req.pop(req_id, None)
+            assert buffered_status is not None
             self._record_main_response(
                 status=buffered_status,
                 incoming_objection=http_objection(buffered_status, buffered_retry),
@@ -1198,10 +1199,11 @@ class _MainDocumentHttpTracker:
                     )
             return
         if req_id in self._known_main_request_ids:
-            if status is not None:
+            if http_objection(status, None) is not None:
                 merged_retry = later_retry_after(
                     retry_after, self._extra_retry_after_by_req.pop(req_id, None)
                 )
+                assert status is not None
                 self._record_main_response(
                     status=status,
                     incoming_objection=http_objection(status, merged_retry),
@@ -1217,7 +1219,11 @@ class _MainDocumentHttpTracker:
             self._extra_retry_after_by_req[req_id] = later_retry_after(
                 self._extra_retry_after_by_req.get(req_id), retry_after
             ) or retry_after
-        if status is not None and len(self._extra_status_by_req) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
+        if (
+            http_objection(status, None) is not None
+            and status is not None
+            and len(self._extra_status_by_req) < _MAX_EXTRA_RETRY_AFTER_ENTRIES
+        ):
             self._extra_status_by_req[req_id] = status
 
 
