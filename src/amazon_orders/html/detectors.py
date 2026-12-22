@@ -154,6 +154,17 @@ def _is_hidden_element(tag: Tag) -> bool:
     return False
 
 
+def _is_only_shown_price(tag: Tag) -> bool:
+    """Return True for the price a page displays when its `.a-offscreen` copy is missing or blank.
+
+    Amazon marks the displayed price `aria-hidden`, which hides it from screen readers only.
+    """
+    price = tag.parent
+    if not tag.has_attr("aria-hidden") or price is None or "a-price" not in (price.get("class") or []):
+        return False
+    return not any(re.search(r"\d", el.get_text()) for el in price.select(".a-offscreen"))
+
+
 def _direct_private_heading_label(tag: Tag) -> str | None:
     direct = tag.find(["h2", "h3", "h4", "h5", "strong", "b", "dt", "th", "span", "label"], recursive=False)
     if direct is not None:
@@ -272,6 +283,8 @@ def strip_private_and_active_nodes(soup: BeautifulSoup) -> BeautifulSoup:
             if input_type in {"hidden", "password"}:
                 tag.decompose()
                 continue
+        if _is_only_shown_price(tag):
+            del tag["aria-hidden"]
         if _is_hidden_element(tag):
             tag.decompose()
             continue
