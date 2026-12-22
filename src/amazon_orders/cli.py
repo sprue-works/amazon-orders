@@ -179,9 +179,13 @@ def _warn_partial_adjustments(records: Sequence[SnapshotRecord]) -> None:
 
 def _write_stderr_progress(loaded: int, limit: int) -> None:
     """Emit page-count-only progress on stderr during paced browser runs."""
+    if sys.stderr is None:  # started with stderr closed (`2>&-`)
+        return
     try:
         sys.stderr.write(f"fetched page {loaded}/{limit}\n")
         sys.stderr.flush()
+    except ValueError:  # stream object already closed
+        return
     except OSError:
         _redirect_to_devnull(sys.stderr)
 
@@ -555,7 +559,7 @@ def get_command(
             name="--max-pages",
             help=(
                 f"Shared maximum total pages loaded in a browser run across history, details, "
-                f"invoices, and transactions (default {DEFAULT_MAX_PAGES}, max {MAX_PAGES_CEILING})."
+                f"invoices, and transactions; needing more fails (default {DEFAULT_MAX_PAGES}, max {MAX_PAGES_CEILING})."
             ),
         ),
     ] = None,
@@ -659,7 +663,7 @@ def list_command(
             name="--max-pages",
             help=(
                 f"Shared maximum total pages loaded in a browser run across history, details, "
-                f"invoices, and transactions (default {DEFAULT_MAX_PAGES}, max {MAX_PAGES_CEILING})."
+                f"invoices, and transactions; needing more fails (default {DEFAULT_MAX_PAGES}, max {MAX_PAGES_CEILING})."
             ),
         ),
     ] = None,

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as _dt
 from email.utils import parsedate_to_datetime
+from contextlib import contextmanager
 import errno
 import json
 import os
@@ -16,15 +17,23 @@ from pathlib import Path
 import re
 import secrets
 import stat
-from typing import Callable
+import time
+from typing import Any, Callable, Iterator
 
 from amazon_orders.contract.validator import _is_valid_rfc3339_utc_datetime
 
 from .errors import BrowserFetchError
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms have no flock
+    fcntl = None  # type: ignore[assignment]
+
 DEFAULT_COOLDOWN_HOURS = 24
 DEFAULT_COOLDOWN_SECONDS = DEFAULT_COOLDOWN_HOURS * 3600
-_MAX_RETRY_AFTER_SECONDS = 365 * 86_400  # 1 year upper clamp to prevent datetime overflow
+_MAX_RETRY_AFTER_SECONDS = 365 * 86_400  # 1 year cap on both `Retry-After` forms
+_LOCK_TIMEOUT_SECONDS = 10.0
+_LOCK_POLL_SECONDS = 0.02
 _MAX_COOLDOWN_FILE_BYTES = 1024
 _STATE_DIR_NAME = "amazon-orders"
 _COOLDOWN_FILENAME = "cooldown.json"
@@ -40,12 +49,15 @@ OBJECTION_ERROR_CODES: frozenset[str] = frozenset(
 
 
 def utc_now() -> _dt.datetime:
-    """Return the current UTC timestamp truncated to whole seconds."""
-    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0)
+    """Return the current UTC timestamp."""
+    return _dt.datetime.now(_dt.timezone.utc)
 
 
 def _format_utc_rfc3339(dt: _dt.datetime) -> str:
     utc_dt = _normalize_utc_datetime(dt)
+    if utc_dt.microsecond:
+        # Round up so a serialized timestamp never understates when the cooldown ends.
+        utc_dt = utc_dt.replace(microsecond=0) + _dt.timedelta(seconds=1)
     return utc_dt.isoformat().replace("+00:00", "Z")
 
 
@@ -55,11 +67,7 @@ def _normalize_utc_datetime(dt: _dt.datetime) -> _dt.datetime:
             "invalid_config",
             "wall_clock must return a timezone-aware datetime.",
         ) from None
-    utc_dt = dt.astimezone(_dt.timezone.utc)
-    if utc_dt.microsecond:
-        # Round up sub-second expiries so formatted timestamps never understate cooldown end.
-        utc_dt = utc_dt.replace(microsecond=0) + _dt.timedelta(seconds=1)
-    return utc_dt
+    return dt.astimezone(_dt.timezone.utc)
 
 
 def resolve_default_cooldown_path() -> Path:
@@ -85,6 +93,7 @@ def parse_retry_after(
 ) -> _dt.datetime | None:
     """Parse an RFC 9110 `Retry-After` header (delta-seconds or HTTP-date) into UTC datetime.
 
+    Both forms are capped at one year from `now`.
     Returns `None` if `retry_after` is missing or malformed. Never echoes raw header text.
     """
     if retry_after is None or not isinstance(retry_after, str):
@@ -96,13 +105,10 @@ def parse_retry_after(
         return None
 
     now_utc = _normalize_utc_datetime(now)
+    latest = now_utc + _dt.timedelta(seconds=_MAX_RETRY_AFTER_SECONDS)
 
     if _ASCII_NONNEG_INT_RE.fullmatch(val):
-        seconds = min(int(val), _MAX_RETRY_AFTER_SECONDS)
-        try:
-            return now_utc + _dt.timedelta(seconds=seconds)
-        except OverflowError:
-            return None
+        return now_utc + _dt.timedelta(seconds=min(int(val), _MAX_RETRY_AFTER_SECONDS))
 
     try:
         parsed = parsedate_to_datetime(val)
@@ -118,7 +124,19 @@ def parse_retry_after(
             parsed = parsed.astimezone(_dt.timezone.utc)
         except OverflowError:
             return None
-    return parsed.replace(microsecond=0)
+    return min(parsed, latest)
+
+
+def later_retry_after(first: str | None, second: str | None) -> str | None:
+    """Return whichever raw `Retry-After` value ends later, ignoring missing or malformed ones."""
+    now = utc_now()
+    first_dt = parse_retry_after(first, now=now)
+    second_dt = parse_retry_after(second, now=now)
+    if second_dt is None:
+        return first
+    if first_dt is None or second_dt > first_dt:
+        return second
+    return first
 
 
 def compute_cooldown_expiry(
@@ -135,11 +153,18 @@ def compute_cooldown_expiry(
     return default_expiry
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate key")
+    return out
+
+
 def _parse_cooldown_payload(raw_bytes: bytes) -> tuple[_dt.datetime, str]:
     try:
         text = raw_bytes.decode("utf-8", errors="strict")
-        payload = json.loads(text)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    except (ValueError, RecursionError):
         raise BrowserFetchError(
             "cooldown_state_corrupt",
             "Browser cooldown state file is corrupt; inspect or remove it only after confirming the cooldown period has ended.",
@@ -177,24 +202,14 @@ def _parse_cooldown_payload(raw_bytes: bytes) -> tuple[_dt.datetime, str]:
     return expires_dt, reason
 
 
-def check_cooldown(
-    cooldown_path: Path | None = None,
-    *,
-    wall_clock: Callable[[], _dt.datetime] = utc_now,
-) -> None:
-    """Fail closed if a browser cooldown is active or if the state file is corrupt/unreadable.
-
-    Must be called before any connection to the browser.
-    """
-    path = resolve_default_cooldown_path() if cooldown_path is None else cooldown_path
-    now_utc = _normalize_utc_datetime(wall_clock())
-
+def _read_cooldown(path: Path) -> tuple[_dt.datetime, str] | None:
+    """Read `(expires_at, reason)`, or `None` if no state exists. Raises if corrupt/unreadable."""
     # Reject a symlinked app state directory before opening the file.
     parent = path.parent
     try:
         parent_st = os.lstat(parent)
     except FileNotFoundError:
-        return
+        return None
     except OSError:
         raise BrowserFetchError(
             "cooldown_state_unreadable",
@@ -207,11 +222,12 @@ def check_cooldown(
             "Browser cooldown state directory is invalid or a symlink; fix the user state directory before retrying.",
         ) from None
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    # O_NONBLOCK: opening a FIFO must not hang before the regular-file check below.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
-        return
+        return None
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise BrowserFetchError(
@@ -262,18 +278,72 @@ def check_cooldown(
         except OSError:
             pass
 
-    expires_dt, reason = _parse_cooldown_payload(raw_bytes)
+    return _parse_cooldown_payload(raw_bytes)
+
+
+@contextmanager
+def _state_lock(parent: Path) -> Iterator[None]:
+    """Serialize cooldown changes across processes with an exclusive lock on the state directory.
+
+    Raises `TimeoutError` if another process keeps holding it. Locking the directory itself leaves
+    no extra file behind; a filesystem without directory locks falls back to unlocked updates,
+    because recording a cooldown matters more than serializing it.
+    """
+    if fcntl is None:  # pragma: no cover - non-POSIX platforms
+        yield
+        return
+    fd = os.open(parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Cooldown state is locked by another process") from None
+                time.sleep(_LOCK_POLL_SECONDS)
+            except OSError:
+                break
+        yield
+    finally:
+        os.close(fd)  # also releases the lock
+
+
+def _raise_if_active(state: tuple[_dt.datetime, str] | None, *, now_utc: _dt.datetime) -> None:
+    if state is None:
+        return
+    expires_dt, reason = state
     if now_utc < expires_dt:
-        expires_str = _format_utc_rfc3339(expires_dt)
         raise BrowserFetchError(
             "cooldown_active",
-            f"Browser fetching is in cooldown until {expires_str} (reason: {reason}); "
+            f"Browser fetching is in cooldown until {_format_utc_rfc3339(expires_dt)} (reason: {reason}); "
             "retry after the cooldown ends.",
         ) from None
 
-    # Expired cooldown: clean up best-effort without failing if directory is read-only.
+
+def check_cooldown(
+    cooldown_path: Path | None = None,
+    *,
+    wall_clock: Callable[[], _dt.datetime] = utc_now,
+) -> None:
+    """Fail closed if a browser cooldown is active or if the state file is corrupt/unreadable.
+
+    Must be called before any connection to the browser.
+    """
+    path = resolve_default_cooldown_path() if cooldown_path is None else cooldown_path
+    now_utc = _normalize_utc_datetime(wall_clock())
+    state = _read_cooldown(path)
+    _raise_if_active(state, now_utc=now_utc)
+    if state is None:
+        return
+
+    # Expired: remove it best-effort. Re-read under the lock first, because another process may
+    # have replaced the expired state with a new cooldown since the read above.
     try:
-        path.unlink()
+        with _state_lock(path.parent):
+            _raise_if_active(_read_cooldown(path), now_utc=now_utc)
+            path.unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -306,6 +376,7 @@ def write_cooldown(
 ) -> tuple[str, bool]:
     """Atomically persist a cooldown state file with owner-only (`0600`) permissions.
 
+    Only ever extends: an existing later expiry is kept, and reported as the one in effect.
     Returns `(expires_at_rfc3339, written_ok)`. Never raises on filesystem write failure so the
     caller can report both the objection stop and the inability to persist cooldown state.
     """
@@ -324,6 +395,20 @@ def write_cooldown(
     except BrowserFetchError:
         return expires_str, False
 
+    try:
+        _ensure_state_parent_dir(path.parent, enforce_owner_mode=(cooldown_path is None))
+        with _state_lock(path.parent):
+            existing = _read_cooldown(path)
+            if existing is not None and existing[0] >= expires_dt:
+                return _format_utc_rfc3339(existing[0]), True
+            return expires_str, _replace_cooldown_file(path, expires_str=expires_str, reason=reason)
+    except (BrowserFetchError, OSError):
+        # Corrupt or unreadable state is left alone: it already blocks every later run.
+        return expires_str, False
+
+
+def _replace_cooldown_file(path: Path, *, expires_str: str, reason: str) -> bool:
+    """Atomically replace the state file; the caller holds the state lock."""
     payload_bytes = (
         json.dumps(
             {"expires_at": expires_str, "reason": reason},
@@ -336,18 +421,6 @@ def write_cooldown(
     tmp_path: Path | None = None
     fd: int = -1
     try:
-        _ensure_state_parent_dir(path.parent, enforce_owner_mode=(cooldown_path is None))
-
-        # Refuse to overwrite a symlink or directory at the target path.
-        try:
-            existing_st = os.lstat(path)
-        except FileNotFoundError:
-            existing_st = None
-        if existing_st is not None and (
-            stat.S_ISLNK(existing_st.st_mode) or not stat.S_ISREG(existing_st.st_mode)
-        ):
-            return expires_str, False
-
         open_flags = (
             os.O_WRONLY
             | os.O_CREAT
@@ -363,7 +436,7 @@ def write_cooldown(
             except FileExistsError:
                 continue
         if fd < 0 or tmp_path is None:
-            return expires_str, False
+            return False
 
         os.fchmod(fd, 0o600)
         view = memoryview(payload_bytes)
@@ -371,7 +444,7 @@ def write_cooldown(
         while written < len(view):
             n = os.write(fd, view[written:])
             if n <= 0:
-                return expires_str, False
+                return False
             written += n
         os.fsync(fd)
         os.close(fd)
@@ -390,9 +463,9 @@ def write_cooldown(
         except OSError:
             pass
 
-        return expires_str, True
+        return True
     except OSError:
-        return expires_str, False
+        return False
     finally:
         if fd >= 0:
             try:
@@ -412,6 +485,7 @@ __all__ = [
     "OBJECTION_ERROR_CODES",
     "check_cooldown",
     "compute_cooldown_expiry",
+    "later_retry_after",
     "parse_retry_after",
     "resolve_default_cooldown_path",
     "utc_now",

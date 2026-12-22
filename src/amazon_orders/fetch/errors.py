@@ -22,4 +22,15 @@ class BrowserFetchError(PageSourceError):
         super().__init__(code, message, source_label=source_label)
 
 
-__all__ = ["BrowserFetchError"]
+class AmazonObjectionError(BrowserFetchError):
+    """Amazon objected (HTTP 429/503 or a human-verification page); the run must stop and cool down.
+
+    `retry_after` carries only the raw `Retry-After` response header value, if one was seen.
+    """
+
+    def __init__(self, code: str, message: str, *, retry_after: str | None = None) -> None:
+        super().__init__(code, message)
+        self.retry_after = retry_after
+
+
+__all__ = ["AmazonObjectionError", "BrowserFetchError"]
