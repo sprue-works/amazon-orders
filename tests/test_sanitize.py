@@ -955,6 +955,20 @@ def test_integers_nested_in_fresh_quantity_cells_are_masked(problem: str) -> Non
     assert "disallowed_text_node" in [f.code for f in audit_sanitized_html(str(out))]
 
 
+@pytest.mark.parametrize("wrapper", ["row", "gridcell", "dialog", "alertdialog", "alert"])
+def test_integers_in_wrapped_fresh_rows_are_masked(wrapper: str) -> None:
+    def _change(html: str) -> str:
+        soup = BeautifulSoup(html, "html.parser")
+        row = soup.select_one(".ufpo-item-list-table [role='gridcell']").find_parent(attrs={"role": "row"})
+        row.select("[role='gridcell']")[2].string = "742"
+        row.wrap(soup.new_tag("div", attrs={"role": wrapper}))
+        return str(soup)
+
+    assert "742" not in sanitize_html(_change(_fresh_html())).html
+    clean = sanitize_html(_fresh_html()).html
+    assert "disallowed_text_node" in [f.code for f in audit_sanitized_html(_change(clean))]
+
+
 @pytest.mark.parametrize(
     "problem", ["native_table", "alert_cell", "table_in_carousel", "list_in_alert", "list_in_dialog"]
 )

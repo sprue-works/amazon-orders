@@ -1255,17 +1255,26 @@ def _charged_text(el: Tag) -> str:
 _DIRECTION_MARKS_RE = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
+def _has_amount_text_beside(row: Tag, cells: Sequence[Tag]) -> bool:
+    """Return True when a row has charged text outside `cells` with a digit or a currency."""
+    return any(
+        not any(p is cell for p in node.parents for cell in cells)
+        and not _is_strike_price(node.parent)
+        and (
+            re.search(r"[\d$£€¥]", node) is not None
+            or any(code in ISO_4217_CURRENCIES for code in re.findall(r"\b[A-Z]{3}\b", node))
+        )
+        for node in row.find_all(string=True)
+    )
+
+
 def _row_amount_strings(row: Tag, label_el: Tag, value_el: Tag) -> list[str]:
     """Return a summary row's amount strings.
 
-    Text beside the value counts only when it has digits: a second amount, or more of a split one.
+    Text beside the value counts only when it could change it: a second amount, more of a split one, or a
+    currency.
     """
-    beside = [
-        node
-        for node in row.find_all(string=re.compile(r"\d"))
-        if not any(p is label_el or p is value_el for p in node.parents) and not _is_strike_price(node.parent)
-    ]
-    if not beside:
+    if not _has_amount_text_beside(row, (label_el, value_el)):
         return _charged_strings(value_el)
     in_label = {id(node) for node in label_el.find_all(string=True)}
     return [
@@ -1299,7 +1308,7 @@ def _parse_one_amount(parts: Sequence[str], *, allow_note: bool = False) -> tupl
             return None
         # A currency code needs a space ("USD", "10.99"); a split number must not get one.
         apart = text and (
-            (text[-1].isalpha() and (part[0].isdigit() or part[0] in "+-−")) or (text[-1].isdigit() and part[0].isalpha())
+            (text[-1].isalpha() and (part[0].isalnum() or part[0] in "+-−")) or (text[-1].isdigit() and part[0].isalpha())
         )
         text += f" {part}" if apart else part
     text = _norm_space(text)
@@ -3062,6 +3071,7 @@ def _drop_fresh_decoys(root: Tag, *, keep: str | None = None) -> None:
     values either, but `_take_row_notes` must see them.
     """
     kept = {id(p) for el in (root.select(keep) if keep else ()) for p in (el, *el.parents)}
+    kept -= {id(el) for el in root.select(FRESH_DECOY_SELECTOR)}
     for el in root.select(f"{FRESH_DECOY_SELECTOR}, {_FRESH_TABLE_SELECTOR}"):
         if el.decomposed or (keep and el.find_parent(attrs={"role": "row"}) is not None):
             continue
@@ -3263,12 +3273,13 @@ def _fresh_summary_pairs(summary_list: Tag) -> list[tuple[Tag, list[Tag]] | None
             cells = [child] if child.name == "dd" else child.find_all(["dt", "dd"])
             if not cells and not child.get_text(strip=True):
                 continue  # A separator
-            clear = bool(cells) and [c.name for c in cells] == ["dt"] + ["dd"] * (len(cells) - 1)
+            clear = (
+                [c.name for c in cells] == ["dt"] + ["dd"] * (len(cells) - 1)
+                and all(c.find_parent("dl") is summary_list for c in cells)
+                and not _has_amount_text_beside(child, cells)
+            )
             if clear:
                 label_el, values = cells[0], cells[1:]
-                inside = {id(node) for cell in cells for node in cell.find_all(string=True)}
-                # Another number in the row could be a second amount.
-                clear = not any(id(node) not in inside for node in child.find_all(string=re.compile(r"\d")))
         if clear and values and not any(v.find(["dt", "dd"]) is not None for v in values):
             pairs.append((label_el, values))
         else:

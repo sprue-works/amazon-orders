@@ -1288,7 +1288,9 @@ def _is_fresh_count_node(node: NavigableString, norm: str) -> bool:
     for el in (cell, *cell.parents):
         if el is table:
             in_table = False
-        if in_table and (el.name == "table" or el.get("role") not in {None, "presentation", "gridcell", "row"}):
+        if in_table and el is not cell and el is not row and (
+            el.name == "table" or el.get("role") not in {None, "presentation"}
+        ):
             return False
         if (
             el.get("role") in {"alert", "alertdialog", "dialog"}
@@ -1786,6 +1788,11 @@ def _sanitize_prepared_soup(
     run_audit: bool = True,
 ) -> SanitizedDocument:
     """Sanitize a stripped & smoothed BeautifulSoup tree under strict allowlist rules."""
+    # Position decides whether a count is kept, so also check it while every attribute is still there
+    count_nodes = {
+        id(node) for node in soup.find_all(string=True) if _is_fresh_count_node(node, _norm_text(str(node)))
+    }
+
     # 3. Apply strict attribute allowlist on every surviving element
     for tag in soup.find_all(True):
         if not tag.decomposed:
@@ -1798,7 +1805,7 @@ def _sanitize_prepared_soup(
         ):
             original_str = str(node)
             norm = _norm_text(original_str)
-            if _is_fresh_count_node(node, norm):
+            if id(node) in count_nodes and _is_fresh_count_node(node, norm):
                 leading_ws = " " if original_str[0].isspace() else ""
                 trailing_ws = " " if original_str[-1].isspace() else ""
                 sanitized_str = f"{leading_ws}{norm}{trailing_ws}"

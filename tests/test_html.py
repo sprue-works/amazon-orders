@@ -1328,6 +1328,7 @@ def test_split_amounts_keep_their_cents_on_regular_pages(invoice: bool) -> None:
         "$1.00 CAD",
         "$1.00 (CAD)",
         "$1.00 (about C$)",
+        "$1.00 <span>CAD</span> <a>Details</a>",
         "$1.00 Canadian dollars",
         "$1.00 (EUR 0,92)",
         "$1.00 per 2 lb",
@@ -1513,6 +1514,9 @@ def test_fresh_hidden_weight_column_keeps_the_items(weight: str, attrs: dict[str
         ('<span class="summary-value">$0.00</span><span class="summary-value">$9.95</span>', None),
         ('<span class="summary-value">$0</span><span>.</span><span>99</span>', Decimal("0.99")),
         ('<span class="summary-value">$0.99</span><span>Details</span>', Decimal("0.99")),
+        ('<span class="summary-value">$0.99</span><span>USD</span>', Decimal("0.99")),
+        ('<span class="summary-value">$0.99</span><span>CAD</span>', None),
+        ('<span class="summary-value">$0.99</span><span>(about C$)</span>', None),
     ],
 )
 def test_summary_amount_uses_every_value_element_in_its_row(value: str, expected: Decimal | None) -> None:
@@ -1581,7 +1585,8 @@ def test_fresh_summary_reads_plain_sibling_pairs_too() -> None:
 
 
 @pytest.mark.parametrize(
-    "problem", ["no_value", "no_label", "two_labels", "value_first", "value_in_next_row", "nested_list", "other_amount"]
+    "problem", ["no_value", "no_label", "two_labels", "value_first", "value_in_next_row", "nested_list", "other_amount",
+                "value_in_other_list", "other_currency"]
 )
 def test_fresh_summary_row_is_never_matched_to_a_neighbor(problem: str) -> None:
     soup = _fresh_soup()
@@ -1600,6 +1605,10 @@ def test_fresh_summary_row_is_never_matched_to_a_neighbor(problem: str) -> None:
         fee_row.find_next_sibling("div").append(fee_value.extract())
     elif problem == "nested_list":
         _set(fee_value, "<dl><dt>Tax:</dt><dd>$0.00</dd></dl>")
+    elif problem == "value_in_other_list":
+        fee_value.wrap(soup.new_tag("dl"))
+    elif problem == "other_currency":
+        fee_row.append(_fragment("<span>CAD</span>"))
     else:
         fee_row.append(_fragment("<div>$4.00</div>"))
     order = _fresh_order(soup)
@@ -1607,6 +1616,38 @@ def test_fresh_summary_row_is_never_matched_to_a_neighbor(problem: str) -> None:
     assert [t.value.amount for t in order.totals or ()] == [Decimal("31.47"), Decimal("31.47"), Decimal("37.73")]
     assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "partial"
     assert order.coverage.totals is not None and order.coverage.totals.state == "partial"
+
+
+def test_fresh_struck_amount_beside_the_value_is_ignored() -> None:
+    soup = _fresh_soup()
+    fee_value = _fresh_summary_value(soup, "Delivery Fee:")
+    struck = fee_value.select_one(".a-text-strike").extract()
+    fee_value.parent.append(struck)
+    assert _fresh_order(soup) == _fresh_order(_fresh_soup())
+
+
+@pytest.mark.parametrize("region", ["a-carousel", "a-alert"])
+def test_fresh_item_list_in_another_region_supplies_no_lines(region: str) -> None:
+    soup = _fresh_soup()
+    items = soup.select_one("#item-list-page .ufpo-item-list-table")
+    copy = _fragment(f'<div class="{region}">{items}</div>'.replace("Sourdough Bread Loaf", "Decoy"))
+    items.insert_after(copy)
+    assert _fresh_order(soup) == _fresh_order(_fresh_soup())
+
+    items.decompose()
+    order = _fresh_order(soup)
+    assert not order.lines and order.coverage.lines.state != "complete"
+
+
+def test_equally_recent_fresh_pages_keep_every_line() -> None:
+    shorter = _fresh_soup()
+    shorter.find(id="synthetic-row-1").decompose()
+    docs = [PageDocument(html=str(page), observed_at=OBS_T1) for page in (_fresh_soup(), shorter)]
+    merged = [parse_pages(ordering)[0].data for ordering in (docs, docs[::-1])]
+    assert merged[0] == merged[1]
+    assert isinstance(merged[0], OrderData)
+    assert [ln.quantity for ln in merged[0].lines or ()] == [4, 2, 1, 2]
+    assert merged[0].coverage.lines.state == "partial"
 
 
 def test_unrecognized_grocery_layout_stays_explicitly_unsupported() -> None:

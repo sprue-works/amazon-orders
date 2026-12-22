@@ -591,10 +591,13 @@ def _merge_order_views(
     # that merely lists items must not replace those lines or their coverage, only fill gaps in them.
     fresh_views = [v for v in ordered_views if v.view == "grocery_order_details" and v.lines]
     if fresh_views:
-        # Equally recent pages that disagree: keep the more cautious one.
         lines_winner = max(
             fresh_views,
-            key=lambda v: (_parse_utc_sort_key(v.observed_at), -_COVERAGE_RANK[v.coverage.lines.state]),
+            key=lambda v: (
+                _parse_utc_sort_key(v.observed_at),
+                len(v.lines or ()),
+                -_COVERAGE_RANK[v.coverage.lines.state],
+            ),
         )
     dg_winner = _pick_best_view_for_section(ordered_views, "delivery_groups")
     adj_winner = _pick_best_view_for_section(ordered_views, "adjustments")
@@ -648,11 +651,19 @@ def _merge_order_views(
             base_view=lines_winner,
         )
 
-    # Totals can come from another Fresh snapshot: never call lines complete beside a different subtotal.
+    # Never call lines complete beside another snapshot's different subtotal, or when an equally recent
+    # Fresh page was not sure of them.
     if (
         fresh_views
         and lines_cov.state == "complete"
-        and line_totals_contradict(lines_winner.lines or (), totals_winner.totals)
+        and (
+            line_totals_contradict(lines_winner.lines or (), totals_winner.totals)
+            or any(
+                v.coverage.lines.state != "complete"
+                for v in fresh_views
+                if _parse_utc_sort_key(v.observed_at) == _parse_utc_sort_key(lines_winner.observed_at)
+            )
+        )
     ):
         lines_cov = CoverageEntry(
             state="partial",
