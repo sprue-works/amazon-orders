@@ -13,6 +13,7 @@ import sys
 from bs4 import BeautifulSoup, NavigableString
 import pytest
 
+from amazon_orders.html import parse_page
 from amazon_orders.sanitize import (
     CLASS_PLACEHOLDER,
     ID_PLACEHOLDER,
@@ -28,6 +29,7 @@ from amazon_orders.sanitize import (
     sanitize_files,
     sanitize_html,
 )
+from amazon_orders.sources import PageDocument
 
 # ---------------------------------------------------------------------------
 # Purely Synthetic Amazon HTML Fixtures with Planted Privacy Canaries
@@ -801,6 +803,85 @@ def test_selector_token_policy_and_strict_grammar_disqualifiers() -> None:
     assert soup.find("p", id="p7").get_text(strip=True) == "P01-0000001-0000001"
     assert soup.find("a").get("href") == "/dp/B000SYN001"
     assert "0316769487" not in doc.html
+
+
+def _fresh_html() -> str:
+    return (Path(__file__).parent / "fixtures" / "html" / "grocery_order_fresh.html").read_text(encoding="utf-8")
+
+
+def _texts(html: str) -> list[str]:
+    return [" ".join(s.split()) for s in BeautifulSoup(html, "html.parser").stripped_strings]
+
+
+def test_fresh_page_keeps_named_labels_quantities_and_still_parses() -> None:
+    sanitized = sanitize_html(_fresh_html()).html
+    texts = _texts(sanitized)
+    for kept in ("Delivery Fee:", "Driver tip:", "Weight", "Items in your order", "(9)"):
+        assert kept in texts
+    assert "Ordered February 15, 2026 11:44PM" in texts
+    assert "Organic Oat Milk, 64 fl oz" not in texts
+    soup = BeautifulSoup(sanitized, "html.parser")
+    # Carousel badges are not table quantity cells.
+    assert {b.get_text() for b in soup.select(".line-item-quantity-bubble")} == {TEXT_PLACEHOLDER}
+
+    order = parse_page(PageDocument(html=sanitized, observed_at="2026-03-01T00:00:00Z")).orders[0]
+    assert [ln.quantity for ln in order.lines or ()] == [4, 2, 1, 2]
+    assert order.coverage.lines.state == "complete"
+    assert order.placed is not None and order.placed.isoformat() == "2026-02-15"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Ordered February 30, 2026 11:44PM",
+        "Ordered February 15, 2026 25:44PM",
+        "Ordered February 15, 2026 11:44PM by Morgan",
+        "Ordered by Morgan 11:44PM",
+        "Items in your order for Morgan",
+        "Weight 2.1 lb",
+        "Driver tip for Morgan",
+    ],
+)
+def test_fresh_label_grammar_stays_full_node(text: str) -> None:
+    assert _texts(sanitize_html(f"<p>{text}</p>").html) == [TEXT_PLACEHOLDER]
+    assert audit_sanitized_html(f"<p>{text}</p>")
+
+
+def test_plain_integers_are_kept_only_in_fresh_quantity_cells_and_item_count() -> None:
+    def _with(cell: int, value: str) -> BeautifulSoup:
+        soup = BeautifulSoup(_fresh_html(), "html.parser")
+        soup.find(id="synthetic-row-1").select("[role='gridcell']")[cell].string = value
+        return soup
+
+    def _cell(soup: BeautifulSoup, cell: int) -> str:
+        out = BeautifulSoup(sanitize_html(str(soup)).html, "html.parser")
+        return out.select(".ufpo-item-list-table [role='gridcell']")[cell].get_text(strip=True)
+
+    assert _cell(_with(2, "12"), 2) == "12"
+    for value in ("1234", "0", "007", "4 lb", "(4)"):
+        assert _cell(_with(2, value), 2) == TEXT_PLACEHOLDER
+    for cell in (1, 3, 4):
+        assert _cell(_with(cell, "12"), cell) == TEXT_PLACEHOLDER
+
+    # The same cell outside the item list, or under other column headings, is default-deny again.
+    moved = _with(2, "12")
+    moved.find(id="item-list-page")["id"] = "other-list"
+    assert _cell(moved, 2) == TEXT_PLACEHOLDER
+    renamed = _with(2, "12")
+    renamed.select("[role='columnheader']")[1].string = "Apartment"
+    assert _cell(renamed, 2) == TEXT_PLACEHOLDER
+    # A cell with other content around the integer is not a plain quantity.
+    mixed = _with(2, "")
+    mixed.select(".ufpo-item-list-table [role='gridcell']")[2].append(
+        BeautifulSoup("<span>12</span><span>Main St</span>", "html.parser")
+    )
+    assert "12" not in _cell(mixed, 2)
+
+    for bad in ("<p>12</p>", '<span id="other">(9)</span>', '<div role="gridcell">4</div>'):
+        assert [f.code for f in audit_sanitized_html(bad)] == ["disallowed_text_node"]
+    big = '<span id="ufpo-item-details-total-ordered-quantity">(98101)</span>'
+    assert _texts(sanitize_html(big).html) == [TEXT_PLACEHOLDER]
+    assert audit_sanitized_html(big)
 
 
 # ---------------------------------------------------------------------------

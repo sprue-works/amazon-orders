@@ -1,22 +1,135 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en-us">
 <head>
   <meta charset="utf-8">
-  <title>Amazon Fresh Order Details</title>
+  <title>Order Details</title>
 </head>
 <body>
-  <main id="grocery-order" class="fresh-order">
-    <h1>Amazon Fresh Order</h1>
-    <div class="order-header">
-      <span class="order-date">Order Placed: February 15, 2026</span>
-      <span class="order-id">Order # 111-0000007-0000007</span>
-      <span class="order-status">Delivered</span>
-      <span class="order-total">$84.19</span>
+  <div id="ufpo-od-main-section">
+    <h1 id="ufpo-order-status-primary">Your order</h1>
+    <h4 id="ufpo-order-status-secondary">Delivered February 16</h4>
+    <ul class="ufpo-progress-tracker">
+      <li>Ordered</li>
+      <li>Out for delivery</li>
+      <li>Delivered</li>
+    </ul>
+    <div class="a-box a-alert a-alert-error aok-hidden"><h4>Refunded</h4><p>Item(s) Subtotal: $99.99</p></div>
+    <div id="ufpo-od-actionable-widget-container"></div>
+    <div id="ufpo-od-readonly-widget-container"></div>
+  </div>
+  <div id="ufpo-od-item-list-section" class="hide ufpo-item-mod-page-only"></div>
+  <div class="hide">
+    <div id="rate-my-experience"><span>Rate your delivery</span></div>
+    <div id="add-all-to-cart"><span>Add all to Cart</span></div>
+    <div id="line-items">
+      <div class="a-box a-alert aok-hidden" role="alert">Weight 2 lb, now $88.88</div>
+      <div class="a-carousel-container">
+        <div class="a-carousel-card"><a href="/gp/product/B000FRS001"><img alt="" src="about:blank"></a><span class="line-item-quantity-bubble">4</span></div>
+        <div class="a-carousel-card"><a href="/gp/product/B000FRS002"><img alt="" src="about:blank"></a><span class="line-item-quantity-bubble">2</span></div>
+        <div class="a-carousel-card"><a href="/gp/product/B000FRS003"><img alt="" src="about:blank"></a></div>
+        <div class="a-carousel-card"><a href="/gp/product/B000FRS004"><img alt="" src="about:blank"></a><span class="line-item-quantity-bubble">2</span></div>
+      </div>
+      <div id="item-list-page">
+        <h2 class="a-size-large" role="status">Items in your order <span id="ufpo-item-details-total-ordered-quantity">(9)</span></h2>
+        <div id="est-sub-total-hidden-section" class="aok-hidden">Estimated subtotal $77.77</div>
+        <div role="table">
+          <div class="a-row ufpo-item-list-table" role="presentation">
+            <div class="a-row" role="row">
+              <div class="a-column a-span7" role="columnheader"></div>
+              <div class="a-column a-span1" role="columnheader">Quantity</div>
+              <div class="a-column a-span3 ufpo-item-weight-column" role="columnheader">Weight</div>
+              <div class="a-column a-span1 a-span-last" role="columnheader">Total</div>
+            </div>
+            <hr>
+            <div class="a-row a-spacing-small" id="synthetic-row-1" role="row">
+              <div class="a-column a-span1 ufpo-item-image-column" role="gridcell"><img alt="Organic Oat Milk, 64 fl oz" src="about:blank"></div>
+              <div class="a-column a-span11 a-span-last" role="presentation">
+                <div class="a-row" role="presentation">
+                  <div class="a-column a-span6" role="gridcell"><a class="a-link-normal a-text-normal" href="/gp/product/B000FRS001"><span>Organic Oat Milk, 64 fl oz</span></a></div>
+                  <div class="a-column a-span1 a-text-center" role="gridcell">4</div>
+                  <div class="a-column a-span3 a-text-center ufpo-item-weight-column" role="gridcell"><span id="synthetic-weight-1"></span></div>
+                  <div class="a-column a-span2 a-text-left a-span-last" role="gridcell"><span id="synthetic-total-1">$12.00</span></div>
+                </div>
+              </div>
+            </div>
+            <hr>
+            <div class="a-row a-spacing-small" id="synthetic-row-2" role="row">
+              <div class="a-column a-span1 ufpo-item-image-column" role="gridcell"><img alt="Sourdough Bread Loaf" src="about:blank"></div>
+              <div class="a-column a-span11 a-span-last" role="presentation">
+                <div class="a-row" role="presentation">
+                  <div class="a-column a-span6" role="gridcell"><a class="a-link-normal a-text-normal" href="/gp/product/B000FRS002"><span>Sourdough Bread Loaf</span></a></div>
+                  <div class="a-column a-span1 a-text-center" role="gridcell">2</div>
+                  <div class="a-column a-span3 a-text-center ufpo-item-weight-column" role="gridcell"><span id="synthetic-weight-2"></span></div>
+                  <div class="a-column a-span2 a-text-left a-span-last" role="gridcell"><span id="synthetic-total-2">$7.98</span></div>
+                </div>
+              </div>
+            </div>
+            <hr>
+            <div class="a-row a-spacing-small" id="synthetic-row-3" role="row">
+              <div class="a-column a-span1 ufpo-item-image-column" role="gridcell"><img alt="Baby Spinach, 5 oz" src="about:blank"></div>
+              <div class="a-column a-span11 a-span-last" role="presentation">
+                <div class="a-row" role="presentation">
+                  <div class="a-column a-span6" role="gridcell"><a class="a-link-normal a-text-normal" href="/gp/product/B000FRS003"><span>Baby Spinach, 5 oz</span></a></div>
+                  <div class="a-column a-span1 a-text-center" role="gridcell">1</div>
+                  <div class="a-column a-span3 a-text-center ufpo-item-weight-column" role="gridcell"><span id="synthetic-weight-3"></span></div>
+                  <div class="a-column a-span2 a-text-left a-span-last" role="gridcell"><span id="synthetic-total-3">$5.49</span></div>
+                </div>
+              </div>
+            </div>
+            <hr>
+            <div class="a-row a-spacing-small" id="synthetic-row-4" role="row">
+              <div class="a-column a-span1 ufpo-item-image-column" role="gridcell"><img alt="Sparkling Water, 12 pack" src="about:blank"></div>
+              <div class="a-column a-span11 a-span-last" role="presentation">
+                <div class="a-row" role="presentation">
+                  <div class="a-column a-span6" role="gridcell"><a class="a-link-normal a-text-normal" href="/gp/product/B000FRS004"><span>Sparkling Water, 12 pack</span></a></div>
+                  <div class="a-column a-span1 a-text-center" role="gridcell">2</div>
+                  <div class="a-column a-span3 a-text-center ufpo-item-weight-column" role="gridcell"><span id="synthetic-weight-4"></span></div>
+                  <div class="a-column a-span2 a-text-left a-span-last" role="gridcell"><span id="synthetic-total-4">$6.00</span></div>
+                </div>
+              </div>
+            </div>
+            <hr>
+          </div>
+        </div>
+      </div>
     </div>
-    <div class="fresh-weight-adjusted-items">
-      <p>Weighted produce and substitutions are shown in the Fresh receipt drawer.</p>
-      <div class="fresh-bag-item">Organic Bananas ~ 2.1 lb</div>
+    <div id="help-links"><a href="/gp/help">Get help</a></div>
+    <div id="order-summary">
+      <div><h3>Order Summary</h3></div>
+      <div>
+        <span class="a-size-small a-color-tertiary">Order #: 111-0000007-0000007</span>
+        <br>
+        <span class="a-size-small a-color-tertiary">Ordered February 15, 2026 11:44PM</span>
+      </div>
+      <dl class="ufpo-order-summary-list">
+        <dt>Item(s) Subtotal:</dt>
+        <dd>$31.47</dd>
+        <dt>Delivery Fee:</dt>
+        <dd><span class="a-text-strike">$9.95</span> <span>$0.00</span></dd>
+        <dt>Total before tax:</dt>
+        <dd>$31.47</dd>
+        <dt>Estimated tax to be collected:</dt>
+        <dd>$1.26</dd>
+        <dt id="ufpo-tip-label">Driver tip:</dt>
+        <dd id="ufpo-tip-amount">$5.00</dd>
+        <dt>Grand Total:</dt>
+        <dd>$37.73</dd>
+      </dl>
     </div>
-  </main>
+    <div id="phone-number-collection"><span>Get text updates</span></div>
+    <div id="total-savings"><span>You saved $9.95</span></div>
+  </div>
+  <div id="ufpo-repeat-items-widget">
+    <h2>Buy again</h2>
+    <div class="a-carousel-card" role="row">
+      <a href="/gp/product/B000BUY001"><span>Decoy Granola</span></a>
+      <span class="a-price"><span class="a-offscreen">$4.44</span></span>
+    </div>
+    <div class="a-carousel-card" role="row">
+      <a href="/gp/product/B000BUY002"><span>Decoy Coffee Beans</span></a>
+      <span class="a-price"><span class="a-offscreen">$15.55</span></span>
+    </div>
+  </div>
+  <div class="a-box a-alert aok-hidden">Your order was cancelled. Order #: 111-0000099-0000099</div>
 </body>
 </html>

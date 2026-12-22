@@ -522,8 +522,8 @@ def test_cli_list_all_fixtures_dedup_shared_charge_twin_debits_digital_grocery_a
     digital = next(o for o in orders if o["id"] == "D01-0000005-0000004")
     assert digital["data"]["delivery_groups"] == []
     grocery = next(o for o in orders if o["id"] == "111-0000007-0000007")
-    assert grocery["data"]["lines"] is None
-    assert grocery["extensions"]["amazon"]["unsupported_layout"] == "grocery"
+    assert [ln["quantity"] for ln in grocery["data"]["lines"]] == [4, 2, 1, 2]
+    assert "extensions" not in grocery
 
     # Real Unix pipeline: amazon-orders list ... | amazon-orders-validate --stream - --expect-source amazon
     val_proc = subprocess.run(

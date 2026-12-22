@@ -974,6 +974,82 @@ def test_browser_fetcher_get_order_follows_allowlisted_invoice_and_rejects_malic
     assert records[0].data.merchant is not None
 
 
+FRESH_URL = "https://www.amazon.com/uff/your-account/order-details?orderID=111-0000007-0000007"
+FRESH_HISTORY_HTML = """<html lang="en-us"><head><title>Your Orders</title></head><body><div id="ordersContainer">
+<div class="order-card"><span>Order placed February 15, 2026</span><span>Order # 111-0000007-0000007</span>
+<a href="/uff/your-account/order-details?orderID=111-9999999-9999999">Wrong order</a>
+<a href="/uff/your-account/order-details?orderID=111-0000007-0000007&amp;page=itemmod&amp;ref=ppx_view">View order details</a>
+</div></div></body></html>"""
+
+
+def test_fresh_details_url_uses_the_strict_details_allowlist() -> None:
+    def _validate(url: str) -> str:
+        return validate_amazon_url(url, marketplace="www.amazon.com", allowed_kinds=("order_details",))
+
+    assert _validate(FRESH_URL + "&page=itemmod") == FRESH_URL + "&page=itemmod"
+    for bad_url in (
+        "http://www.amazon.com/uff/your-account/order-details",
+        "https://evil.example/uff/your-account/order-details",
+        "https://www.amazon.com/uff/your-account/order-details-extra",
+        "https://www.amazon.com/uff/your-account/order-details/cancel",
+        "https://www.amazon.com/uff/your-account/../order-details",
+        "https://www.amazon.com/uff/your-account",
+    ):
+        with pytest.raises(BrowserFetchError) as exc_info:
+            _validate(bad_url)
+        assert exc_info.value.code == "disallowed_url"
+
+
+def test_fresh_order_followed_from_history_link() -> None:
+    history_url = "https://www.amazon.com/your-orders/orders"
+    details_url = FRESH_URL + "&page=itemmod&ref=ppx_view"
+    tx_url = "https://www.amazon.com/cpe/yourpayments/transactions"
+    transport = MockBrowserTransport(
+        {
+            history_url: FetchedPage(url=history_url, html=FRESH_HISTORY_HTML, observed_at=OBS_T1),
+            details_url: FetchedPage(url=details_url, html=_fixture_html("grocery_order_fresh.html"), observed_at=OBS_T1),
+            tx_url: FetchedPage(
+                url=tx_url, html=_fixture_html("related_transactions_multi_group.html"), observed_at=OBS_T1
+            ),
+        }
+    )
+    with BrowserPageFetcher(transport) as fetcher:
+        records = list_snapshots(fetcher)
+    assert details_url in transport.visited_urls
+    order = next(r for r in records if r.id == "111-0000007-0000007")
+    assert [ln.quantity for ln in order.data.lines] == [4, 2, 1, 2]
+    assert order.data.coverage.lines.state == "complete"
+
+
+def test_fresh_order_redirect_from_regular_details_url_over_fake_cdp() -> None:
+    regular = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000007-0000007"
+    tx_url = "https://www.amazon.com/cpe/yourpayments/transactions"
+    fresh_html = _fixture_html("grocery_order_fresh.html")
+    tx_html = _fixture_html("related_transactions_multi_group.html")
+    with FakeLoopbackCdpServer({regular: (FRESH_URL, fresh_html), tx_url: (tx_url, tx_html)}) as server:
+        with BrowserPageFetcher(cdp_url=server.cdp_url) as fetcher:
+            records = get_order_snapshots(fetcher, "111-0000007-0000007")
+    assert records[0].id == "111-0000007-0000007"
+    assert records[0].data.coverage.lines.state == "complete"
+
+    # The page that comes back must still be the requested order.
+    other = regular.replace("111-0000007-0000007", "111-0000008-0000008")
+    transport = MockBrowserTransport({other: FetchedPage(url=FRESH_URL, html=fresh_html, observed_at=OBS_T1)})
+    with BrowserPageFetcher(transport) as fetcher, pytest.raises(BrowserFetchError) as exc_info:
+        get_order_snapshots(fetcher, "111-0000008-0000008")
+    assert exc_info.value.code == "order_mismatch"
+
+
+def test_fresh_order_link_counts_as_a_transaction_order_link() -> None:
+    from amazon_orders.fetch.cdp import _needs_hydration_wait
+
+    href = "/uff/your-account/order-details?orderID=111-0000007-0000007"
+    loading = f'<div id="cpefront-mpo-widget"><a href="{href}"><div>Loading...</div></a></div>'
+    assert _needs_hydration_wait(loading) is True
+    ready = f'<div id="cpefront-mpo-widget"><a href="{href}"><div>Visa</div><div>-$37.73</div></a></div>'
+    assert _needs_hydration_wait(ready) is False
+
+
 def test_browser_fetcher_list_pagination_early_stopping_and_tx_deduplication() -> None:
     page1_html = """<!DOCTYPE html>
     <html lang="en"><head><title>Your Orders</title></head><body>

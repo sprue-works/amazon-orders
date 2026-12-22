@@ -198,8 +198,20 @@ def _is_private_heading_only_div(tag: Tag) -> bool:
     return txt in _PRIVATE_HEADING_LABELS
 
 
+# Amazon Fresh order page: the item table and the order summary, by the ids the page scripts use.
+FRESH_ITEM_TABLE_SELECTOR = "#item-list-page .ufpo-item-list-table"
+FRESH_SUMMARY_LIST_SELECTOR = "#order-summary dl.ufpo-order-summary-list"
+FRESH_ORDER_SELECTOR = f"#ufpo-od-main-section, {FRESH_ITEM_TABLE_SELECTOR}, {FRESH_SUMMARY_LIST_SELECTOR}"
+
+
 def strip_private_and_active_nodes(soup: BeautifulSoup) -> BeautifulSoup:
     """Remove scripts, styles, comments, hidden elements, addresses, and gift messages in-place."""
+    # Fresh pages ship these sections in a hidden holder that page scripts empty later, so a hidden
+    # holder says nothing about them. Hidden elements inside the sections are still removed.
+    shown_later: set[int] = set()
+    for section in soup.select(f"{FRESH_ITEM_TABLE_SELECTOR}, {FRESH_SUMMARY_LIST_SELECTOR}"):
+        shown_later.update(id(parent) for parent in section.parents)
+
     for node in list(soup.descendants):
         if isinstance(node, (Comment, CData, ProcessingInstruction, Declaration)):
             node.extract()
@@ -215,7 +227,7 @@ def strip_private_and_active_nodes(soup: BeautifulSoup) -> BeautifulSoup:
             if input_type in {"hidden", "password"}:
                 tag.decompose()
                 continue
-        if _is_hidden_element(tag):
+        if _is_hidden_element(tag) and id(tag) not in shown_later:
             tag.decompose()
             continue
         if tag.name == "dt":
@@ -413,11 +425,6 @@ def _primary_order_id_is_digital(root: Tag) -> bool:
 
 _ROOT_VIEW_SELECTORS: tuple[tuple[PageView, str], ...] = (
     (
-        "grocery_order_details",
-        "#grocery-order, .grocery-order, .fresh-order, .wfm-order, .ufg-order, "
-        "[data-component='grocery-order'], [data-testid='grocery-order']",
-    ),
-    (
         "printable_invoice",
         "#printable-invoice, .printable-invoice, body.printable-invoice, "
         "[data-component='printable-invoice'], table.invoice-summary",
@@ -496,7 +503,11 @@ def detect_view_from_soup(
                 return "digital_order_details"
         return winner
 
-    # 2. Page-level <title> / <h1> classification (never arbitrary nested subheadings or promo text)
+    # 2. Amazon Fresh structure. Its <title> is a plain "Order Details", so check it before the titles.
+    if soup.select_one(FRESH_ORDER_SELECTOR) is not None:
+        return "grocery_order_details"
+
+    # 3. Page-level <title> / <h1> classification (never arbitrary nested subheadings or promo text)
     if any(tok in page_titles for tok in ("amazon fresh", "whole foods", "grocery order", "fresh order")):
         return "grocery_order_details"
 

@@ -47,9 +47,9 @@ _TModel = TypeVar("_TModel")
 _VIEW_PRECEDENCE: dict[PageView, int] = {
     "order_details": 3,
     "digital_order_details": 3,
+    "grocery_order_details": 3,
     "printable_invoice": 2,
     "order_history": 1,
-    "grocery_order_details": 0,
     "related_transactions": 0,
 }
 
