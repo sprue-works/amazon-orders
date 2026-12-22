@@ -111,6 +111,17 @@ amazon-orders list --html-dir /path/to/saved-html \
   - `2` — CLI usage or argument validation error
   - `130` — interrupted by `SIGINT` (`Ctrl-C`)
 
+### Amazon Fresh Orders
+
+Amazon Fresh order pages (`/uff/your-account/order-details`) produce ordinary `order` records:
+
+- **Lines** have a title, ASIN, quantity and `extended_price` (the line total). The page shows no unit price, so none is emitted.
+- **Delivery fee** is an adjustment of type `shipping`, using the amount charged (`0.00` when waived), never the struck-through original.
+- **Driver tip** is an adjustment of type `tip`. It counts toward the Grand Total.
+- **Line coverage** is `complete` only when the quantities add up to the page's item count and the line totals add up to the item subtotal. Any item with a weight makes it `partial`.
+
+Other grocery layouts, such as Whole Foods Market, are not parsed. Their records carry `extensions.amazon.unsupported_layout: "grocery"` with unknown coverage.
+
 ### Pluggable `PageFetcher` Interface
 
 All querying, date-range filtering, transaction linking, and contract validation live in [`src/amazon_orders/query.py`](src/amazon_orders/query.py) (independent of Cyclopts) over the [`PageFetcher`](src/amazon_orders/sources.py) protocol (`fetch_pages`, `fetch_order_pages`, `fetch_list_pages`). Both offline local captures (`LocalHtmlSource`) and the live loopback CDP browser fetcher (`BrowserPageFetcher` under [`src/amazon_orders/fetch/`](src/amazon_orders/fetch/)) implement `PageFetcher` and plug directly into `get_order_snapshots` and `list_snapshots`, which enforce authoritative `[since, before)` filtering, deduplication, and `ContractValidator` verification:
@@ -186,10 +197,11 @@ uv run amazon-orders-sanitize \
 - **DOM structure & safe selectors**: HTML element tags (valid lowercase structural/custom tags passing the selector token check), nesting, order, and `class` / `id` tokens matching a conservative CSS selector pattern (explicit known Amazon camelCase selectors plus lowercase-led tokens with segment length `<= 20`, no TitleCase/PascalCase names, no 3+ digit runs, no order-ID/ASIN/email/hex/base64/ALL-CAPS token shapes; untrusted tokens become `san-cls` / `san-id`).
 - **Closed structural attributes**: `role`, `colspan`, `rowspan`, `scope`, `dir`, `lang`, and safe `type` values on `<button>`/`<input>`/`<ol>`. All other attributes (`title`, `aria-label`, `alt`, `value`, `data-*`, `src`, `srcset`, `action`, `style`, inline `on*` handlers, etc.) are removed outright.
 - **Structural `<a href>` shapes**: product links emit `/dp/<SYNTHETIC_ASIN>` or `/gp/product/<SYNTHETIC_ASIN>` (stable within one run); known Amazon view paths (e.g. `/gp/your-account/order-details`, `/gp/css/summary/print.html`, `/cpe/yourpayments/transactions`, `/spr/returns/status`) are kept with query strings/fragments stripped; all other links become `#`.
-- **Exact Amazon UI labels**: whole normalized text nodes matching a fixed vocabulary of known Amazon UI chrome (`Order Total`, `Grand Total`, `Item(s) Subtotal`, `Shipping & Handling`, `Qty`, `Refund`, `View or Print invoice`, `View return/refund status`, `Gift Card`, etc.). Nodes that merely contain a label plus extra text are replaced whole with `[TEXT]`.
+- **Exact Amazon UI labels**: whole normalized text nodes matching a fixed vocabulary of known Amazon UI chrome (`Order Total`, `Grand Total`, `Item(s) Subtotal`, `Shipping & Handling`, `Qty`, `Refund`, `View or Print invoice`, `View return/refund status`, `Gift Card`, `Delivery Fee`, `Driver tip`, etc.). Nodes that merely contain a label plus extra text are replaced whole with `[TEXT]`.
 - **Strict full-node typed values**:
   - **Currency amounts & calendar dates**: kept **as-is** (not shifted) when the entire node (or exact `<LABEL>: <VALUE>` pair) matches the strict full-node currency (`<= 7` integer digits, consistent separators) or real calendar date grammar (`datetime.date`-validated; yearless `Month Day` validated against leap year `2024`), so `#7` can verify exact totals, signed charges/refunds, and timelines.
   - **Explicit quantities**: `Qty: N`, `Quantity: N`, `N of:`, `xN` (`1..999`).
+  - **Amazon Fresh order line & counts**: the whole `Ordered <date> <time>` line (real calendar dates only), plus plain integers (`1..999`) in the Fresh item table's quantity cells and item count. Plain integers anywhere else become `[TEXT]`.
   - **Masked card hints**: reduced to `<Network> ending in <SYNTHETIC_LAST4>` (e.g. `Visa ending in 4242`), pseudonymized consistently across files in one run.
   - **Synthetic order IDs & ASINs**: valid-format placeholders (`111-0000001-0000001`, `D01-0000001-0000001`, `P01-0000001-0000001`, `B000SYN001`) consistent across all files in one run.
 - **Everything else**: replaced with `[TEXT]`. Active/non-content elements (`<script>`, `<style>`, `<iframe>`, `<link>`, `<noscript>`, `<meta>`, `<template>`, `<svg>`, `<math>`, HTML comments, `<input type="hidden">`) are removed outright.

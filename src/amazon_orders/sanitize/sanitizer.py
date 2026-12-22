@@ -17,7 +17,9 @@ Architecture:
      date (kept as-is), explicit quantity (`Qty: N`, `N of:`, etc.), masked card
      hint reduced to `<Network> ending in <SYNTHETIC_LAST4>`, synthetic order ID,
      or synthetic ASIN, OR
-  3. An exact `<VOCAB_LABEL>[: ] <TYPED_VALUE>` pair.
+  3. An exact `<VOCAB_LABEL>[: ] <TYPED_VALUE>` pair, OR
+     4. An Amazon Fresh `Ordered <date> <time>` line, or a small plain integer in
+        that page's item count or item-table quantity cells.
   Everything else in a text node becomes `[TEXT]`.
 - Output filenames carry nothing from input filenames (`page-001.html`, ...).
 - Independent fail-closed audit re-parses serialized HTML from scratch and
@@ -368,6 +370,8 @@ _CANONICAL_UI_LABELS: tuple[str, ...] = (
     "Sales Tax",
     "Total before tax",
     "Total for This Shipment",
+    "Delivery Fee",
+    "Driver tip",
     "Promotion Applied",
     "Promotional Credit",
     "Discount",
@@ -416,10 +420,12 @@ _CANONICAL_UI_LABELS: tuple[str, ...] = (
     "Transactions",
     "Related Transactions",
     "Items Ordered",
+    "Items in your order",
     "Items",
     "Price",
     "Qty",
     "Quantity",
+    "Weight",
     "Condition",
     "Condition: New",
     "Condition: Used",
@@ -517,6 +523,8 @@ _LABEL_PREFIX_CANONICAL: dict[str, str] = {
         "Sales Tax",
         "Total before tax",
         "Total for This Shipment",
+        "Delivery Fee",
+        "Driver tip",
         "Promotion Applied",
         "Promotional Credit",
         "Discount",
@@ -633,6 +641,17 @@ _STRICT_QTY_RE = re.compile(
     r")\Z",
     re.IGNORECASE | re.ASCII,
 )
+
+# Amazon Fresh "Ordered <date> <time>" line; the date part must also pass `_is_valid_calendar_date`
+_ORDERED_AT_RE = re.compile(
+    r"\AOrdered (?P<date>.+) (?:0?[1-9]|1[0-2]):[0-5]\d ?[AP]M\Z",
+    re.IGNORECASE | re.ASCII,
+)
+
+# Plain integers (1..999) kept only where `_is_fresh_count_node` places them, never by text alone
+_FRESH_QUANTITY_RE = re.compile(r"\A[1-9]\d{0,2}\Z", re.ASCII)
+_FRESH_ITEM_COUNT_RE = re.compile(r"\A(?:[1-9]\d{0,2}|\([1-9]\d{0,2}\))\Z", re.ASCII)
+_FRESH_ITEM_COUNT_ID = "ufpo-item-details-total-ordered-quantity"
 
 # Canonical card network/type labels for masked card hints
 _CANONICAL_CARD_NETWORKS: dict[str, str] = {
@@ -1213,6 +1232,45 @@ def _match_typed_value(value: str, context: SanitizationContext) -> str | None:
     return None
 
 
+def _is_ordered_at_line(norm: str) -> bool:
+    """Return True for a whole "Ordered <real calendar date> <h:mm AM/PM>" text node."""
+    m = _ORDERED_AT_RE.fullmatch(norm)
+    return m is not None and _is_valid_calendar_date(m.group("date"))
+
+
+def _is_fresh_count_node(node: NavigableString, norm: str) -> bool:
+    """Return True for a small plain integer that is an Amazon Fresh item count or table quantity.
+
+    A bare integer could be a house or apartment number, so its position decides: the item count element,
+    or the only text of the cell left of the Weight column in a table headed Quantity, Weight.
+    """
+    parent = node.parent
+    if not isinstance(parent, Tag):
+        return False
+    if parent.get("id") == _FRESH_ITEM_COUNT_ID:
+        return _FRESH_ITEM_COUNT_RE.fullmatch(norm) is not None
+    if not _FRESH_QUANTITY_RE.fullmatch(norm):
+        return False
+
+    cell = parent if parent.get("role") == "gridcell" else parent.find_parent(attrs={"role": "gridcell"})
+    if cell is None or cell.get_text().strip() != norm:
+        return False
+    row = cell.find_parent(attrs={"role": "row"})
+    table = cell.find_parent(class_="ufpo-item-list-table")
+    if row is None or table is None or table.find_parent(id="item-list-page") is None:
+        return False
+    cells = row.find_all(attrs={"role": "gridcell"})
+    weight_idx = next(
+        (i for i, c in enumerate(cells) if "ufpo-item-weight-column" in (c.get("class") or [])), None
+    )
+    if not weight_idx or cells[weight_idx - 1] is not cell:
+        return False
+    headings = [
+        h.get_text().strip().rstrip(":").casefold() for h in table.find_all(attrs={"role": "columnheader"})
+    ]
+    return headings[-3:] == ["quantity", "weight", "total"]
+
+
 def _split_label_prefix(norm: str) -> tuple[str, str, str] | None:
     """If norm is '<EXACT_ALLOWED_LABEL><sep><REST>', return (canonical_label, sep, rest)."""
     # 1. Colon-separated: "Order Total: $44.27", "Order Number: 114-...", "ASIN: B08N5WRWNW"
@@ -1279,7 +1337,11 @@ def _sanitize_text_node(raw_text: str, context: SanitizationContext) -> str:
         if typed_rest is not None:
             return f"{leading_ws}{label}{sep}{typed_rest}{trailing_ws}"
 
-    # 4. Default-deny: everything else becomes [TEXT]
+    # 4. Amazon Fresh "Ordered <date> <time>" line
+    if _is_ordered_at_line(norm):
+        return f"{leading_ws}{norm}{trailing_ws}"
+
+    # 5. Default-deny: everything else becomes [TEXT]
     return f"{leading_ws}{TEXT_PLACEHOLDER}{trailing_ws}"
 
 
@@ -1354,7 +1416,7 @@ def _is_allowed_sanitized_text(
         if _is_valid_sanitized_typed_value(rest, context=context):
             return True
 
-    return False
+    return _is_ordered_at_line(norm)
 
 
 def _is_allowed_sanitized_href(
@@ -1559,7 +1621,7 @@ def audit_sanitized_html(
             norm = re.sub(r"[\s\u00a0]+", " ", decoded_str).strip()
             if not norm:
                 continue
-            if not _is_allowed_sanitized_text(norm, context=context):
+            if not _is_allowed_sanitized_text(norm, context=context) and not _is_fresh_count_node(node, norm):
                 _add("disallowed_text_node", "Non-allowlisted text node detected")
 
     # 4. Context-backed check (case-insensitive): no original non-synthetic order ID or ASIN may survive
@@ -1704,6 +1766,8 @@ def _sanitize_prepared_soup(
             node, (Doctype, Comment, CData, ProcessingInstruction, Declaration)
         ):
             original_str = str(node)
+            if _is_fresh_count_node(node, re.sub(r"[\s\u00a0]+", " ", original_str).strip()):
+                continue
             sanitized_str = _sanitize_text_node(original_str, ctx)
             if sanitized_str != original_str:
                 node.replace_with(NavigableString(sanitized_str))

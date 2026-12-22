@@ -9,6 +9,7 @@ from urllib.parse import unquote, urlsplit
 from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, NavigableString, Tag, XMLParsedAsHTMLWarning
 
 from amazon_orders.html.detectors import (
+    FRESH_ORDER_SELECTOR,
     _ROOT_VIEW_SELECTORS,
     _is_hidden_element,
     _page_title_and_h1_text,
@@ -110,7 +111,7 @@ _AUTH_INPUT_NAMES: frozenset[str] = frozenset(
 )
 
 _KNOWN_ORDER_PAGE_SELECTOR = ", ".join(
-    selector for _view, selector in _ROOT_VIEW_SELECTORS
+    [*(selector for _view, selector in _ROOT_VIEW_SELECTORS), FRESH_ORDER_SELECTOR]
 )
 
 # Order content that can quote arbitrary product titles. Order cards and item rows are excluded

@@ -59,6 +59,7 @@ _ALLOWLISTED_PATHS: dict[AmazonLinkKind, tuple[str, ...]] = {
     "order_details": (
         "/gp/your-account/order-details",
         "/your-orders/order-details",
+        "/uff/your-account/order-details",
         "/gp/digital/your-account/order-summary.html",
     ),
     "printable_invoice": (

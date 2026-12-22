@@ -36,7 +36,13 @@ from amazon_orders.contract.models import (
 )
 from amazon_orders.sources import PageDocument, PageView
 
-from .detectors import detect_view_from_soup, parse_safe_soup
+from .detectors import (
+    FRESH_ITEM_TABLE_SELECTOR,
+    FRESH_ORDER_SELECTOR,
+    FRESH_SUMMARY_LIST_SELECTOR,
+    detect_view_from_soup,
+    parse_safe_soup,
+)
 from .errors import HtmlParseError
 from .types import ParsedOrderLink, ParsedOrderView, ParsedPage, ParsedTransactionRow
 
@@ -76,6 +82,7 @@ _WIDGET_ALLOWED_HREF_PREFIXES: tuple[str, ...] = (
     "/cpe/yourpayments",
     "/gp/your-account/order-details",
     "/your-orders/order-details",
+    "/uff/your-account/order-details",
     "/gp/css/summary/print.html",
     "/gp/digital/your-account/order-summary.html",
     "/spr/returns",
@@ -187,6 +194,7 @@ _ORDER_DETAIL_HREF_PATHS: frozenset[str] = frozenset(
     {
         "/gp/your-account/order-details",
         "/your-orders/order-details",
+        "/uff/your-account/order-details",
         "/gp/css/summary/print.html",
         "/gp/digital/your-account/order-summary.html",
     }
@@ -1071,7 +1079,7 @@ def _find_label_value_sibling(
     return None
 
 
-def _extract_order_id_from_page(soup: BeautifulSoup, *, source_label: str | None, view: str) -> str:
+def _extract_order_id_from_page(soup: BeautifulSoup | Tag, *, source_label: str | None, view: str) -> str:
     # 1. Explicit selectors in strict priority order (prevents an unrelated early [data-order-id] hijacking)
     for selector in (
         "#order-id",
@@ -1213,6 +1221,22 @@ def _leaf_field_texts(item_el: Tag, title_el: Tag | None) -> list[str]:
     return texts
 
 
+def _is_strike_price(el: Tag) -> bool:
+    """Return True when a price element is struck through (a list or waived price, not the charged one)."""
+    if el.name in {"s", "del", "strike"}:
+        return True
+    el_cls = {str(c).lower() for c in (el.get("class") or [])}
+    if "a-text-strike" in el_cls or str(el.get("data-a-strike", "")).lower() == "true":
+        return True
+    if el.find_parent(["s", "del", "strike"]) is not None:
+        return True
+    if el.find_parent(class_=re.compile(r"\ba-text-strike\b", re.IGNORECASE)) is not None:
+        return True
+    if el.find_parent(attrs={"data-a-strike": re.compile(r"\Atrue\Z", re.IGNORECASE)}) is not None:
+        return True
+    return False
+
+
 def _extract_item_line(
     item_el: Tag,
     *,
@@ -1312,20 +1336,6 @@ def _extract_item_line(
 
     # Unit price & extended price: dedicated selectors strictly first, then `.a-color-price`,
     # then `.a-price` fallback — always excluding strikethrough / list / comparison prices!
-    def _is_strike_price(el: Tag) -> bool:
-        if el.name in {"s", "del", "strike"}:
-            return True
-        el_cls = {str(c).lower() for c in (el.get("class") or [])}
-        if "a-text-strike" in el_cls or str(el.get("data-a-strike", "")).lower() == "true":
-            return True
-        if el.find_parent(["s", "del", "strike"]) is not None:
-            return True
-        if el.find_parent(class_=re.compile(r"\ba-text-strike\b", re.IGNORECASE)) is not None:
-            return True
-        if el.find_parent(attrs={"data-a-strike": re.compile(r"\Atrue\Z", re.IGNORECASE)}) is not None:
-            return True
-        return False
-
     def _extract_price_text(el: Tag) -> str:
         offscreen_el = el.select_one(".a-offscreen")
         return (
@@ -1947,11 +1957,22 @@ def _classify_summary_and_tenders(
             )
             adjustment_items.append((dec, cur))
             continue
-        if "shipping" in low:
+        if "shipping" in low or low == "delivery fee":
             adjustments.append(
                 _build(
                     OrderAdjustment,
                     {"type": "shipping", "amount": {"amount": dec, "currency": cur}},
+                    source_label=source_label,
+                    view=view,
+                )
+            )
+            adjustment_items.append((dec, cur))
+            continue
+        if low == "driver tip":
+            adjustments.append(
+                _build(
+                    OrderAdjustment,
+                    {"type": "tip", "amount": {"amount": dec, "currency": cur}},
                     source_label=source_label,
                     view=view,
                 )
@@ -2946,18 +2967,236 @@ def _parse_order_history(
     )
 
 
+_FRESH_ITEM_COUNT_RE = re.compile(r"\A(?:([1-9]\d{0,3})|\(([1-9]\d{0,3})\))\Z", re.ASCII)
+_FRESH_PLACED_RE = re.compile(
+    r"\AOrdered\s+(?P<date>.+?)(?:\s+\d{1,2}:\d{2}\s*[AP]M)?\Z",
+    re.IGNORECASE | re.ASCII,
+)
+_ITEM_SUBTOTAL_LABELS: frozenset[str] = frozenset({"item(s) subtotal", "items subtotal", "item subtotal"})
+
+
+def _parse_charged_money(els: Sequence[Tag]) -> tuple[Decimal, str] | None:
+    """Parse the one amount left after dropping struck-through prices (None when absent or ambiguous)."""
+    parts = [
+        str(node)
+        for el in els
+        for node in el.find_all(string=True)
+        if isinstance(node.parent, Tag) and not _is_strike_price(node.parent)
+    ]
+    text = _norm_space(" ".join(parts))
+    if len(list(_MONEY_RE.finditer(text))) != 1:
+        return None
+    return _parse_money(text)
+
+
+def _fresh_columns_match(table: Tag) -> bool:
+    """Return True when the last three headings are Quantity, Weight and Total, the layout rows are read by."""
+    headings = [
+        _norm_space(el.get_text(" ", strip=True)).rstrip(":").lower()
+        for el in table.select("[role='columnheader']")
+    ]
+    return headings[-3:] == ["quantity", "weight", "total"]
+
+
+def _extract_fresh_lines(
+    soup: BeautifulSoup,
+    *,
+    source_label: str | None,
+    view: str,
+) -> tuple[list[OrderLine], bool]:
+    """Read the Fresh item table; also return whether every row was fully understood."""
+    list_el = soup.select_one(FRESH_ITEM_TABLE_SELECTOR)
+    if list_el is None:
+        return [], False
+    table = list_el.find_parent(attrs={"role": "table"}) or list_el
+    columns_match = _fresh_columns_match(table)
+    all_read = columns_match
+    lines: list[OrderLine] = []
+    for row in table.select("[role='row']"):
+        cells = row.select("[role='gridcell'], [role='cell']")
+        if not cells:
+            continue
+        weight_idx = next(
+            (i for i, cell in enumerate(cells) if "ufpo-item-weight-column" in (cell.get("class") or [])), None
+        )
+        title: str | None = None
+        product_ids: tuple[ProductId, ...] | None = None
+        for anchor in row.find_all("a", href=True):
+            product_ids = _extract_product_ids_from_anchor(anchor)
+            if product_ids is not None:
+                title = _clean_allowlisted_text(anchor.get_text(" ", strip=True))
+                break
+        if product_ids is None:
+            all_read = False
+            continue
+
+        kwargs: dict[str, object] = {
+            "id": f"l{len(lines) + 1}",
+            "title": title,
+            "quantity": None,
+            "product_ids": product_ids,
+        }
+        # Quantity and Total carry no class of their own: they sit on either side of the Weight column.
+        if columns_match and weight_idx is not None and weight_idx >= 1 and weight_idx == len(cells) - 2:
+            quantity_text = _norm_space(cells[weight_idx - 1].get_text(" ", strip=True))
+            if _ASCII_POS_INT_RE.fullmatch(quantity_text):
+                kwargs["quantity"] = int(quantity_text)
+            total = _parse_charged_money([cells[weight_idx + 1]])
+            if total is not None and total[0] >= 0:
+                kwargs["extended_price"] = {"amount": total[0], "currency": total[1]}
+            if _norm_space(cells[weight_idx].get_text(" ", strip=True)):
+                # Weight-priced items have not been seen, so how weight relates to the total is unknown.
+                all_read = False
+        if kwargs["quantity"] is None or "extended_price" not in kwargs:
+            all_read = False
+        lines.append(_build(OrderLine, kwargs, source_label=source_label, view=view))
+    return lines, all_read
+
+
+def _fresh_lines_add_up(
+    lines: Sequence[OrderLine],
+    *,
+    soup: BeautifulSoup,
+    summary_rows: Sequence[tuple[str, Decimal, str, str | None]],
+) -> bool:
+    """Return True when quantities match the stated item count and line totals match the item subtotal."""
+    count_el = soup.select_one("#ufpo-item-details-total-ordered-quantity")
+    count_m = (
+        _FRESH_ITEM_COUNT_RE.fullmatch(_norm_space(count_el.get_text(" ", strip=True)))
+        if count_el is not None
+        else None
+    )
+    if count_m is None or sum(ln.quantity or 0 for ln in lines) != int(count_m.group(1) or count_m.group(2)):
+        return False
+    subtotals = [(dec, cur) for label, dec, cur, _ in summary_rows if label.lower() in _ITEM_SUBTOTAL_LABELS]
+    prices = [ln.extended_price for ln in lines if ln.extended_price is not None]
+    if len(subtotals) != 1 or {p.currency for p in prices} != {subtotals[0][1]}:
+        return False
+    with localcontext() as ctx:
+        ctx.prec = MAX_DECIMAL_DIGITS + 20
+        return sum((p.amount for p in prices), Decimal("0")) == subtotals[0][0]
+
+
+def _extract_fresh_summary_rows(
+    soup: BeautifulSoup,
+) -> tuple[list[tuple[str, Decimal, str, str | None]], int]:
+    """Read the Fresh summary `dt`/`dd` pairs in the row format `_classify_summary_and_tenders` takes."""
+    rows: list[tuple[str, Decimal, str, str | None]] = []
+    unparseable = 0
+    for dt_el in soup.select(f"{FRESH_SUMMARY_LIST_SELECTOR} dt"):
+        values: list[Tag] = []
+        sib = dt_el.find_next_sibling()
+        while sib is not None and sib.name == "dd":
+            values.append(sib)
+            sib = sib.find_next_sibling()
+        label = _norm_space(dt_el.get_text(" ", strip=True)).rstrip(":").strip()
+        if not label and not any(_norm_space(v.get_text(" ", strip=True)) for v in values):
+            continue
+        parsed = _parse_charged_money(values)
+        if not label or parsed is None:
+            unparseable += 1
+            continue
+        rows.append((label, parsed[0], parsed[1], None))
+    return rows, unparseable
+
+
+def _extract_fresh_placed_date(summary: Tag, *, prefer_dmy: bool) -> _dt.date | None:
+    """Read "Ordered <date> <time>"; the page gives no time zone, so only the date is used."""
+    for text in summary.stripped_strings:
+        m = _FRESH_PLACED_RE.fullmatch(_norm_space(text))
+        if m is not None and _EXACT_DATE_ONLY_RE.fullmatch(m.group("date")):
+            return _parse_date(m.group("date"), prefer_dmy=prefer_dmy)
+    return None
+
+
+def _parse_fresh_order_details(
+    soup: BeautifulSoup,
+    *,
+    observed_at: str,
+    source_label: str | None,
+) -> ParsedPage:
+    """Parse an Amazon Fresh order page (`ufpo-` layout).
+
+    Sections are found by id, because page scripts move them. Nothing is read from outside them: the page
+    also has a "Buy again" carousel, always-present alerts and progress steps named like statuses.
+    """
+    view: PageView = "grocery_order_details"
+    summary_root: Tag = soup.select_one("#order-summary") or soup
+    lines, all_read = _extract_fresh_lines(soup, source_label=source_label, view=view)
+    summary_rows, unparseable_rows = _extract_fresh_summary_rows(soup)
+    adjustments, _, totals, adj_state, totals_state, _ = _classify_summary_and_tenders(
+        summary_rows,
+        [],
+        unparseable_summary_rows=unparseable_rows,
+        is_subscribe_and_save=False,
+        extra_group_totals=[],
+        source_label=source_label,
+        view=view,
+    )
+    if not lines and not totals:
+        raise HtmlParseError(
+            "layout_drift",
+            f"Recognized {view} container but failed to extract any order lines or totals.",
+            source_label=source_label,
+            view=view,
+        ) from None
+
+    # Only the summary's own order number counts: alerts elsewhere may name another order.
+    order_id = _extract_order_id_from_page(summary_root, source_label=source_label, view=view)
+    status_el = soup.select_one("#ufpo-order-status-secondary")
+    out_lines = tuple(lines) if lines else None
+    lines_state: Literal["unknown", "partial", "complete"] = "unknown"
+    if out_lines is not None:
+        complete = all_read and _fresh_lines_add_up(out_lines, soup=soup, summary_rows=summary_rows)
+        lines_state = "complete" if complete else "partial"
+
+    def _coverage(state: Literal["unknown", "partial", "complete"]) -> CoverageEntry:
+        if state == "unknown":
+            return CoverageEntry(state="unknown")
+        return CoverageEntry(state=state, scope=order_id, view=view, observed_at=observed_at)
+
+    order_view = ParsedOrderView(
+        order_id=order_id,
+        view=view,
+        observed_at=observed_at,
+        placed=_extract_fresh_placed_date(summary_root, prefer_dmy=_prefers_dmy_dates(soup)),
+        status=_normalize_order_status(status_el.get_text(" ", strip=True) if status_el is not None else None),
+        currency=_infer_currency(
+            out_lines, adjustments, None, totals, soup=soup, source_label=source_label, view=view
+        ),
+        lines=out_lines,
+        delivery_groups=None,
+        adjustments=adjustments,
+        planned_tenders=None,
+        totals=totals,
+        coverage=_build(
+            OrderCoverage,
+            {
+                "lines": _coverage(lines_state),
+                "payments": CoverageEntry(state="unknown"),
+                "planned_tenders": CoverageEntry(state="unknown"),
+                "delivery_groups": CoverageEntry(state="unknown"),
+                "adjustments": _coverage(adj_state),
+                "totals": _coverage(totals_state),
+            },
+            source_label=source_label,
+            view=view,
+        ),
+    )
+    return ParsedPage(view=view, observed_at=observed_at, source_label=source_label, orders=(order_view,))
+
+
 def _parse_grocery_order_details(
     soup: BeautifulSoup,
     *,
     observed_at: str,
     source_label: str | None,
 ) -> ParsedPage:
-    """Represent unsupported grocery layouts explicitly with `unknown` coverage (no invented lines/charges)."""
-    view: PageView = "grocery_order_details"
-    prefer_dmy = _prefers_dmy_dates(soup)
-    order_id = _extract_order_id_from_page(soup, source_label=source_label, view=view)
-    placed = _extract_placed_date(soup, prefer_dmy=prefer_dmy)
+    """Parse the Amazon Fresh layout, or mark any other grocery layout as explicitly unsupported."""
+    if soup.select_one(FRESH_ORDER_SELECTOR) is not None:
+        return _parse_fresh_order_details(soup, observed_at=observed_at, source_label=source_label)
 
+    view: PageView = "grocery_order_details"
     body_lower = _norm_space(soup.get_text(" ", strip=True)).lower()
     merchant = _extract_merchant(soup, source_label=source_label, view=view)
     if merchant is None:
@@ -2966,76 +3205,36 @@ def _parse_grocery_order_details(
         elif "amazon fresh" in body_lower:
             merchant = _build(Merchant, {"name": "Amazon Fresh"}, source_label=source_label, view=view)
 
-    status_el = soup.select_one(".order-status, .delivery-status, [data-component='order-status']")
-    status = _normalize_order_status(status_el.get_text(" ", strip=True) if status_el is not None else None)
-
-    totals: tuple[OrderTotal, ...] | None = None
-    total_el = soup.select_one(".order-total, .grocery-total, [data-component='order-total']")
-    if total_el is not None:
-        m_tot = _parse_money(total_el.get_text(" ", strip=True))
-        if m_tot is not None and m_tot[0] >= 0:
-            totals = (
-                _build(
-                    OrderTotal,
-                    {
-                        "label": "Order Total",
-                        "value": {"amount": m_tot[0], "currency": m_tot[1]},
-                        "scope": "order",
-                        "basis": "unknown",
-                    },
-                    source_label=source_label,
-                    view=view,
-                ),
-            )
-
-    coverage = _build(
-        OrderCoverage,
-        {
-            "lines": CoverageEntry(state="unknown"),
-            "payments": CoverageEntry(state="unknown"),
-            "planned_tenders": CoverageEntry(state="unknown"),
-            "delivery_groups": CoverageEntry(state="unknown"),
-            "adjustments": CoverageEntry(state="unknown"),
-            "totals": (
-                CoverageEntry(state="partial", scope=order_id, view=view, observed_at=observed_at)
-                if totals is not None
-                else CoverageEntry(state="unknown")
-            ),
-        },
-        source_label=source_label,
-        view=view,
-    )
-    currency = _infer_currency(
-        None,
-        None,
-        None,
-        totals,
-        soup=soup,
-        source_label=source_label,
-        view=view,
-    )
+    unknown = CoverageEntry(state="unknown")
     order_view = ParsedOrderView(
-        order_id=order_id,
+        order_id=_extract_order_id_from_page(soup, source_label=source_label, view=view),
         view=view,
         observed_at=observed_at,
-        placed=placed,
-        status=status,
-        currency=currency,
+        placed=_extract_placed_date(soup, prefer_dmy=_prefers_dmy_dates(soup)),
+        status="unknown",
+        currency=_infer_currency(None, None, None, None, soup=soup, source_label=source_label, view=view),
         lines=None,
         delivery_groups=None,
         adjustments=None,
         planned_tenders=None,
-        totals=totals,
-        coverage=coverage,
+        totals=None,
+        coverage=_build(
+            OrderCoverage,
+            {
+                "lines": unknown,
+                "payments": unknown,
+                "planned_tenders": unknown,
+                "delivery_groups": unknown,
+                "adjustments": unknown,
+                "totals": unknown,
+            },
+            source_label=source_label,
+            view=view,
+        ),
         merchant=merchant,
         extensions_amazon=(("unsupported_layout", "grocery"),),
     )
-    return ParsedPage(
-        view=view,
-        observed_at=observed_at,
-        source_label=source_label,
-        orders=(order_view,),
-    )
+    return ParsedPage(view=view, observed_at=observed_at, source_label=source_label, orders=(order_view,))
 
 
 def _is_amazon_marketplace_host(host: str) -> bool:
