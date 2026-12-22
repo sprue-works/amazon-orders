@@ -794,7 +794,7 @@ def _fresh_row_cells(soup: BeautifulSoup, row: int = 1) -> list[Tag]:
 
 def _fresh_summary_value(soup: BeautifulSoup, label: str) -> Tag:
     dt = next(d for d in soup.select("#order-summary dt") if d.get_text(strip=True) == label)
-    dd = dt.find_next_sibling("dd")
+    dd = dt.find_next("dd")
     assert isinstance(dd, Tag)
     return dd
 
@@ -1168,7 +1168,8 @@ def test_fresh_deduction_is_emitted_as_a_planned_tender(label: str) -> None:
     soup = _fresh_soup()
     grand = _fresh_summary_value(soup, "Grand Total:")
     grand.string = "$27.73"
-    grand.find_previous_sibling("dt").insert_before(_fragment(f"<dt>{label}</dt><dd>-$10.00</dd>"))
+    rows = soup.select_one("#order-summary dl")
+    rows.append(_fragment(f"<div><div><dt>{label}</dt></div><div><dd>-$10.00</dd></div></div>"))
     order = _fresh_order(soup)
     assert [t.amount.amount for t in order.planned_tenders or () if t.amount] == [Decimal("10.00")]
     assert order.coverage.planned_tenders.state == "complete"
@@ -1319,7 +1320,23 @@ def test_split_amounts_keep_their_cents_on_regular_pages(invoice: bool) -> None:
     assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "complete"
 
 
-@pytest.mark.parametrize("amount", ["$0.00 $9.95", "$0<sup>00</sup>", "$0.00 with trial"])
+@pytest.mark.parametrize(
+    "amount",
+    [
+        "$0.00 $9.95",
+        "$0<sup>00</sup>",
+        "$1.00 CAD",
+        "$1.00 (CAD)",
+        "$1.00 (about C$)",
+        "$1.00 Canadian dollars",
+        "$1.00 (EUR 0,92)",
+        "$1.00 per 2 lb",
+        "$1.00/lb",
+        "$1.00 -",
+        "<span>$1.00</span><span>$1.00</span>",
+        "Free with trial",
+    ],
+)
 def test_unclear_amounts_on_regular_pages_emit_nothing(amount: str) -> None:
     rows = [("Item(s) Subtotal", "$10.00"), ("Delivery Fee", amount), ("Grand Total", "$10.00")]
     order = parse_pages([_summary_page(rows)])[0].data
@@ -1537,6 +1554,59 @@ def test_hidden_regular_container_does_not_stop_a_fresh_page() -> None:
     soup.find(id="order-summary").parent["style"] = "display:none"
     soup.find(id="ufpo-od-main-section").append(_fragment('<div class="orders-list" hidden></div>'))
     assert _fresh_order(soup) == _fresh_order(_fresh_soup())
+
+
+@pytest.mark.parametrize(
+    "amount",
+    ['$0.99 <a href="#">Details</a>', "$0.99 (includes import fees)", "$0.99 USD", "$0.99 (USD)", "<b>$0</b>.99 <i>What's this?</i>"],
+)
+def test_one_clear_amount_may_be_followed_by_a_note(amount: str) -> None:
+    rows = [("Item(s) Subtotal", "$10.00"), ("Delivery Fee", amount), ("Grand Total", "$10.99")]
+    order = parse_pages([_summary_page(rows)])[0].data
+    assert isinstance(order, OrderData)
+    assert _amounts(order) == [("shipping", Decimal("0.99"))]
+    assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "complete"
+
+    soup = _fresh_soup()
+    _set(_fresh_summary_value(soup, "Delivery Fee:"), amount)
+    assert ("shipping", Decimal("0.99")) in _amounts(_fresh_order(soup))
+
+
+def test_fresh_summary_reads_plain_sibling_pairs_too() -> None:
+    soup = _fresh_soup()
+    rows = soup.select_one("#order-summary dl")
+    pairs = "".join(f"{dt}{dt.find_next('dd')}" for dt in rows.select("dt"))
+    _set(rows, pairs)
+    assert _fresh_order(soup) == _fresh_order(_fresh_soup())
+
+
+@pytest.mark.parametrize(
+    "problem", ["no_value", "no_label", "two_labels", "value_first", "value_in_next_row", "nested_list", "other_amount"]
+)
+def test_fresh_summary_row_is_never_matched_to_a_neighbor(problem: str) -> None:
+    soup = _fresh_soup()
+    fee_value = _fresh_summary_value(soup, "Delivery Fee:")
+    fee_row = fee_value.parent.parent
+    if problem == "no_value":
+        fee_value.decompose()
+    elif problem == "no_label":
+        fee_row.select_one("dt").decompose()
+    elif problem == "two_labels":
+        fee_row.select_one("dt").insert_after(_fragment("<dt>Tax:</dt>"))
+    elif problem == "value_first":
+        fee_row.insert(0, fee_value.parent.extract())
+    elif problem == "value_in_next_row":
+        fee_row.insert_after(_fragment("<div></div>"))
+        fee_row.find_next_sibling("div").append(fee_value.extract())
+    elif problem == "nested_list":
+        _set(fee_value, "<dl><dt>Tax:</dt><dd>$0.00</dd></dl>")
+    else:
+        fee_row.append(_fragment("<div>$4.00</div>"))
+    order = _fresh_order(soup)
+    assert _amounts(order) == [("tax", Decimal("1.26")), ("tip", Decimal("5.00"))]
+    assert [t.value.amount for t in order.totals or ()] == [Decimal("31.47"), Decimal("31.47"), Decimal("37.73")]
+    assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "partial"
+    assert order.coverage.totals is not None and order.coverage.totals.state == "partial"
 
 
 def test_unrecognized_grocery_layout_stays_explicitly_unsupported() -> None:

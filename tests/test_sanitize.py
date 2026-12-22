@@ -818,6 +818,16 @@ def test_fresh_page_keeps_named_labels_quantities_and_still_parses() -> None:
     texts = _texts(sanitized)
     for kept in ("Delivery Fee:", "Driver tip:", "Weight", "Items in your order", "(9)"):
         assert kept in texts
+    summary = BeautifulSoup(sanitized, "html.parser").select_one("#order-summary dl")
+    assert [" ".join(dt.get_text().split()) for dt in summary.select("dt")] == [
+        "Item(s) Subtotal:",
+        "Delivery Fee:",
+        "Total before tax:",
+        "Estimated tax to be collected:",
+        "Driver tip:",
+        "Grand Total:",
+    ]
+    assert "1234" not in sanitized
     assert "Ordered February 15, 2026 11:44PM" in texts
     assert "Organic Oat Milk, 64 fl oz" not in texts
     soup = BeautifulSoup(sanitized, "html.parser")
@@ -828,6 +838,9 @@ def test_fresh_page_keeps_named_labels_quantities_and_still_parses() -> None:
     assert [ln.quantity for ln in order.lines or ()] == [4, 2, 1, 2]
     assert order.coverage.lines.state == "complete"
     assert order.placed is not None and order.placed.isoformat() == "2026-02-15"
+    assert [a.type for a in order.adjustments or ()] == ["shipping", "tax", "tip"]
+    assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "complete"
+    assert order.coverage.totals is not None and order.coverage.totals.state == "complete"
 
 
 @pytest.mark.parametrize(

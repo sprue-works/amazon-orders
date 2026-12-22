@@ -37,7 +37,7 @@
             <div class="a-row" role="row">
               <div class="a-column a-span7" role="columnheader"></div>
               <div class="a-column a-span1" role="columnheader">Quantity</div>
-              <div class="a-column a-span3 ufpo-item-weight-column" role="columnheader">Weight</div>
+              <div class="a-column a-span3 ufpo-item-weight-column" role="columnheader"><span id="ufpo-item-weight-column-title">Weight</span></div>
               <div class="a-column a-span1 a-span-last" role="columnheader">Total</div>
             </div>
             <hr>
@@ -101,20 +101,34 @@
         <br>
         <span class="a-size-small a-color-tertiary">Ordered February 15, 2026 11:44PM</span>
       </div>
-      <dl class="ufpo-order-summary-list">
-        <dt>Item(s) Subtotal:</dt>
-        <dd>$31.47</dd>
-        <dt>Delivery Fee:</dt>
-        <dd><span class="a-text-strike">$9.95</span> <span>$0.00</span></dd>
-        <dt>Total before tax:</dt>
-        <dd>$31.47</dd>
-        <dt>Estimated tax to be collected:</dt>
-        <dd>$1.26</dd>
-        <dt id="ufpo-tip-label">Driver tip:</dt>
-        <dd id="ufpo-tip-amount">$5.00</dd>
-        <dt>Grand Total:</dt>
-        <dd>$37.73</dd>
+      <dl class="a-definition-list a-vertical ufpo-order-summary-list ufpo-charge-breakdown">
+        <div class="a-row">
+          <div class="a-column a-span8 a-text-left"><dt class="a-list-item">Item(s) Subtotal:</dt></div>
+          <div class="a-column a-span4 a-text-right a-span-last"><dd class="a-list-item">$31.47</dd></div>
+        </div>
+        <div class="a-row">
+          <div class="a-column a-span8 a-text-left"><dt class="a-list-item"><span class="a-declarative"><a class="a-link-normal" href="#">Delivery Fee:</a></span></dt></div>
+          <div class="a-column a-span4 a-text-right a-span-last"><dd class="a-list-item"><span class="a-color-tertiary a-text-strike">$9.95</span> $0.00</dd></div>
+        </div>
+        <div class="a-row">
+          <div class="a-column a-span8 a-text-left"><dt class="a-list-item">Total before tax:</dt></div>
+          <div class="a-column a-span4 a-text-right a-span-last"><dd class="a-list-item">$31.47</dd></div>
+        </div>
+        <div class="a-row">
+          <div class="a-column a-span8 a-text-left"><dt class="a-list-item">Estimated tax to be collected:</dt></div>
+          <div class="a-column a-span4 a-text-right a-span-last"><dd class="a-list-item">$1.26</dd></div>
+        </div>
+        <div class="a-row a-grid-vertical-align a-grid-center">
+          <div class="a-column a-span8 a-text-left"><dt class="a-list-item"><span id="ufpo-tip-label">Driver tip:</span></dt></div>
+          <div class="a-column a-span4 a-text-right tip-mod-column a-span-last"><dd class="a-list-item"><span class="ufpo-tip-mod-form-hidden-group" id="ufpo-tip-amount">$5.00</span></dd></div>
+        </div>
+        <div class="a-row">
+          <div class="a-column a-span8 a-text-left"><dt class="a-list-item"><span class="a-text-bold">Grand Total:</span></dt></div>
+          <div class="a-column a-span4 a-text-right a-span-last"><dd class="a-list-item"><span class="a-text-bold">$37.73</span></dd></div>
+        </div>
       </dl>
+      <hr>
+      <div><h3>Payment Method</h3><span>Visa ending in 1234</span></div>
     </div>
     <div id="phone-number-collection"><span>Get text updates</span></div>
     <div id="total-savings"><span>You saved $9.95</span></div>
