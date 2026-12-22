@@ -44,7 +44,13 @@ from amazon_orders.sources import DEFAULT_MAX_HTML_BYTES
 
 from .cooldown import later_retry_after
 from .errors import AmazonObjectionError, BrowserFetchError
-from .guards import check_fetched_page, check_human_verification, http_objection
+from .guards import (
+    check_fetched_page,
+    check_human_verification_bounded,
+    http_objection,
+    make_objection,
+    url_objection,
+)
 from .transport import FetchedPage
 from .urls import (
     DEFAULT_CDP_URL,
@@ -59,6 +65,7 @@ from .urls import (
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 5.0
 DEFAULT_NAVIGATION_TIMEOUT_SECONDS = 30.0
 _CLOSE_TARGET_TIMEOUT_SECONDS = 5.0
+_TIMEOUT_DOM_PROBE_SECONDS = 1.0
 _MAX_VERSION_BODY_BYTES = 1_048_576  # 1 MiB cap for /json/version
 _VERSION_READ_CHUNK_BYTES = 16_384
 _MAX_WS_HEADER_BYTES = 65_536  # 64 KiB cap for HTTP 101 handshake headers
@@ -1052,10 +1059,11 @@ def _reduce_lifecycle_event(msg: dict[str, Any]) -> dict[str, Any]:
 
 
 class _MainDocumentHttpTracker:
-    """Track only HTTP status and `Retry-After` for one tab's top-level document navigation.
+    """Track only HTTP status, explicit CAPTCHA-URL objection, and `Retry-After` for one tab.
 
-    The first HTTP 429/503 is latched, so nothing that happens later in the load can hide it. A
-    response is attributed to the main document only once its frame ID is known.
+    The first main-document objection (HTTP 429/503 or explicit Amazon CAPTCHA path) is latched,
+    so nothing that happens later in the load can hide it. A response is attributed to the main
+    document only once its frame ID is known. Raw URLs, request headers, and cookies are never stored.
     """
 
     def __init__(self, *, session_id: str | None = None, main_frame_id: str | None = None) -> None:
@@ -1063,12 +1071,17 @@ class _MainDocumentHttpTracker:
         self.main_frame_id = main_frame_id
         self.http_status: int | None = None
         self.retry_after: str | None = None
+        self._objection_code: str | None = None
+        self._known_main_request_ids: set[str] = set()
         self._main_request_ids: set[str] = set()
         self._extra_retry_after_by_req: dict[str, str] = {}
+        self._extra_status_by_req: dict[str, int] = {}
 
     @property
     def objection(self) -> AmazonObjectionError | None:
-        return http_objection(self.http_status, self.retry_after)
+        if self._objection_code is None:
+            return None
+        return make_objection(self._objection_code, self.retry_after)
 
     def observe(self, ev: dict[str, Any]) -> None:
         if self.session_id is None or ev.get("sessionId") != self.session_id:
@@ -1078,10 +1091,56 @@ class _MainDocumentHttpTracker:
             return
         raw_req_id = params.get("requestId")
         req_id = raw_req_id if isinstance(raw_req_id, str) and raw_req_id else None
-        if ev.get("method") == "Network.responseReceived":
+        method = ev.get("method")
+        if method == "Network.requestWillBeSent" and req_id is not None:
+            self._observe_request(params, req_id)
+        elif method == "Network.responseReceived":
             self._observe_response(params, req_id)
-        elif ev.get("method") == "Network.responseReceivedExtraInfo" and req_id is not None:
+        elif method == "Network.responseReceivedExtraInfo" and req_id is not None:
             self._observe_extra_info(params, req_id)
+
+    def _observe_request(self, params: dict[str, Any], req_id: str) -> None:
+        if params.get("type") != "Document":
+            return
+        if self.main_frame_id is None or params.get("frameId") != self.main_frame_id:
+            return
+        req = params.get("request")
+        req_url = req.get("url") if isinstance(req, dict) else None
+        if isinstance(req_url, str) and req_url.strip().lower() == "about:blank":
+            return
+        if len(self._known_main_request_ids) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
+            self._known_main_request_ids.add(req_id)
+        buffered_status = self._extra_status_by_req.pop(req_id, None)
+        buffered_retry = self._extra_retry_after_by_req.pop(req_id, None)
+        if buffered_status is not None:
+            self._record_main_response(
+                status=buffered_status,
+                incoming_objection=http_objection(buffered_status, buffered_retry),
+                retry_after=buffered_retry,
+                req_id=req_id,
+            )
+
+    def _record_main_response(
+        self,
+        *,
+        status: int,
+        incoming_objection: AmazonObjectionError | None,
+        retry_after: str | None,
+        req_id: str | None,
+    ) -> None:
+        if self._objection_code is None:
+            self.http_status = status
+            self.retry_after = retry_after
+            if incoming_objection is not None:
+                self._objection_code = incoming_objection.code
+            self._main_request_ids = set()
+        elif incoming_objection is not None:
+            # Another objection: it can lengthen the requested wait, never clear or shorten it.
+            self.retry_after = later_retry_after(self.retry_after, retry_after)
+        else:
+            return
+        if req_id is not None:
+            self._main_request_ids.add(req_id)
 
     def _observe_response(self, params: dict[str, Any], req_id: str | None) -> None:
         if params.get("type") != "Document":
@@ -1100,29 +1159,66 @@ class _MainDocumentHttpTracker:
 
         retry_after = _extract_retry_after_header(resp.get("headers"))
         if req_id is not None:
+            self._extra_status_by_req.pop(req_id, None)
             retry_after = later_retry_after(
                 retry_after, self._extra_retry_after_by_req.pop(req_id, None)
             )
-        if self.objection is None:
-            self.http_status = status
-            self.retry_after = retry_after
-            self._main_request_ids = set()
-        elif http_objection(status, None) is not None:
-            # Another objection: it can lengthen the requested wait, never clear or shorten it.
-            self.retry_after = later_retry_after(self.retry_after, retry_after)
-        else:
-            return
-        if req_id is not None:
-            self._main_request_ids.add(req_id)
+        incoming_objection = http_objection(status, retry_after) or url_objection(
+            resp_url if isinstance(resp_url, str) else None,
+            retry_after,
+        )
+        self._record_main_response(
+            status=status,
+            incoming_objection=incoming_objection,
+            retry_after=retry_after,
+            req_id=req_id,
+        )
 
     def _observe_extra_info(self, params: dict[str, Any], req_id: str) -> None:
         retry_after = _extract_retry_after_header(params.get("headers"))
-        if retry_after is None:
-            return
+        raw_status = params.get("statusCode")
+        status = (
+            raw_status
+            if not isinstance(raw_status, bool)
+            and isinstance(raw_status, int)
+            and 100 <= raw_status <= 599
+            else None
+        )
         if req_id in self._main_request_ids:
-            self.retry_after = later_retry_after(self.retry_after, retry_after)
-        elif len(self._extra_retry_after_by_req) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
-            self._extra_retry_after_by_req[req_id] = retry_after
+            if retry_after is not None:
+                self.retry_after = later_retry_after(self.retry_after, retry_after)
+            if status is not None:
+                incoming = http_objection(status, retry_after)
+                if incoming is not None:
+                    self._record_main_response(
+                        status=status,
+                        incoming_objection=incoming,
+                        retry_after=retry_after,
+                        req_id=req_id,
+                    )
+            return
+        if req_id in self._known_main_request_ids:
+            if status is not None:
+                merged_retry = later_retry_after(
+                    retry_after, self._extra_retry_after_by_req.pop(req_id, None)
+                )
+                self._record_main_response(
+                    status=status,
+                    incoming_objection=http_objection(status, merged_retry),
+                    retry_after=merged_retry,
+                    req_id=req_id,
+                )
+            elif retry_after is not None and len(self._extra_retry_after_by_req) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
+                self._extra_retry_after_by_req[req_id] = later_retry_after(
+                    self._extra_retry_after_by_req.get(req_id), retry_after
+                ) or retry_after
+            return
+        if retry_after is not None and len(self._extra_retry_after_by_req) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
+            self._extra_retry_after_by_req[req_id] = later_retry_after(
+                self._extra_retry_after_by_req.get(req_id), retry_after
+            ) or retry_after
+        if status is not None and len(self._extra_status_by_req) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
+            self._extra_status_by_req[req_id] = status
 
 
 class CdpBrowserTransport:
@@ -1520,18 +1616,47 @@ class CdpBrowserTransport:
                     "Local browser failed to navigate to the requested Amazon page.",
                 ) from None
 
+            nav_host = (urlsplit(safe_url).hostname or "").lower()
+
             # Wait for navigation load completion; if a stale about:blank load event raced
             # ahead of the real navigation, wait for the subsequent load event within deadline.
             final_url = ""
             html_text = ""
             for _attempt in range(3):
-                self._wait_for_load_event(
-                    ws,
-                    session_id=session_id,
-                    target_id=target_id,
-                    pending_events=pending_events,
-                    deadline=deadline,
-                )
+                try:
+                    self._wait_for_load_event(
+                        ws,
+                        session_id=session_id,
+                        target_id=target_id,
+                        pending_events=pending_events,
+                        deadline=deadline,
+                    )
+                except BrowserFetchError as wait_exc:
+                    if (
+                        wait_exc.code == "browser_timeout"
+                        and tracker.objection is None
+                        and nav_host in KNOWN_MARKETPLACE_HOSTS
+                        and not ws.closed
+                    ):
+                        # A challenge page whose subresource hung may still be readable in the DOM.
+                        probe_deadline = time.monotonic() + _TIMEOUT_DOM_PROBE_SECONDS
+                        try:
+                            probe_url, probe_html = self._extract_dom(
+                                ws,
+                                session_id=session_id,
+                                deadline=probe_deadline,
+                                event_sink=pending_events,
+                            )
+                        except BrowserFetchError:
+                            pass
+                        else:
+                            check_human_verification_bounded(
+                                probe_url,
+                                probe_html,
+                                max_html_chars=self._max_html_bytes,
+                                retry_after=tracker.retry_after,
+                            )
+                    raise
                 final_url, html_text = self._extract_dom(
                     ws,
                     session_id=session_id,
@@ -1546,8 +1671,6 @@ class CdpBrowserTransport:
                     "navigation_failed",
                     "Ephemeral browser tab did not leave about:blank after navigation.",
                 ) from None
-
-            nav_host = (urlsplit(safe_url).hostname or "").lower()
 
             def _check_pending_terminal_events() -> None:
                 while pending_events:
@@ -1571,9 +1694,10 @@ class CdpBrowserTransport:
             def _check_extracted_page(url_val: str, html_val: str) -> None:
                 # A human-verification page outranks anything else that can fail the load.
                 if nav_host in KNOWN_MARKETPLACE_HOSTS:
-                    check_human_verification(
+                    check_human_verification_bounded(
                         url_val,
-                        html_val[: self._max_html_bytes],
+                        html_val,
+                        max_html_chars=self._max_html_bytes,
                         retry_after=tracker.retry_after,
                     )
                 _check_pending_terminal_events()

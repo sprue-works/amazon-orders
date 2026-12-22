@@ -8,7 +8,11 @@ from urllib.parse import unquote, urlsplit
 
 from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, NavigableString, Tag, XMLParsedAsHTMLWarning
 
-from amazon_orders.html.detectors import _is_hidden_element
+from amazon_orders.html.detectors import (
+    _ROOT_VIEW_SELECTORS,
+    _is_hidden_element,
+    _page_title_and_h1_text,
+)
 
 from .errors import AmazonObjectionError, BrowserFetchError
 from .transport import FetchedPage
@@ -105,24 +109,54 @@ _AUTH_INPUT_NAMES: frozenset[str] = frozenset(
     }
 )
 
-_KNOWN_ORDER_PAGE_SELECTOR = (
-    "#orderDetails, .order-details, #od-subtotals, .od-order-summary, "
-    "#ordersContainer, .order-history, .orders-list, "
-    "#printable-invoice, .printable-invoice, "
-    "#transactions-table, .transactions-container, .related-transactions, "
-    "#grocery-order, .grocery-order"
+_KNOWN_ORDER_PAGE_SELECTOR = ", ".join(
+    selector for _view, selector in _ROOT_VIEW_SELECTORS
 )
 
-
-# Order content that can quote arbitrary product titles. Order cards are excluded individually so
-# a challenge shown next to them still counts; other order views are excluded as a whole.
+# Order content that can quote arbitrary product titles. Order cards and item rows are excluded
+# individually so a challenge shown next to them still counts; other order views are excluded as
+# a whole while interactive challenge forms/dialogs inside them are still inspected.
 _ORDER_CARD_SELECTOR = ".order-card, .js-order-card, [data-component='order-card'], article.order"
+_ITEM_ROW_SELECTOR = (
+    ".item-row, .order-item, [data-component='order-item'], "
+    "table.items tbody tr, table.items-ordered tbody tr, tr.item-row, li.order-item"
+)
 _PRODUCT_TEXT_SELECTOR = (
     "a[href*='/dp/'], a[href*='/gp/product/'], a[href*='/gp/aw/d/'], "
+    ".item-title, .product-title, .yohtmlc-product-title, [data-component='item-title'], "
     ".a-carousel-container, .a-carousel"
 )
-_DIALOG_SELECTOR = "[role='dialog'], [role='alertdialog'], .a-modal-scroller"
+_INTERACTIVE_CHALLENGE_SELECTOR = (
+    "[role='dialog'], [role='alertdialog'], .a-modal-scroller, .auth-workflow, form"
+)
+_ORDER_PAGE_TITLE_TOKENS: tuple[str, ...] = (
+    "amazon fresh",
+    "whole foods",
+    "grocery order",
+    "fresh order",
+    "related transactions",
+    "your payments - transactions",
+    "payment transactions",
+    "credit card transactions",
+    "printable order summary",
+    "final details for order",
+    "digital order",
+    "order details",
+    "your orders",
+    "order history",
+)
 _ORDER_ID_RE = re.compile(r"\b(?:[A-Z]\d{2}|\d{3})-\d{7}-\d{7}\b", re.ASCII)
+
+# Bounded-memory regex for structural CAPTCHA markers anywhere in an oversized HTML document.
+_STRUCTURAL_CAPTCHA_HTML_RE = re.compile(
+    r"(?is)(?:"
+    r"<title\b[^>]*>[^<]{0,200}(?:robot\s+check|bot\s+check|amazon\s+captcha|"
+    r"human\s+verification|verify\s+you\s+are\s+human|are\s+you\s+a\s+robot)[^<]{0,200}</title>"
+    r"|<form\b[^>]{0,1000}\baction\s*=\s*[\"']?[^\"'\s>]{0,500}(?:validatecaptcha|/captcha)"
+    r"|<input\b[^>]{0,1000}\b(?:id\s*=\s*[\"']?captchacharacters|name\s*=\s*[\"']?field-keywords-captcha)\b"
+    r"|\bid\s*=\s*[\"']?(?:captcha-container|amzn-captcha-verify-button)\b"
+    r")"
+)
 
 _CAPTCHA_MESSAGE = (
     "Amazon presented a CAPTCHA or human-verification challenge; stopped immediately with no retry."
@@ -145,6 +179,34 @@ def http_objection(http_status: int | None, retry_after: str | None) -> AmazonOb
         return None
     code, message = _HTTP_OBJECTIONS[http_status]
     return AmazonObjectionError(code, message, retry_after=retry_after)
+
+
+def url_objection(url: str | None, retry_after: str | None = None) -> AmazonObjectionError | None:
+    """Return `captcha_detected` if `url` is an explicit Amazon CAPTCHA path, else `None`."""
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return None
+    if not _is_amazon_host(host):
+        return None
+    decoded_path = unquote(parts.path or "").lower()
+    if any(marker in decoded_path for marker in _CAPTCHA_PATH_MARKERS):
+        return AmazonObjectionError("captcha_detected", _CAPTCHA_MESSAGE, retry_after=retry_after)
+    return None
+
+
+def make_objection(code: str, retry_after: str | None = None) -> AmazonObjectionError:
+    """Construct an `AmazonObjectionError` from a closed objection code (`http_429`/`http_503`/`captcha_detected`)."""
+    if code == "http_429":
+        return AmazonObjectionError("http_429", _HTTP_OBJECTIONS[429][1], retry_after=retry_after)
+    if code == "http_503":
+        return AmazonObjectionError("http_503", _HTTP_OBJECTIONS[503][1], retry_after=retry_after)
+    if code == "captcha_detected":
+        return AmazonObjectionError("captcha_detected", _CAPTCHA_MESSAGE, retry_after=retry_after)
+    raise BrowserFetchError("invalid_config", "Unknown Amazon objection code.") from None
 
 
 def _norm(text: str) -> str:
@@ -216,22 +278,83 @@ def _has_human_check_text(text: str) -> bool:
     )
 
 
+def _has_order_id(soup: BeautifulSoup) -> bool:
+    if _ORDER_ID_RE.search(soup.get_text(" ", strip=True)) is not None:
+        return True
+    for tag in soup.find_all(attrs={"data-order-id": True}):
+        val = tag.get("data-order-id")
+        if isinstance(val, str) and _ORDER_ID_RE.search(val) is not None:
+            return True
+    return False
+
+
+def _is_title_recognized_order_page(soup: BeautifulSoup) -> bool:
+    """True when the page carries an order ID and matches the view detector's title/h1 fallback."""
+    if not _has_order_id(soup):
+        return False
+    page_titles = _page_title_and_h1_text(soup)
+    if not page_titles:
+        return False
+    if any(tok in page_titles for tok in _ORDER_PAGE_TITLE_TOKENS):
+        return True
+    return "invoice" in page_titles and "order" in page_titles
+
+
+def _has_challenge_heading(root: Tag, excluded: set[int]) -> bool:
+    """Check visible h1/h2 headings under `root`, skipping subtrees in `excluded`."""
+    for heading in root.find_all(["h1", "h2"]):
+        cur: Tag | None = heading
+        skip = False
+        while isinstance(cur, Tag):
+            if id(cur) in excluded:
+                skip = True
+                break
+            if cur is root:
+                break
+            cur = cur.parent if isinstance(cur.parent, Tag) else None
+        if skip:
+            continue
+        h_text = _text_without(heading, excluded)
+        if any(phrase in h_text for phrase in _CAPTCHA_TITLE_PHRASES):
+            return True
+    return False
+
+
 def _has_human_check_prompt(soup: BeautifulSoup) -> bool:
     """Look for challenge wording outside order content, where a product title could contain it."""
     product_text = {id(tag) for tag in soup.select(_PRODUCT_TEXT_SELECTOR)}
-    order_content = {id(tag) for tag in soup.select(_ORDER_CARD_SELECTOR)}
-    if not order_content and _ORDER_ID_RE.search(soup.get_text(" ", strip=True)) is not None:
+    item_rows = {id(tag) for tag in soup.select(_ITEM_ROW_SELECTOR)}
+    order_cards = {id(tag) for tag in soup.select(_ORDER_CARD_SELECTOR)}
+
+    order_content: set[int] = set(order_cards)
+    if not order_content and _has_order_id(soup):
         # Without an order ID on the page, a container may hold the challenge itself.
         order_content = {id(tag) for tag in soup.select(_KNOWN_ORDER_PAGE_SELECTOR)}
-    if _has_human_check_text(_text_without(soup, product_text | order_content)):
-        return True
 
-    # A challenge dialog can be rendered inside the order container.
-    return any(
-        dialog.find(["input", "button", "iframe"]) is not None
-        and _has_human_check_text(_text_without(dialog, product_text | order_content))
-        for dialog in soup.select(_DIALOG_SELECTOR)
-    )
+    outer_excluded = product_text | item_rows | order_content
+    # Only skip the outer free-text check when a page with an order ID was recognized solely
+    # via its <title>/<h1> fallback (with no structural order container or card to exclude).
+    skip_outer_free_text = not order_content and _is_title_recognized_order_page(soup)
+    if not skip_outer_free_text:
+        if _has_human_check_text(_text_without(soup, outer_excluded)) or _has_challenge_heading(
+            soup, outer_excluded
+        ):
+            return True
+
+    # A challenge dialog or verification form can be rendered inside an order container
+    # (or on a title-recognized order page). Exclude product titles, item rows, and nested
+    # order containers inside it so product-quoting dialogs or outer forms never false-positive.
+    inner_excluded = product_text | item_rows | order_cards | order_content
+    for container in soup.select(_INTERACTIVE_CHALLENGE_SELECTOR):
+        if id(container) in inner_excluded:
+            continue
+        if container.find(["input", "button", "iframe"]) is None:
+            continue
+        if _has_human_check_text(
+            _text_without(container, inner_excluded)
+        ) or _has_challenge_heading(container, inner_excluded):
+            return True
+    return False
 
 
 def _is_human_check_dom(soup: BeautifulSoup, title_text: str) -> bool:
@@ -271,21 +394,48 @@ def check_human_verification(
     if not _is_amazon_host(host):
         return None
 
-    decoded_path = unquote(parts.path or "").lower()
-    if any(marker in decoded_path for marker in _CAPTCHA_PATH_MARKERS):
-        raise AmazonObjectionError("captcha_detected", _CAPTCHA_MESSAGE, retry_after=retry_after)
+    url_obj = url_objection(url, retry_after=retry_after)
+    if url_obj is not None:
+        raise url_obj
     soup, title_text = _parse_visible_soup(html)
     if _is_human_check_dom(soup, title_text):
         raise AmazonObjectionError("captcha_detected", _CAPTCHA_MESSAGE, retry_after=retry_after)
     return soup, title_text
 
 
+def check_human_verification_bounded(
+    url: str,
+    html: str,
+    *,
+    max_html_chars: int,
+    retry_after: str | None = None,
+) -> None:
+    """Check human verification using a bounded DOM parse plus O(1)-memory structural scan if oversized."""
+    url_obj = url_objection(url, retry_after=retry_after)
+    if url_obj is not None:
+        raise url_obj
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return
+    if not _is_amazon_host(host):
+        return
+    check_human_verification(url, html[:max_html_chars], retry_after=retry_after)
+    if len(html) > max_html_chars and _STRUCTURAL_CAPTCHA_HTML_RE.search(html) is not None:
+        raise AmazonObjectionError("captcha_detected", _CAPTCHA_MESSAGE, retry_after=retry_after)
+
+
 def check_objection(page: FetchedPage, *, max_html_chars: int) -> None:
-    """Raise if `page` is an Amazon objection, inspecting at most `max_html_chars` of its HTML."""
+    """Raise if `page` is an Amazon objection, using bounded DOM parsing plus structural scan."""
     objection = http_objection(page.http_status, page.retry_after)
     if objection is not None:
         raise objection
-    check_human_verification(page.url, page.html[:max_html_chars], retry_after=page.retry_after)
+    check_human_verification_bounded(
+        page.url,
+        page.html,
+        max_html_chars=max_html_chars,
+        retry_after=page.retry_after,
+    )
 
 
 def _check_final_url(url: str, *, expected_marketplace: str) -> None:
@@ -408,6 +558,9 @@ def check_fetched_page(page: FetchedPage, *, marketplace: str) -> None:
 __all__ = [
     "check_fetched_page",
     "check_human_verification",
+    "check_human_verification_bounded",
     "check_objection",
     "http_objection",
+    "make_objection",
+    "url_objection",
 ]
