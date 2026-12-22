@@ -39,7 +39,7 @@ from amazon_orders.contract.models import _validate_namespace
 from amazon_orders.sources import PageDocument, PageFetcher, PageView
 
 from .errors import HtmlParseError
-from .parsers import breakdown_reconciles, parse_page
+from .parsers import breakdown_reconciles, line_totals_contradict, parse_page
 from .types import ParsedOrderView, ParsedPage, ParsedTransactionRow
 
 _TModel = TypeVar("_TModel")
@@ -587,6 +587,11 @@ def _merge_order_views(
 
     # An item table nobody could read (`()`) must not hide lines another view has.
     lines_winner = _pick_best_view_for_section([v for v in ordered_views if v.lines] or ordered_views, "lines")
+    # A Fresh page checks its lines against its own item count and subtotal, and flags weights. Another view
+    # that merely lists items must not replace those lines or their coverage, only fill gaps in them.
+    fresh_views = [v for v in ordered_views if v.view == "grocery_order_details" and v.lines]
+    if fresh_views:
+        lines_winner = max(fresh_views, key=lambda v: _parse_utc_sort_key(v.observed_at))
     dg_winner = _pick_best_view_for_section(ordered_views, "delivery_groups")
     adj_winner = _pick_best_view_for_section(ordered_views, "adjustments")
     if adj_winner.coverage.adjustments is not None and adj_winner.coverage.adjustments.state == "partial":
@@ -618,7 +623,8 @@ def _merge_order_views(
             selected_dgs = remapped
             dgs_source_view = dg_winner
         elif (
-            dg_winner.lines is not None
+            not fresh_views
+            and dg_winner.lines is not None
             and _COVERAGE_RANK[dg_winner.coverage.lines.state] >= _COVERAGE_RANK[lines_cov.state]
         ):
             lines_winner = dg_winner
@@ -638,12 +644,12 @@ def _merge_order_views(
             base_view=lines_winner,
         )
 
-    # A Fresh page checks its lines against its own item count and subtotal, and flags weights. When that
-    # fails, another view that merely lists items cannot make the lines complete.
-    fresh_states = {
-        v.coverage.lines.state for v in ordered_views if v.view == "grocery_order_details" and v.lines is not None
-    }
-    if lines_cov.state == "complete" and fresh_states == {"partial"}:
+    # Totals can come from another Fresh snapshot: never call lines complete beside a different subtotal.
+    if (
+        fresh_views
+        and lines_cov.state == "complete"
+        and line_totals_contradict(lines_winner.lines or (), totals_winner.totals)
+    ):
         lines_cov = CoverageEntry(
             state="partial",
             scope=lines_cov.scope,
@@ -774,7 +780,7 @@ def _merge_order_views(
     for v in reversed(ordered_views):
         for k, val in v.extensions_amazon:
             ext_amazon[k] = val
-    if selected_lines is not None and not _is_unsupported(lines_winner) and lines_winner.view != "order_history":
+    if selected_lines and not _is_unsupported(lines_winner) and lines_winner.view != "order_history":
         ext_amazon.pop("unsupported_layout", None)
 
     ts_candidates = [v.observed_at for v in ordered_views]

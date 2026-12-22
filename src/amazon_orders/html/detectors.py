@@ -229,9 +229,13 @@ def _show_fresh_sections(soup: BeautifulSoup) -> None:
     The page ships both sections in a holder that its scripts empty later. Only the sections themselves
     are kept; their hidden siblings, and hidden elements inside them, are still removed.
     """
-    if soup.select_one("#ufpo-od-main-section") is None or any(
-        soup.select_one(selector) is not None for _, selector in _ROOT_VIEW_SELECTORS
-    ):
+    if any(soup.select_one(selector) is not None for _, selector in _ROOT_VIEW_SELECTORS):
+        return
+    # Any weight, even a hidden one, means the item is priced by weight. Keep it as plain cell text.
+    for section_el in select_fresh_sections(soup, FRESH_ITEM_SECTION):
+        for cell in section_el.select(".ufpo-item-weight-column[role='gridcell']"):
+            cell.string = _norm_space(cell.get_text(" ", strip=True))
+    if soup.select_one("#ufpo-od-main-section") is None:
         return
     for section in (FRESH_ITEM_SECTION, FRESH_SUMMARY_SECTION):
         for el in select_fresh_sections(soup, section):
@@ -262,9 +266,6 @@ def strip_private_and_active_nodes(soup: BeautifulSoup) -> BeautifulSoup:
                 tag.decompose()
                 continue
         if _is_hidden_element(tag):
-            # A hidden weight still means the item is weight-priced. Its text is only tested for blankness.
-            if tag.get_text(strip=True) and tag.find_parent(class_="ufpo-item-weight-column") is not None:
-                continue
             tag.decompose()
             continue
         if tag.name == "dt":
@@ -283,6 +284,7 @@ def strip_private_and_active_nodes(soup: BeautifulSoup) -> BeautifulSoup:
                 nxt is not None
                 and isinstance(nxt, Tag)
                 and nxt.name in {"div", "p", "ul", "ol", "section"}
+                and nxt.select_one(" ".join(FRESH_ITEM_SECTION)) is None
                 and nxt.find(
                     class_=re.compile(r"order-summary|items|shipment|totals|payment|order-header", re.I)
                 )

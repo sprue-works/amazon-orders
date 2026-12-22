@@ -910,6 +910,38 @@ def test_integers_in_incomplete_fresh_rows_are_masked(problem: str) -> None:
     assert [f.code for f in audit_sanitized_html(str(out))] == ["disallowed_text_node"]
 
 
+@pytest.mark.parametrize("problem", ["nested_cell", "alert", "table", "list", "id"])
+def test_integers_nested_in_fresh_quantity_cells_are_masked(problem: str) -> None:
+    soup = BeautifulSoup(_fresh_html(), "html.parser")
+    cells = soup.find(id="synthetic-row-1").select("[role='gridcell']")
+    markup = {
+        "nested_cell": '<span role="gridcell">742</span>',
+        "alert": '<span class="a-alert">742</span>',
+        "table": "<table><tr><td>742</td></tr></table>",
+        "list": "<ul><li>742</li></ul>",
+        "id": '<span id="delivery-destination">742</span>',
+    }[problem]
+    if problem == "nested_cell":
+        cells[2].decompose()
+        target = cells[1]
+    else:
+        target = cells[2]
+        target.clear()
+    target.append(BeautifulSoup(markup, "html.parser"))
+    assert "742" not in sanitize_html(str(soup)).html
+    # The same structure in otherwise clean output must fail the audit on its own.
+    out = BeautifulSoup(sanitize_html(_fresh_html()).html, "html.parser")
+    clean = out.select_one(".ufpo-item-list-table [role='gridcell']").find_parent(attrs={"role": "row"})
+    out_cells = clean.select("[role='gridcell']")
+    if problem == "nested_cell":
+        out_cells[2].decompose()
+        out_cells[1].append(BeautifulSoup(markup, "html.parser"))
+    else:
+        out_cells[2].clear()
+        out_cells[2].append(BeautifulSoup(markup, "html.parser"))
+    assert "disallowed_text_node" in [f.code for f in audit_sanitized_html(str(out))]
+
+
 # ---------------------------------------------------------------------------
 # Independent Allowlist Audit Tests
 # ---------------------------------------------------------------------------

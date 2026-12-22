@@ -1251,6 +1251,19 @@ def _charged_text(el: Tag) -> str:
     return _norm_space(" ".join(_charged_strings(el)))
 
 
+def _parse_one_amount(parts: Sequence[str]) -> tuple[Decimal, str] | None:
+    """Parse strings that together are exactly one amount, such as "$", "12", ".49". Otherwise return None."""
+    text = ""
+    for part in filter(None, parts):
+        if text and text[-1].isdigit() and part[0].isdigit():
+            # "$12<sup>49</sup>" shows a price without its decimal point, so its value is unclear.
+            return None
+        # A currency code needs a space ("USD", "10.99"); a split number must not get one.
+        apart = text and ((text[-1].isalpha() and part[0].isdigit()) or (text[-1].isdigit() and part[0].isalpha()))
+        text += f" {part}" if apart else part
+    return _parse_money(text, full_match_only=True)
+
+
 def _extract_item_line(
     item_el: Tag,
     *,
@@ -1456,13 +1469,13 @@ def _extract_summary_rows(
             )
 
             label_text = ""
-            amount_text = ""
+            amount_parts: list[str] = []
 
             if row_el.name == "tr":
                 cells = row_el.find_all(["th", "td"], recursive=False)
                 if len(cells) >= 2:
                     label_text = _norm_space(cells[0].get_text(" ", strip=True)).rstrip(":")
-                    amount_text = _charged_text(cells[-1])
+                    amount_parts = _charged_strings(cells[-1])
             else:
                 label_el = row_el.select_one(".summary-label, .od-line-item-row-label, .label")
                 value_el = row_el.select_one(".summary-value, .od-line-item-row-content, .value, .amount")
@@ -1473,25 +1486,20 @@ def _extract_summary_rows(
                         value_el = direct_cols[-1]
                 if label_el is not None and value_el is not None and label_el is not value_el:
                     label_text = _norm_space(label_el.get_text(" ", strip=True)).rstrip(":")
-                    amount_text = _charged_text(value_el)
+                    amount_parts = _charged_strings(value_el)
                 else:
-                    full = _charged_text(row_el)
-                    if ":" in full:
-                        left, right = full.split(":", 1)
-                        label_text = left.strip()
-                        amount_text = right.strip()
+                    parts = _charged_strings(row_el)
+                    colon = next((i for i, part in enumerate(parts) if ":" in part), None)
+                    if colon is not None:
+                        left, right = parts[colon].split(":", 1)
+                        label_text = _norm_space(" ".join([*parts[:colon], left]))
+                        amount_parts = [right.strip(), *parts[colon + 1 :]]
 
             if not label_text:
                 continue
-            if not amount_text:
-                # Labeled empty summary value (e.g. "Tax:") counts as unresolved so coverage stays conservative
-                unparseable_count += 1
-                continue
-            parsed = _parse_money(amount_text, full_match_only=True)
+            parsed = _parse_one_amount(amount_parts)
             if parsed is None:
-                parsed = _parse_money(amount_text)
-            if parsed is None:
-                # Track unparseable summary value (e.g. "Tax: TBD") so coverage & basis stay conservative!
+                # Count an empty or unclear value (e.g. "Tax: TBD") so coverage & basis stay conservative!
                 unparseable_count += 1
                 continue
             rows.append((label_text, parsed[0], parsed[1], explicit_basis))
@@ -2985,30 +2993,26 @@ _FRESH_PLACED_RE = re.compile(
 _ITEM_SUBTOTAL_LABELS: frozenset[str] = frozenset({"item(s) subtotal", "items subtotal", "item subtotal"})
 
 
-def _parse_whole_charged_money(els: Sequence[Tag]) -> tuple[Decimal, str] | None:
-    """Parse text that, without struck-through content, is exactly one amount. Otherwise return None."""
-    parts = [text for el in els for text in _charged_strings(el)]
-    # "$12<sup>49</sup>" has no decimal point to join on, so digits that meet across elements are unclear.
-    if any(left[-1].isdigit() and right[0].isdigit() for left, right in zip(parts, parts[1:])):
-        return None
-    return _parse_money("".join(parts), full_match_only=True)
-
-
 def _take_fresh_section(soup: BeautifulSoup, section: tuple[str, str]) -> Tag | None:
-    """Return the one Fresh section with its decoys and nested tables removed, or None when unclear."""
+    """Return the one Fresh section without its decoys and foreign tables, or None when unclear."""
     found = select_fresh_sections(soup, section)
+    for el in found:
+        _drop_fresh_decoys(el, keep=section[1])
     contents = {
         (_norm_space(el.get_text(" ", strip=True)), tuple(str(a["href"]) for a in el.find_all("a", href=True)))
         for el in found
     }
-    if len(contents) != 1:
-        return None
-    root = found[0]
-    nested_tables = ", ".join(f"{section[1]} {inner}" for inner in ("table", "[role='table']", "[role='grid']"))
-    for el in root.select(f"{FRESH_DECOY_SELECTOR}, {nested_tables}"):
-        if not el.decomposed:
+    return found[0] if len(contents) == 1 else None
+
+
+def _drop_fresh_decoys(root: Tag, *, keep: str | None = None) -> None:
+    """Remove alerts, carousels, and every table in `root` other than the one that holds `keep`."""
+    kept = {id(p) for el in (root.select(keep) if keep else ()) for p in (el, *el.parents)}
+    decoys = [(el, True) for el in root.select(FRESH_DECOY_SELECTOR)]
+    tables = [(el, False) for el in root.select("table, [role='table'], [role='grid']")]
+    for el, always in decoys + tables:
+        if not el.decomposed and (always or id(el) not in kept):
             el.decompose()
-    return root
 
 
 def _fresh_columns_match(table: Tag) -> bool:
@@ -3027,10 +3031,33 @@ def _fresh_row_cells(row: Tag) -> list[Tag] | None:
         len(cells) != 5
         or "ufpo-item-image-column" not in (cells[0].get("class") or [])
         or "ufpo-item-weight-column" not in (cells[3].get("class") or [])
-        or any(cell.find(attrs={"role": ["row", "gridcell"]}) is not None for cell in cells)
+        or row.select_one("[role='row']") is not None
+        or any(cell.select_one("[role='gridcell']") is not None for cell in cells)
     ):
         return None
     return cells
+
+
+# A leading phrase only: product names such as "Meal Replacement Shake" use the same words.
+_SUBSTITUTION_RE = re.compile(
+    r"\A(?:(?:substituted|substitution|replacement)\s+for|replaced\s+(?:by|with))\b", re.IGNORECASE
+)
+
+
+def _fresh_title_and_product(title_cell: Tag) -> tuple[str, tuple[ProductId, ...]] | None:
+    """Read a title cell that holds one product link and nothing else, or return None.
+
+    Other text or links may describe a substitution, where the link names a product that was not delivered.
+    """
+    links = [(a, pids) for a in title_cell.find_all("a", href=True) if (pids := _extract_product_ids_from_anchor(a))]
+    if len(links) != 1:
+        return None
+    link, product_ids = links[0]
+    text = _norm_space(link.get_text(" ", strip=True))
+    if _norm_space(title_cell.get_text(" ", strip=True)) != text or _SUBSTITUTION_RE.match(text):
+        return None
+    title = _clean_allowlisted_text(text)
+    return (title, product_ids) if title is not None else None
 
 
 def _extract_fresh_lines(
@@ -3059,26 +3086,19 @@ def _extract_fresh_lines(
             continue
         _, title_cell, quantity_cell, weight_cell, total_cell = cells
 
-        links = [(a, pids) for a in title_cell.find_all("a", href=True) if (pids := _extract_product_ids_from_anchor(a))]
-        products = {pids for _, pids in links}
-        title: str | None = None
-        if len(products) == 1:
-            texts = (_clean_allowlisted_text(a.get_text(" ", strip=True)) for a, _ in links)
-            title = next((text for text in texts if text is not None), None)
-        elif not products:
-            title = _clean_allowlisted_text(title_cell.get_text(" ", strip=True))
-        kwargs: dict[str, object] = {"id": f"l{len(lines) + 1}", "title": title, "quantity": None}
-        if len(products) == 1:
-            kwargs["product_ids"] = next(iter(products))
+        product = _fresh_title_and_product(title_cell)
+        kwargs: dict[str, object] = {"id": f"l{len(lines) + 1}", "title": None, "quantity": None}
+        if product is not None:
+            kwargs["title"], kwargs["product_ids"] = product
         quantity_text = _norm_space(quantity_cell.get_text(" ", strip=True))
         if _ASCII_POS_INT_RE.fullmatch(quantity_text):
             kwargs["quantity"] = int(quantity_text)
-        total = _parse_whole_charged_money([total_cell])
+        total = _parse_one_amount(_charged_strings(total_cell))
         if total is not None and total[0] >= 0:
             kwargs["extended_price"] = {"amount": total[0], "currency": total[1]}
         # Weight-priced items have not been seen, so how weight relates to the total is unknown.
         has_weight = bool(_norm_space(weight_cell.get_text(" ", strip=True)))
-        if has_weight or title is None or len(products) != 1 or len(kwargs) != 5 or kwargs["quantity"] is None:
+        if has_weight or len(kwargs) != 5 or kwargs["quantity"] is None:
             all_read = False
         lines.append(_build(OrderLine, kwargs, source_label=source_label, view=view))
     return tuple(lines), all_read
@@ -3100,12 +3120,26 @@ def _fresh_lines_add_up(
     if count_m is None or sum(ln.quantity or 0 for ln in lines) != int(count_m.group(1) or count_m.group(2)):
         return False
     subtotals = [(dec, cur) for label, dec, cur, _ in summary_rows if label.lower() in _ITEM_SUBTOTAL_LABELS]
+    return len(subtotals) == 1 and _line_totals_match(lines, *subtotals[0])
+
+
+def _line_totals_match(lines: Sequence[OrderLine], subtotal: Decimal, currency: str) -> bool:
     prices = [ln.extended_price for ln in lines if ln.extended_price is not None]
-    if len(subtotals) != 1 or {p.currency for p in prices} != {subtotals[0][1]}:
+    if {p.currency for p in prices} != {currency}:
         return False
     with localcontext() as ctx:
         ctx.prec = MAX_DECIMAL_DIGITS + 20
-        return sum((p.amount for p in prices), Decimal("0")) == subtotals[0][0]
+        return sum((p.amount for p in prices), Decimal("0")) == subtotal
+
+
+def line_totals_contradict(lines: Sequence[OrderLine], totals: Sequence[OrderTotal] | None) -> bool:
+    """Return True when a stated item subtotal differs from the sum of the line totals."""
+    return any(
+        t.scope == "order"
+        and t.label.lower().strip() in _ITEM_SUBTOTAL_LABELS
+        and not _line_totals_match(lines, t.value.amount, t.value.currency)
+        for t in totals or ()
+    )
 
 
 def _extract_fresh_summary_rows(
@@ -3114,7 +3148,12 @@ def _extract_fresh_summary_rows(
     """Read the Fresh summary `dt`/`dd` pairs in the row format `_classify_summary_and_tenders` takes."""
     rows: list[tuple[str, Decimal, str, str | None]] = []
     unparseable = 0
-    for dt_el in summary.select(f"{FRESH_SUMMARY_SECTION[1]} dt"):
+    lists = summary.select(FRESH_SUMMARY_SECTION[1])
+    if len(lists) != 1:
+        return [], len(lists)
+    for dt_el in lists[0].select("dt"):
+        if dt_el.find_parent("dl") is not lists[0]:
+            continue
         values: list[Tag] = []
         sib = dt_el.find_next_sibling()
         while sib is not None and sib.name == "dd":
@@ -3123,7 +3162,7 @@ def _extract_fresh_summary_rows(
         label = _norm_space(dt_el.get_text(" ", strip=True)).rstrip(":").strip()
         if not label and not any(_norm_space(v.get_text(" ", strip=True)) for v in values):
             continue
-        parsed = _parse_whole_charged_money(values)
+        parsed = _parse_one_amount([text for v in values for text in _charged_strings(v)])
         if not label or parsed is None:
             unparseable += 1
             continue
@@ -3185,10 +3224,10 @@ def _parse_fresh_order_details(
         ) from None
 
     order_id = _extract_order_id_from_page(summary, source_label=source_label, view=view)
-    statuses = {
-        _norm_space(el.get_text(" ", strip=True))
-        for el in select_outside_decoys(soup, "#ufpo-order-status-secondary")
-    }
+    statuses: set[str] = set()
+    for status_el in select_outside_decoys(soup, "#ufpo-order-status-secondary"):
+        _drop_fresh_decoys(status_el)
+        statuses.add(_norm_space(status_el.get_text(" ", strip=True)))
     lines_state: Literal["unknown", "partial", "complete"] = "unknown"
     if out_lines is not None and items_root is not None:
         complete = all_read and _fresh_lines_add_up(out_lines, items_root=items_root, summary_rows=summary_rows)
