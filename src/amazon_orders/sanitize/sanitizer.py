@@ -1242,6 +1242,11 @@ def _is_ordered_at_line(norm: str) -> bool:
     return m is not None and _is_valid_calendar_date(m.group("date"))
 
 
+def _role_parent(tag: Tag) -> Tag | None:
+    """Return the closest ancestor with a role that carries meaning."""
+    return tag.find_parent(lambda p: p.get("role") not in {None, "presentation"})
+
+
 def _is_fresh_count_node(node: NavigableString, norm: str) -> bool:
     """Return True for a small plain integer that is an Amazon Fresh item count or table quantity.
 
@@ -1256,30 +1261,37 @@ def _is_fresh_count_node(node: NavigableString, norm: str) -> bool:
     if not _FRESH_QUANTITY_RE.fullmatch(norm):
         return False
 
-    cell = parent if parent.get("role") == "gridcell" else parent.find_parent(attrs={"role": "gridcell"})
-    row = cell.find_parent(attrs={"role": "row"}) if cell is not None else None
+    # Only plain wrappers may stand between the integer and its cell.
+    cell = parent
+    while cell.get("role") != "gridcell":
+        if cell.name != "span" or cell.get("role") or cell.get("id") or cell.get("class"):
+            return False
+        if not isinstance(cell.parent, Tag):
+            return False
+        cell = cell.parent
+    row = _role_parent(cell)
     table = row.find_parent(class_="ufpo-item-list-table") if row is not None else None
-    if cell is None or row is None or table is None or table.find_parent(id="item-list-page") is None:
+    if row is None or row.get("role") != "row" or table is None or table.find_parent(id="item-list-page") is None:
         return False
     # Image, title, quantity, weight, total
     cells = row.find_all(attrs={"role": "gridcell"})
     if (
         len(cells) != 5
         or cells[2] is not cell
+        or any(_role_parent(c) is not row for c in cells)
         or _norm_text(cell.get_text()) != norm
         or "ufpo-item-image-column" not in (cells[0].get("class") or [])
         or "ufpo-item-weight-column" not in (cells[3].get("class") or [])
     ):
         return False
-    for ancestor in row.parents:
+    for ancestor in cell.parents:
         if ancestor is table:
             break
-        classes = " ".join(ancestor.get("class") or [])
-        if ancestor.get("role") in {"row", "table", "grid", "alert", "dialog"} or re.search(
-            r"a-(?:carousel|alert)", classes
-        ):
+        if ancestor is not row and ancestor.get("role") not in {None, "presentation"}:
             return False
-        if ancestor.get("id") == "ufpo-repeat-items-widget":
+        if ancestor.get("id") == "ufpo-repeat-items-widget" or re.search(
+            r"a-(?:carousel|alert)", " ".join(ancestor.get("class") or [])
+        ):
             return False
     headings = [
         _norm_text(h.get_text()).rstrip(":").casefold() for h in table.find_all(attrs={"role": "columnheader"})

@@ -118,7 +118,8 @@ Amazon Fresh order pages (`/uff/your-account/order-details`) produce ordinary `o
 - **Lines** have a title, ASIN, quantity and `extended_price` (the line total). The page shows no unit price, so none is emitted.
 - **Delivery fee** is an adjustment of type `shipping`, using the amount charged (`0.00` when waived), never the struck-through original.
 - **Driver tip** is an adjustment of type `tip`. It counts toward the Grand Total.
-- **Line coverage** is `complete` only when the quantities add up to the page's item count and the line totals add up to the item subtotal. An item with a weight, or a row that is not fully understood, makes it `partial`, and combining the page with an invoice does not raise it.
+- **Line coverage** is `complete` only when the quantities add up to the page's item count and the line totals add up to the item subtotal. An item with a weight, or a row that is not fully understood, makes it `partial`. Other pages of the same order, such as the invoice, can only fill in missing fields.
+- **Unclear products** have no title or ASIN, for example when the title cell also mentions a substitution.
 
 Other grocery layouts, such as Whole Foods Market, are not parsed. Their records carry `extensions.amazon.unsupported_layout: "grocery"` with unknown coverage.
 
