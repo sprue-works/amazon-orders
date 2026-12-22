@@ -1264,7 +1264,7 @@ def _is_fresh_count_node(node: NavigableString, norm: str) -> bool:
     # Only plain wrappers may stand between the integer and its cell.
     cell = parent
     while cell.get("role") != "gridcell":
-        if cell.name != "span" or cell.get("role") or cell.get("id") or cell.get("class"):
+        if cell.name != "span" or cell.attrs:
             return False
         if not isinstance(cell.parent, Tag):
             return False
@@ -1284,13 +1284,16 @@ def _is_fresh_count_node(node: NavigableString, norm: str) -> bool:
         or "ufpo-item-weight-column" not in (cells[3].get("class") or [])
     ):
         return False
-    for ancestor in cell.parents:
-        if ancestor is table:
-            break
-        if ancestor is not row and ancestor.get("role") not in {None, "presentation"}:
+    in_table = True
+    for el in (cell, *cell.parents):
+        if el is table:
+            in_table = False
+        if in_table and (el.name == "table" or el.get("role") not in {None, "presentation", "gridcell", "row"}):
             return False
-        if ancestor.get("id") == "ufpo-repeat-items-widget" or re.search(
-            r"a-(?:carousel|alert)", " ".join(ancestor.get("class") or [])
+        if (
+            el.get("role") in {"alert", "alertdialog", "dialog"}
+            or el.get("id") == "ufpo-repeat-items-widget"
+            or re.search(r"a-(?:carousel|alert)", " ".join(el.get_attribute_list("class", [])))
         ):
             return False
     headings = [

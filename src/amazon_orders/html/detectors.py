@@ -229,12 +229,19 @@ def _show_fresh_sections(soup: BeautifulSoup) -> None:
     The page ships both sections in a holder that its scripts empty later. Only the sections themselves
     are kept; their hidden siblings, and hidden elements inside them, are still removed.
     """
-    if any(soup.select_one(selector) is not None for _, selector in _ROOT_VIEW_SELECTORS):
+    # A hidden regular container is about to be removed, so it says nothing about the page.
+    if any(
+        not any(_is_hidden_element(p) for p in (el, *el.parents))
+        for _, selector in _ROOT_VIEW_SELECTORS
+        for el in soup.select(selector)
+    ):
         return
-    # Any weight, even a hidden one, means the item is priced by weight. Keep it as plain cell text.
+    # Any weight, even a hidden one, means the item is priced by weight. Keep it as plain cell text, and
+    # keep the column itself when it is hidden, because rows are read by position.
     for section_el in select_fresh_sections(soup, FRESH_ITEM_SECTION):
-        for cell in section_el.select(".ufpo-item-weight-column[role='gridcell']"):
+        for cell in section_el.select(".ufpo-item-weight-column:is([role='gridcell'], [role='columnheader'])"):
             cell.string = _norm_space(cell.get_text(" ", strip=True))
+            cell.attrs = {"class": ["ufpo-item-weight-column"], "role": cell["role"]}
     if soup.select_one("#ufpo-od-main-section") is None:
         return
     for section in (FRESH_ITEM_SECTION, FRESH_SUMMARY_SECTION):
