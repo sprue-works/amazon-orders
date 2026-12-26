@@ -3681,6 +3681,36 @@ def _has_pagination_controls(soup: BeautifulSoup) -> bool:
     return False
 
 
+_TX_GROUP_DATE_CLASS = "apx-transaction-date-container"
+_TX_GROUP_HEADER_CLASS = "apx-transactions-sleeve-header-container"
+
+
+def _find_tx_group_labels(
+    row: Tag, *, date_holders: set[int], header_holders: set[int]
+) -> tuple[Tag | None, Tag | None]:
+    """Return the nearest date block and group header before `row`, never looking into another group.
+
+    `date_holders` and `header_holders` hold the id() of every such block and of all its ancestors.
+    """
+    date_el: Tag | None = None
+    date_done = False
+    for level in (row, *row.parents):
+        for sib in level.previous_siblings:
+            if not isinstance(sib, Tag):
+                continue
+            classes = sib.get("class") or []
+            if _TX_GROUP_HEADER_CLASS in classes:
+                return date_el, sib
+            if id(sib) in header_holders:
+                return date_el, None  # `sib` wraps a whole other group
+            if not date_done and id(sib) in date_holders:
+                # A block that merely contains a date is another group's box: stop looking for a date there
+                date_done = True
+                if _TX_GROUP_DATE_CLASS in classes:
+                    date_el = sib
+    return date_el, None
+
+
 def _parse_related_transactions(
     soup: BeautifulSoup,
     *,
@@ -3850,6 +3880,10 @@ def _parse_related_transactions(
 
     rows: list[ParsedTransactionRow] = []
     covered_order_ids: set[str] = set(header_order_ids)
+    group_date_holders, group_header_holders = (
+        {id(holder) for el in soup.select(f".{cls}") for holder in (el, *el.parents)}
+        for cls in (_TX_GROUP_DATE_CLASS, _TX_GROUP_HEADER_CLASS)
+    )
 
     for row_idx, row_el in enumerate(row_els):
         # Never fabricate a charge or refund from a return/refund status-link row or order-summary row!
@@ -3874,6 +3908,13 @@ def _parse_related_transactions(
                     source_label=source_label,
                     view=view,
                 ) from None
+
+        group_date_el: Tag | None = None
+        group_header_el: Tag | None = None
+        if group_date_holders or group_header_holders:
+            group_date_el, group_header_el = _find_tx_group_labels(
+                row_el, date_holders=group_date_holders, header_holders=group_header_holders
+            )
 
         # Section-level status hint
         section_status: TransactionStatus = "unknown"
@@ -3901,7 +3942,16 @@ def _parse_related_transactions(
         else:
             status = section_status
 
-        if status == "unknown" and id(row_el) in widget_row_ids:
+        # The group header applies only when the row states no status of its own, not even an unfamiliar one
+        use_group_status = (
+            group_header_el is not None
+            and not (isinstance(status_attr, str) and status_attr.strip())
+            and (status_el is None or not _norm_space(status_el.get_text(" ", strip=True)))
+        )
+        if use_group_status:
+            status = "unknown"
+
+        if status == "unknown" and (use_group_status or id(row_el) in widget_row_ids):
             leaf_statuses: set[TransactionStatus] = set()
             saw_conflicting_unknown = False
             for leaf in row_el.find_all(["div", "span"]):
@@ -3919,6 +3969,8 @@ def _parse_related_transactions(
                     leaf_statuses.add(mapped)
             if not saw_conflicting_unknown and len(leaf_statuses) == 1:
                 status = next(iter(leaf_statuses))
+            elif use_group_status and group_header_el is not None and not saw_conflicting_unknown and not leaf_statuses:
+                status = _normalize_tx_status(group_header_el.get_text(" ", strip=True))
 
         # Date
         date_el = row_el.select_one(".tx-date, .transaction-date, td.date, [data-component='tx-date']")
@@ -3927,6 +3979,14 @@ def _parse_related_transactions(
             if date_el is not None
             else _parse_date(row_el.get_text(" ", strip=True), prefer_dmy=prefer_dmy)
         )
+        if (
+            tx_date is None
+            and group_date_el is not None
+            and (date_el is None or not _norm_space(date_el.get_text(" ", strip=True)))
+        ):
+            group_date_text = _norm_space(group_date_el.get_text(" ", strip=True))
+            if _EXACT_DATE_ONLY_RE.fullmatch(group_date_text):
+                tx_date = _parse_date(group_date_text, prefer_dmy=prefer_dmy)
 
         # Signed amount: collect ALL eligible dedicated amount cells (excluding allocation ancestors);
         # require exactly 1 unambiguous eligible amount cell!
