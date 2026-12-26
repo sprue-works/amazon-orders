@@ -32,7 +32,6 @@ _CHECKPOINT_PATH_RE = re.compile(r"\A(?:/-/[^/]+)?/+checkpoint(?:/|\Z)")
 
 # The whole label of a "prove you're human" checkbox, so a longer product title never matches.
 _HUMAN_CHECKBOX_LABEL_RE = re.compile(r"\Ai(?: a|')m human[\s.!]*\Z")
-_CHECKBOX_SELECTOR = "input[type='checkbox' i], [role='checkbox']"
 
 _AUTH_PATH_PREFIXES: tuple[str, ...] = (
     "/ap/",
@@ -43,6 +42,9 @@ _AUTH_FORM_ACTION_RE = re.compile(
     r"(?:^|/)(?:ap/|ax/|signin\b|cvf\b|mfa\b|verify\b|challenge\b)",
     re.IGNORECASE,
 )
+
+# Without the plain words `verify` and `challenge`, which a new human check could use too.
+_SIGN_IN_FORM_ACTION_RE = re.compile(r"(?:^|/)(?:ap/|ax/|signin\b|cvf\b|mfa\b)", re.IGNORECASE)
 
 # Matched against text whose curly apostrophes were normalized to "'".
 _CAPTCHA_TEXT_PHRASES: tuple[str, ...] = (
@@ -168,13 +170,7 @@ _STRUCTURAL_CAPTCHA_HTML_RE = re.compile(
     r"|<form\b[^>]{0,1000}\baction\s*=\s*[\"']?[^\"'\s>]{0,500}(?:validatecaptcha|/captcha)"
     r"|<input\b[^>]{0,1000}\b(?:id\s*=\s*[\"']?captchacharacters|name\s*=\s*[\"']?field-keywords-captcha)\b"
     r"|\bid\s*=\s*[\"']?(?:captcha-container|amzn-captcha-verify-button|tmms-challenge|checkpointform)\b"
-    r"|<form\b[^>]{0,1000}\baction\s*=\s*[\"']?\s*(?:(?:https?:)?//[^/\"'\s>]{1,200})?(?:/-/[^/\"'\s>]{1,20})?"
-    r"/checkpoint/"
-    # A checkbox, or a label, whose own text is "I am human" with no link (a product title) between.
-    r"|<input\b(?=[^>]{0,1000}\btype\s*=\s*[\"']?checkbox\b)[^>]{0,1000}"
-    r"\baria-label\s*=\s*[\"']?\s*i(?:\s+a|['\u2019])m\s+human[\s.!]*[\"'>]"
-    r"|<(?:label\b|input\b(?=[^>]{0,1000}\btype\s*=\s*[\"']?checkbox\b))[^>]{0,1000}>"
-    r"(?:\s{0,100}<(?!/?a\b)[^>]{0,500}>){0,8}\s{0,100}i(?:\s+a|['\u2019])m\s+human[\s.!]*<"
+    r"|<form\b[^>]{0,1000}\baction\s*=\s*[\"']?(?:https?://[^/\"'\s>]{1,200})?/checkpoint/"
     r")"
 )
 
@@ -348,44 +344,18 @@ def _has_challenge_heading(root: Tag, excluded: set[int]) -> bool:
     return False
 
 
-def _checkbox_labels(soup: BeautifulSoup, box: Tag, excluded: set[int]) -> list[str]:
-    """Return the normalized texts that can label `box`, leaving out product titles."""
-    labels: list[Tag | None] = [box, box.find_parent("label")]
-    box_id = box.get("id")
-    if box_id:
-        labels.extend(label for label in soup.find_all("label") if label.get("for") == box_id)
-    ref_ids = str(box.get("aria-labelledby", "")).split()
-    if ref_ids:
-        labels.extend(soup.find_all(id=ref_ids))
-    if box.parent is not None and len(box.parent.select(_CHECKBOX_SELECTOR)) == 1:
-        labels.append(box.parent)
-    texts = [_text_without(label, excluded) for label in labels if label is not None]
-    return [_norm(str(box.get("aria-label", ""))), *texts]
-
-
-def _has_human_checkbox(
-    soup: BeautifulSoup,
-    *,
-    item_content: set[int],
-    order_containers: set[int],
-    skip_outer: bool,
-) -> bool:
-    """Look for an "I am human" checkbox that does not select an order item.
-
-    Inside an order container (or anywhere, with `skip_outer`), it must be in a form or dialog.
-    """
-    interactive = {id(tag) for tag in soup.select(_INTERACTIVE_CHALLENGE_SELECTOR)}
-    for box in soup.select(_CHECKBOX_SELECTOR):
-        ancestors = [id(anc) for anc in box.parents]
-        if any(anc in item_content for anc in ancestors):
-            continue
-        nearest = next((anc for anc in ancestors if anc in interactive or anc in order_containers), None)
-        if nearest not in interactive and (nearest is not None or skip_outer):
-            continue
-        if any(
-            _HUMAN_CHECKBOX_LABEL_RE.match(text.replace("\u2019", "'")) is not None
-            for text in _checkbox_labels(soup, box, item_content)
-        ):
+def _has_human_checkbox(soup: BeautifulSoup) -> bool:
+    """Look for an "I am human" checkbox, only on a page with no order content that could quote a title."""
+    order_content = f"{_KNOWN_ORDER_PAGE_SELECTOR}, {_ORDER_CARD_SELECTOR}, {_ITEM_ROW_SELECTOR}"
+    if soup.select_one(order_content) is not None or _has_order_id(soup):
+        return False
+    product_text = {id(tag) for tag in soup.select(_PRODUCT_TEXT_SELECTOR)}
+    for box in soup.select("input[type='checkbox' i]"):
+        labels = [label for label in soup.find_all("label") if box.get("id") and label.get("for") == box["id"]]
+        labels.extend(box.find_parents("label"))
+        texts = [_norm(str(box.get("aria-label", "")))]
+        texts.extend(_text_without(label, product_text) for label in labels)
+        if any(_HUMAN_CHECKBOX_LABEL_RE.match(text.replace("\u2019", "'")) for text in texts):
             return True
     return False
 
@@ -410,13 +380,6 @@ def _has_human_check_prompt(soup: BeautifulSoup) -> bool:
             soup, outer_excluded
         ):
             return True
-    if _has_human_checkbox(
-        soup,
-        item_content=product_text | item_rows | order_cards,
-        order_containers=order_content,
-        skip_outer=skip_outer_free_text,
-    ):
-        return True
 
     # A challenge dialog or verification form can be rendered inside an order container
     # (or on a title-recognized order page). Exclude product titles, item rows, and nested
@@ -462,7 +425,7 @@ def _is_human_check_dom(soup: BeautifulSoup, title_text: str) -> bool:
     for tag in soup.find_all(id=True):
         if str(tag.get("id", "")).strip().lower() in _CAPTCHA_ELEMENT_IDS:
             return True
-    return _has_human_check_prompt(soup)
+    return _has_human_checkbox(soup) or _has_human_check_prompt(soup)
 
 
 def check_human_verification(
@@ -561,8 +524,12 @@ def _check_final_url(url: str, *, expected_marketplace: str) -> None:
         ) from None
 
 
-def _check_auth_dom(soup: BeautifulSoup, title_text: str) -> None:
-    """Fail closed on sign-in/MFA/CVF gates, including visible inline verification dialogs."""
+def _check_auth_dom(soup: BeautifulSoup, title_text: str, *, recognized_url: bool) -> None:
+    """Fail closed on sign-in/MFA/CVF gates, including visible inline verification dialogs.
+
+    At an unrecognized address, a form action that only says `verify` or `challenge` is not enough.
+    """
+    form_action_re = _AUTH_FORM_ACTION_RE if recognized_url else _SIGN_IN_FORM_ACTION_RE
     for form in soup.find_all("form"):
         form_name = str(form.get("name", "")).strip().lower()
         form_id = str(form.get("id", "")).strip().lower()
@@ -570,7 +537,7 @@ def _check_auth_dom(soup: BeautifulSoup, title_text: str) -> None:
         if (
             form_name == "signin"
             or form_id in {"ap_signin_form", "auth-mfa-form"}
-            or _AUTH_FORM_ACTION_RE.search(action) is not None
+            or form_action_re.search(action) is not None
         ):
             raise BrowserFetchError(
                 "auth_required",
@@ -625,20 +592,19 @@ def _check_auth_dom(soup: BeautifulSoup, title_text: str) -> None:
             ) from None
 
 
-def check_unrecognized_redirect(page: FetchedPage, *, marketplace: str, max_html_chars: int) -> None:
-    """Raise `unrecognized_redirect` for a marketplace page that is not an order, invoice, or transactions page.
+def is_unrecognized_redirect(url: str, html: str, *, marketplace: str, max_html_chars: int) -> bool:
+    """True for a marketplace page that is not an order, invoice, transactions, sign-in, or MFA page.
 
-    Off-marketplace, sign-in, and MFA pages return quietly, because they have their own errors. Call it
-    after the human-verification check, which outranks it.
+    Such a page may be a human check. `html` may be empty if only the address is known.
     """
-    if is_recognized_page_url(page.url, marketplace=marketplace):
-        return
+    if is_recognized_page_url(url, marketplace=marketplace):
+        return False
     try:
-        _check_final_url(page.url, expected_marketplace=marketplace)
-        _check_auth_dom(*_parse_visible_soup(page.html[:max_html_chars]))
+        _check_final_url(url, expected_marketplace=marketplace)
+        _check_auth_dom(*_parse_visible_soup(html[:max_html_chars]), recognized_url=False)
     except BrowserFetchError:
-        return
-    raise make_objection("unrecognized_redirect", page.retry_after)
+        return False
+    return True
 
 
 def check_fetched_page(page: FetchedPage, *, marketplace: str) -> None:
@@ -658,7 +624,8 @@ def check_fetched_page(page: FetchedPage, *, marketplace: str) -> None:
             "Browser returned an empty HTML document.",
         ) from None
     soup, title_text = parsed if parsed is not None else _parse_visible_soup(page.html)
-    _check_auth_dom(soup, title_text)
+    recognized_url = is_recognized_page_url(page.url, marketplace=expected_marketplace)
+    _check_auth_dom(soup, title_text, recognized_url=recognized_url)
 
 
 __all__ = [
@@ -666,8 +633,8 @@ __all__ = [
     "check_human_verification",
     "check_human_verification_bounded",
     "check_objection",
-    "check_unrecognized_redirect",
     "http_objection",
+    "is_unrecognized_redirect",
     "make_objection",
     "url_objection",
 ]

@@ -47,8 +47,8 @@ from .errors import AmazonObjectionError, BrowserFetchError
 from .guards import (
     check_fetched_page,
     check_human_verification_bounded,
-    check_unrecognized_redirect,
     http_objection,
+    is_unrecognized_redirect,
     make_objection,
     url_objection,
 )
@@ -1066,6 +1066,8 @@ class _MainDocumentHttpTracker:
     The first main-document objection (HTTP 429/503 or explicit Amazon CAPTCHA/checkpoint path) is latched,
     so nothing that happens later in the load can hide it. A response is attributed to the main
     document only once its frame ID is known. Raw URLs, request headers, and cookies are never stored.
+
+    `unrecognized_redirect` says whether the tab's latest known page is an unrecognized marketplace page.
     """
 
     def __init__(self, *, session_id: str | None = None, main_frame_id: str | None = None) -> None:
@@ -1073,6 +1075,8 @@ class _MainDocumentHttpTracker:
         self.main_frame_id = main_frame_id
         self.http_status: int | None = None
         self.retry_after: str | None = None
+        self.marketplace: str | None = None
+        self.unrecognized_redirect = False
         self._objection_code: str | None = None
         self._known_main_request_ids: set[str] = set()
         self._main_request_ids: set[str] = set()
@@ -1084,6 +1088,12 @@ class _MainDocumentHttpTracker:
         if self._objection_code is None:
             return None
         return make_objection(self._objection_code, self.retry_after)
+
+    def note_page(self, url: str, html: str = "", *, max_html_chars: int = 0) -> None:
+        """Remember only whether the tab is now on an unrecognized page, in case the load fails later."""
+        self.unrecognized_redirect = self.marketplace is not None and is_unrecognized_redirect(
+            url, html, marketplace=self.marketplace, max_html_chars=max_html_chars
+        )
 
     def observe(self, ev: dict[str, Any]) -> None:
         if self.session_id is None or ev.get("sessionId") != self.session_id:
@@ -1159,6 +1169,8 @@ class _MainDocumentHttpTracker:
         status = resp.get("status")
         if isinstance(status, bool) or not isinstance(status, int) or not (100 <= status <= 599):
             return
+        if isinstance(resp_url, str):
+            self.note_page(resp_url)
 
         retry_after = _extract_retry_after_header(resp.get("headers"))
         if req_id is not None:
@@ -1516,14 +1528,24 @@ class CdpBrowserTransport:
         """Open an ephemeral background tab, navigate to `url`, extract DOM HTML, and close the tab."""
         safe_url = _validate_navigation_target_url(url)
         tracker = _MainDocumentHttpTracker()
+        host = (urlsplit(safe_url).hostname or "").lower()
+        tracker.marketplace = host if host in KNOWN_MARKETPLACE_HOSTS else None
         self._tracker = tracker
         try:
             page = self._fetch_in_ephemeral_tab(safe_url, tracker)
-        except BaseException:
+        except BaseException as exc:
             # Single exit for failures: an HTTP 429/503 seen at any point outranks whatever ended
             # the load (navigation error, timeout, crash, oversized page, tab cleanup, Ctrl-C).
             if tracker.objection is not None:
                 raise tracker.objection from None
+            # An unrecognized page may be a human check, so it outranks a later load failure too,
+            # but not a human check that was already found.
+            if (
+                tracker.unrecognized_redirect
+                and isinstance(exc, BrowserFetchError)
+                and not isinstance(exc, AmazonObjectionError)
+            ):
+                raise make_objection("unrecognized_redirect", tracker.retry_after) from None
             raise
         finally:
             self._tracker = None
@@ -1626,21 +1648,6 @@ class CdpBrowserTransport:
 
             nav_host = (urlsplit(safe_url).hostname or "").lower()
 
-            def _check_redirect(url_val: str, html_val: str) -> None:
-                # An unknown page may be a human check, so it outranks a timeout or size error.
-                if nav_host in KNOWN_MARKETPLACE_HOSTS:
-                    check_unrecognized_redirect(
-                        FetchedPage(
-                            url=url_val,
-                            html=html_val,
-                            observed_at=_utc_now_rfc3339(),
-                            http_status=tracker.http_status,
-                            retry_after=tracker.retry_after,
-                        ),
-                        marketplace=nav_host,
-                        max_html_chars=self._max_html_bytes,
-                    )
-
             # Wait for navigation load completion; if a stale about:blank load event raced
             # ahead of the real navigation, wait for the subsequent load event within deadline.
             final_url = ""
@@ -1673,13 +1680,15 @@ class CdpBrowserTransport:
                         except BrowserFetchError:
                             pass
                         else:
+                            tracker.note_page(
+                                probe_url, probe_html, max_html_chars=self._max_html_bytes
+                            )
                             check_human_verification_bounded(
                                 probe_url,
                                 probe_html,
                                 max_html_chars=self._max_html_bytes,
                                 retry_after=tracker.retry_after,
                             )
-                            _check_redirect(probe_url, probe_html)
                     raise
                 final_url, html_text = self._extract_dom(
                     ws,
@@ -1716,6 +1725,7 @@ class CdpBrowserTransport:
                         ) from None
 
             def _check_extracted_page(url_val: str, html_val: str) -> None:
+                tracker.note_page(url_val, html_val, max_html_chars=self._max_html_bytes)
                 # A human-verification page outranks anything else that can fail the load.
                 if nav_host in KNOWN_MARKETPLACE_HOSTS:
                     check_human_verification_bounded(
@@ -1725,12 +1735,7 @@ class CdpBrowserTransport:
                         retry_after=tracker.retry_after,
                     )
                 _check_pending_terminal_events()
-                try:
-                    _validate_html_utf8_and_size(html_val)
-                except BrowserFetchError as size_exc:
-                    if size_exc.code == "page_too_large":
-                        _check_redirect(url_val, html_val)
-                    raise
+                _validate_html_utf8_and_size(html_val)
 
             def _is_gate_or_redirect(url_val: str, html_val: str) -> bool:
                 if nav_host not in KNOWN_MARKETPLACE_HOSTS:

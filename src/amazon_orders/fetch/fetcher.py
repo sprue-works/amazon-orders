@@ -38,7 +38,7 @@ from .cooldown import (
     write_cooldown,
 )
 from .errors import BrowserFetchError
-from .guards import check_fetched_page, check_objection, check_unrecognized_redirect
+from .guards import check_fetched_page, check_objection, is_unrecognized_redirect, make_objection
 from .transport import BrowserTransport, FetchedPage
 from .urls import (
     AmazonLinkKind,
@@ -598,9 +598,13 @@ class _FetchSession:
                     raise
                 load_error = exc
         # An unknown page may be a human check, even if it is empty or too large to keep.
-        check_unrecognized_redirect(
-            raw_page, marketplace=self._marketplace, max_html_chars=self._max_html_bytes
-        )
+        if is_unrecognized_redirect(
+            raw_page.url,
+            raw_page.html,
+            marketplace=self._marketplace,
+            max_html_chars=self._max_html_bytes,
+        ):
+            raise make_objection("unrecognized_redirect", raw_page.retry_after)
         if load_error is not None:
             raise load_error from None
         return raw_page, html_bytes
