@@ -87,7 +87,6 @@ _WIDGET_ALLOWED_HREF_PREFIXES: tuple[str, ...] = (
     "/gp/your-account/order-details",
     "/your-orders/order-details",
     "/uff/your-account/order-details",
-    "/gp/css/order-details",
     "/gp/css/summary/print.html",
     "/gp/digital/your-account/order-summary.html",
     "/spr/returns",
@@ -1172,10 +1171,6 @@ def _extract_order_id_from_page(soup: BeautifulSoup | Tag, *, source_label: str 
 
 
 def _extract_placed_date(container: Tag, *, prefer_dmy: bool = False) -> _dt.date | None:
-    charged = _extract_subscription_date(container, prefer_dmy=prefer_dmy)
-    if charged is not None:
-        return charged
-
     el = container.select_one(
         ".order-date, .placed-date, [data-component='order-date'], [data-testid='order-date']"
     )
@@ -1215,13 +1210,24 @@ def _extract_placed_date(container: Tag, *, prefer_dmy: bool = False) -> _dt.dat
     return None
 
 
+def _preceding_text(tag: Tag, *, stop_at: Tag) -> str:
+    """Return the text just before `tag`, looking outside its wrappers up to `stop_at`."""
+    node: Tag | None = tag
+    while node is not None and node is not stop_at:
+        text = _preceding_sibling_text(node)
+        if text:
+            return text
+        node = node.parent
+    return ""
+
+
 def _extract_subscription_date(container: Tag, *, prefer_dmy: bool) -> _dt.date | None:
     for tag in container.find_all(["span", "div", "p", "td", "th", "dt", "dd", "li"]):
         if tag.find(_BLOCK_TAGS) is not None:
             continue
         txt = _norm_space(tag.get_text(" ", strip=True))
         label = _SUBSCRIPTION_DATE_LABEL_RE.match(txt)
-        if label is None or _OTHER_CHARGE_BEFORE_LABEL_RE.search(_preceding_sibling_text(tag)) is not None:
+        if label is None or _OTHER_CHARGE_BEFORE_LABEL_RE.search(_preceding_text(tag, stop_at=container)) is not None:
             continue
         value = txt[label.end() :]
         if not value:
@@ -2550,7 +2556,14 @@ def _parse_order_details_like(
         soup.select_one("#orderDetails, .order-details, #printable-invoice, .printable-invoice") or soup
     )
     order_id = _extract_order_id_from_page(soup, source_label=source_label, view=view)
-    placed = _extract_placed_date(scope_root, prefer_dmy=prefer_dmy) or _extract_placed_date(soup, prefer_dmy=prefer_dmy)
+    charged = _extract_subscription_date(scope_root, prefer_dmy=prefer_dmy) or _extract_subscription_date(
+        soup, prefer_dmy=prefer_dmy
+    )
+    placed = (
+        charged
+        or _extract_placed_date(scope_root, prefer_dmy=prefer_dmy)
+        or _extract_placed_date(soup, prefer_dmy=prefer_dmy)
+    )
     merchant = _extract_merchant(scope_root, source_label=source_label, view=view)
     has_return_link = _has_return_or_refund_status_link(scope_root)
 
@@ -2824,6 +2837,7 @@ def _parse_order_details_like(
         view=view,
         observed_at=observed_at,
         placed=placed,
+        placed_is_charge_date=charged is not None,
         status=status,
         currency=currency,
         lines=out_lines,
@@ -2958,7 +2972,8 @@ def _parse_order_history(
                 view=view,
             ) from None
 
-        placed = _extract_placed_date(card, prefer_dmy=prefer_dmy)
+        charged = _extract_subscription_date(card, prefer_dmy=prefer_dmy)
+        placed = charged or _extract_placed_date(card, prefer_dmy=prefer_dmy)
         status_el = card.select_one(
             ".order-status, .delivery-status, .shipment-status, [data-component='order-status']"
         )
@@ -3102,6 +3117,7 @@ def _parse_order_history(
                 view=view,
                 observed_at=observed_at,
                 placed=placed,
+                placed_is_charge_date=charged is not None,
                 status=status,
                 currency=currency,
                 lines=out_lines,

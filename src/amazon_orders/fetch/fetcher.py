@@ -118,10 +118,9 @@ class _ListCrawl:
     """Orders found by one `list` run, shared by the main list and the Digital Orders list."""
 
     digital: bool = False  # True while the Digital Orders list is being read
-    matching_orders: list[tuple[str, str]] = field(default_factory=list)
-    seen_order_ids: set[str] = field(default_factory=set)
+    # Order ID -> the address on its card, or None when no card had a usable link.
+    matching_orders: dict[str, str | None] = field(default_factory=dict)
     digital_order_ids: set[str] = field(default_factory=set)
-    unlinked_order_ids: set[str] = field(default_factory=set)
     read_doc_ids: set[int] = field(default_factory=set)
 
 
@@ -1116,19 +1115,11 @@ class BrowserPageFetcher:
             order_id = order_view.order_id
             if crawl.digital or order_id.startswith("D"):
                 crawl.digital_order_ids.add(order_id)
-            if order_id in crawl.seen_order_ids:
-                continue
-            detail_url = card_detail_urls.get(order_id)
-            if detail_url is None:
-                if order_id in crawl.digital_order_ids:
-                    # The address of a digital order would be a guess, and a wrong guess can start a
-                    # cooldown. Another page may still show a card with a link.
-                    crawl.unlinked_order_ids.add(order_id)
-                    continue
-                detail_url = build_order_details_url(self._marketplace, order_id)
-            crawl.seen_order_ids.add(order_id)
-            crawl.unlinked_order_ids.discard(order_id)
-            crawl.matching_orders.append((order_id, detail_url))
+            if order_id not in crawl.matching_orders:
+                crawl.matching_orders[order_id] = card_detail_urls.get(order_id)
+            elif crawl.matching_orders[order_id] is None and order_id in crawl.digital_order_ids:
+                # A later card can still supply the link that a digital order needs.
+                crawl.matching_orders[order_id] = card_detail_urls.get(order_id)
         return page_dates
 
     def _crawl_history_stream(
@@ -1166,6 +1157,18 @@ class BrowserPageFetcher:
                     raise BrowserFetchError(
                         "pagination_cycle",
                         "Order history pagination encountered a cycle.",
+                    ) from None
+
+                next_tf = _extract_url_time_filter(canonical)
+                if (
+                    crawl.digital
+                    and expected_time_filter is not None
+                    and next_tf is not None
+                    and next_tf.lower() != expected_time_filter.lower()
+                ):
+                    raise BrowserFetchError(
+                        "incomplete_history_window",
+                        "The next Digital Orders page is for a different time range.",
                     ) from None
 
                 visited_in_stream.add(canonical)
@@ -1342,7 +1345,7 @@ class BrowserPageFetcher:
                         "Order history page is restricted to a rolling time window without selectable year filters.",
                         source_label=first_doc.source_label,
                     ) from None
-                # Record page 1 matches (deduplicated by seen_order_ids), skip paginating rolling
+                # Record page 1 matches (deduplicated by order ID), skip paginating rolling
                 # pages 2..N, and crawl each overlapping `year-YYYY` stream directly!
                 self._record_history_page_orders(
                     crawl=crawl,
@@ -1371,15 +1374,29 @@ class BrowserPageFetcher:
                     )
             else:
                 # Rolling window covers [since, before) OR a specific year-YYYY is selected
-                self._crawl_history_stream(
-                    session,
-                    crawl=crawl,
-                    start_url=start_url,
-                    since_val=since_val,
-                    before_val=before_val,
-                    expected_time_filter=selected if crawl.digital else None,
-                    initial_page=(first_doc, final_first_url, first_parsed, first_soup),
-                )
+                if crawl.digital and selected_year is not None and not _year_overlaps_window(
+                    selected_year, since=since_val, before=before_val
+                ):
+                    # Only undated cards can match here, so the rest of this year is not worth loading.
+                    self._record_history_page_orders(
+                        crawl=crawl,
+                        doc=first_doc,
+                        parsed=first_parsed,
+                        link_soup=first_soup,
+                        final_hist_url=final_first_url,
+                        since_val=since_val,
+                        before_val=before_val,
+                    )
+                else:
+                    self._crawl_history_stream(
+                        session,
+                        crawl=crawl,
+                        start_url=start_url,
+                        since_val=since_val,
+                        before_val=before_val,
+                        expected_time_filter=selected if crawl.digital else None,
+                        initial_page=(first_doc, final_first_url, first_parsed, first_soup),
+                    )
                 if selected_year is not None:
                     target_years = [
                         yr
@@ -1446,11 +1463,17 @@ class BrowserPageFetcher:
             ]
         list_doc_count = len(session.docs)
 
-        skipped_order_ids = set(crawl.unlinked_order_ids)
+        skipped_order_ids: set[str] = set()
         tx_requests: list[tuple[str, str | None]] = []
         seen_tx_urls: set[str] = set()
         default_tx_url = build_transactions_url(self._marketplace)
-        for order_id, detail_url in crawl.matching_orders:
+        for order_id, detail_url in crawl.matching_orders.items():
+            if detail_url is None:
+                if order_id in crawl.digital_order_ids:
+                    # A built address would be a guess here, and a wrong guess can start a cooldown.
+                    skipped_order_ids.add(order_id)
+                    continue
+                detail_url = build_order_details_url(self._marketplace, order_id)
             doc_count = len(session.docs)
             try:
                 linked_tx, _parsed_det, _parsed_inv = self._fetch_order_detail_and_invoice(

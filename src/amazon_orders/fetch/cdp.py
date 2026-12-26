@@ -900,7 +900,6 @@ _WIDGET_ALLOWED_HREF_PREFIXES: tuple[str, ...] = (
     "/gp/your-account/order-details",
     "/your-orders/order-details",
     "/uff/your-account/order-details",
-    "/gp/css/order-details",
     "/gp/css/summary/print.html",
     "/gp/digital/your-account/order-summary.html",
 )
@@ -962,7 +961,9 @@ def _needs_hydration_wait(html: str) -> bool:
                     try:
                         parts = urlsplit(href)
                         href_path = (parts.path or "").lower()
-                        if any(href_path.startswith(p) for p in _WIDGET_ALLOWED_HREF_PREFIXES):
+                        if href_path == "/gp/css/order-details" or any(
+                            href_path.startswith(p) for p in _WIDGET_ALLOWED_HREF_PREFIXES
+                        ):
                             href_has_oid = _ORDER_ID_HINT_RE.search(parts.query or "") is not None
                     except ValueError:
                         href_path = ""
