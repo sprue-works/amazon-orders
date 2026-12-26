@@ -60,6 +60,7 @@ _ALLOWLISTED_PATHS: dict[AmazonLinkKind, tuple[str, ...]] = {
         "/gp/your-account/order-details",
         "/your-orders/order-details",
         "/uff/your-account/order-details",
+        "/gp/css/order-details",
         "/gp/digital/your-account/order-summary.html",
     ),
     "printable_invoice": (
@@ -455,13 +456,26 @@ def extract_query_order_ids(url: str) -> tuple[str, ...]:
     )
 
 
-def build_order_history_url(marketplace: str, *, time_filter: str | None = None) -> str:
-    """Build the canonical HTTPS starting URL for Amazon order history."""
+def build_order_history_url(marketplace: str, *, time_filter: str | None = None, digital: bool = False) -> str:
+    """Build the canonical HTTPS starting URL for Amazon order history or its Digital Orders list."""
     host = validate_marketplace(marketplace)
+    params: dict[str, str] = {}
     if time_filter is not None:
-        query = urlencode({"timeFilter": time_filter})
-        return f"https://{host}/your-orders/orders?{query}"
-    return f"https://{host}/your-orders/orders"
+        params["timeFilter"] = time_filter
+    if digital:
+        params["orderFilter"] = "digital"
+    query = f"?{urlencode(params)}" if params else ""
+    return f"https://{host}/your-orders/orders{query}"
+
+
+def is_digital_list_url(url: str) -> bool:
+    """Return True iff an order-history `url` still asks for the Digital Orders list."""
+    try:
+        pairs = parse_qsl(urlsplit(url).query, keep_blank_values=True)
+    except ValueError:
+        return False
+    filters = {val.strip().lower() for key, val in pairs if key.lower() == "orderfilter"}
+    return filters == {"digital"}
 
 
 def build_order_details_url(marketplace: str, order_id: str) -> str:
@@ -489,6 +503,7 @@ __all__ = [
     "build_order_history_url",
     "build_transactions_url",
     "extract_query_order_ids",
+    "is_digital_list_url",
     "is_loopback_ip",
     "is_recognized_page_url",
     "resolve_allowlisted_link",
