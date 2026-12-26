@@ -103,13 +103,20 @@ amazon-orders list --html-dir /path/to/saved-html \
 
 ### CLI Hygiene & Exit Codes
 
-- **Streams:** Validated UTF-8 LF-terminated v1 JSON Lines are written exclusively to `stdout`; strictly redacted diagnostics are written exclusively to `stderr` (never echoing raw HTML, filesystem paths, raw user tokens, or Python tracebacks). A successful run may write `warning [partial_adjustments]` to `stderr` with a count of orders whose order summary had unrecognized rows or did not add up to its grand total; an unfamiliar discount (such as "Prime Savings") is still emitted as an adjustment of type `other`.
+- **Streams:** Validated UTF-8 LF-terminated v1 JSON Lines are written exclusively to `stdout`; strictly redacted diagnostics are written exclusively to `stderr` (never echoing raw HTML, filesystem paths, raw user tokens, or Python tracebacks). A successful run may write `warning [partial_adjustments]` to `stderr` with a count of orders whose order summary had unrecognized rows or did not add up to its grand total; an unfamiliar discount (such as "Prime Savings") or charge is still emitted as an adjustment of type `other`.
 - **Upfront validation:** Invalid RFC 3339 calendar dates, reversed/empty ranges (`--since >= --before`), missing input sources, unreadable paths, and layout drift fail before writing any bytes to `stdout`.
 - **Exit codes:**
   - `0` — success
   - `1` — runtime, source I/O, broken pipe, HTML parse/layout drift, or order-not-found error
   - `2` — CLI usage or argument validation error
   - `130` — interrupted by `SIGINT` (`Ctrl-C`)
+
+### Order Summary Charges
+
+- **Bottle deposits and beverage surcharges** are adjustments of type `fee`, one per row. They count toward the Grand Total.
+- **Any other unfamiliar charge** is an adjustment of type `other` with a positive amount. Coverage stays `partial` even if the numbers add up. Rows that name a total, refund, balance, payment, card, points or savings are not reported as charges.
+- **`other` rows are left out** when the recognized rows already explain the final total, because they probably repeat amounts already listed.
+- The page's own label for a `fee` or `other` row is never written to the output.
 
 ### Amazon Fresh Orders
 
