@@ -46,6 +46,13 @@ _AUTH_FORM_ACTION_RE = re.compile(
 # Without the plain words `verify` and `challenge`, which a new human check could use too.
 _SIGN_IN_FORM_ACTION_RE = re.compile(r"(?:^|/)(?:ap/|ax/|signin\b|cvf\b|mfa\b)", re.IGNORECASE)
 
+# What tells a real sign-in form apart from a human check with one of those words.
+_SIGN_IN_WORDING_RE = re.compile(
+    r"\b(?:sign[ -]?in|log[ -]?in|otp|one[ -]time (?:password|passcode|code)|two[ -]step verification|"
+    r"verification code|authentication required|your password|approve the notification|verify your identity)\b"
+)
+_SIGN_IN_FIELD_RE = re.compile(r"\b(?:user(?:name|id)?|e-?mail|password|passwd|otp\w*|one-time-code)\b")
+
 # Matched against text whose curly apostrophes were normalized to "'".
 _CAPTCHA_TEXT_PHRASES: tuple[str, ...] = (
     "type the characters you see",
@@ -402,22 +409,32 @@ def _has_human_check_prompt(soup: BeautifulSoup) -> bool:
     return False
 
 
-def _is_checkpoint_action(soup: BeautifulSoup, action: str) -> bool:
+def _document_base(soup: BeautifulSoup, url: str) -> str:
+    """Return the address that relative form actions resolve against, ignoring a malformed `<base>`."""
     base = soup.find("base", href=True)
-    base_href = str(base["href"]).strip() if isinstance(base, Tag) else ""
     try:
-        path = urlsplit(urljoin(urljoin("https://www.amazon.com/", base_href), action)).path
+        return urljoin(url, str(base["href"]).strip()) if isinstance(base, Tag) else url
+    except ValueError:
+        return url
+
+
+def _is_checkpoint_action(action: str, base_url: str) -> bool:
+    if not action:
+        return False  # submits to the page's own address, which is checked separately
+    try:
+        path = urlsplit(urljoin(base_url, action)).path
     except ValueError:
         return False
     return _CHECKPOINT_PATH_RE.match(unquote(path).lower()) is not None
 
 
-def _is_human_check_dom(soup: BeautifulSoup, title_text: str) -> bool:
+def _is_human_check_dom(soup: BeautifulSoup, title_text: str, url: str) -> bool:
     if any(phrase in title_text for phrase in _CAPTCHA_TITLE_PHRASES):
         return True
+    base_url = _document_base(soup, url)
     for form in soup.find_all("form"):
         action = str(form.get("action", "")).strip().lower()
-        if "validatecaptcha" in action or "/captcha" in action or _is_checkpoint_action(soup, action):
+        if "validatecaptcha" in action or "/captcha" in action or _is_checkpoint_action(action, base_url):
             return True
     for inp in soup.find_all("input"):
         inp_id = str(inp.get("id", "")).strip().lower()
@@ -453,7 +470,7 @@ def check_human_verification(
     if url_obj is not None:
         raise url_obj
     soup, title_text = _parse_visible_soup(html)
-    if _is_human_check_dom(soup, title_text):
+    if _is_human_check_dom(soup, title_text, url):
         raise AmazonObjectionError("captcha_detected", _CAPTCHA_MESSAGE, retry_after=retry_after)
     return soup, title_text
 
@@ -527,15 +544,17 @@ def _check_final_url(url: str, *, expected_marketplace: str) -> None:
 
 
 def _has_sign_in_prompt(soup: BeautifulSoup, form: Tag) -> bool:
-    """True if `form` or a page heading mentions sign-in or MFA, or `form` asks for an account or password."""
-    if any(
-        str(inp.get("type", "")).strip().lower() in {"email", "password", "tel"}
-        or str(inp.get("autocomplete", "")).strip().lower() == "username"
-        for inp in form.find_all("input")
-    ):
-        return True
-    text = " ".join(_norm(tag.get_text(" ")) for tag in [form, *soup.find_all(["h1", "h2", "h3", "h4"])])
-    return any(phrase in text for phrase in (*_AUTH_TITLE_PHRASES, *_INLINE_AUTH_DIALOG_PHRASES))
+    """True if `form` or a page heading mentions sign-in or MFA, or `form` asks for an account, password, or OTP."""
+    texts = [tag.get_text(" ") for tag in [form, *soup.find_all(["h1", "h2", "h3", "h4"])]]
+    for inp in form.find_all("input"):
+        inp_type = str(inp.get("type", "")).strip().lower()
+        if inp_type in {"submit", "button"}:
+            texts.append(str(inp.get("value", "")))
+        elif inp_type != "hidden":
+            field = " ".join(str(inp.get(key, "")) for key in ("name", "id", "autocomplete")).lower()
+            if inp_type in {"email", "password", "tel"} or _SIGN_IN_FIELD_RE.search(field) is not None:
+                return True
+    return any(_SIGN_IN_WORDING_RE.search(_norm(text)) is not None for text in texts)
 
 
 def _check_auth_dom(soup: BeautifulSoup, title_text: str, *, recognized_url: bool) -> None:
