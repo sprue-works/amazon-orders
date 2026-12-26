@@ -4048,16 +4048,7 @@ def test_i34_stop_writes_cooldown_and_next_run_never_connects(
         (U_HIST, '<form id="checkpointForm"></form>'),
         (U_HIST, '<input type="checkbox" id="c"><label for="c">I am <b>human</b></label>'),
         (U_HIST, '<label><input type="checkbox"><span>I am human.</span></label>'),
-        (U_HIST, '<div><input type="checkbox"> I am human</div>'),
         (U_HIST, '<input type="checkbox" aria-label="I am human">'),
-        (U_HIST, '<span id="t">I am human</span><div role="checkbox" aria-labelledby="t"></div>'),
-        (U_HIST, '<div role="checkbox">I\u2019m human</div>'),
-        (U_HIST, _history_html(beside_cards='<label><input type="checkbox">I am human</label>')),
-        (
-            U_HIST,
-            "<main id='orderDetails'>Order # 111-0000001-0000001"
-            "<form><label><input type='checkbox'>I am human</label></form></main>",
-        ),
         ("https://www.amazon.com/checkpoint/validate?x=1", PLAIN_PAGE),
         ("https://www.amazon.com/checkpoint", PLAIN_PAGE),
         ("https://www.amazon.com/-/en/checkpoint/validate", ""),
@@ -4079,10 +4070,6 @@ def test_i34_each_checkpoint_marker_starts_the_cooldown(tmp_path: Path, url: str
         "<form action='https://www.amazon.com/checkpoint/validate'>",
         '<div id="tmms-challenge">',
         '<form id="checkpointForm">',
-        '<input type="checkbox" id="c"><label for="c">I am human</label>',
-        '<label><input type="checkbox"><i></i><span>I am human</span></label>',
-        '<input type="checkbox" aria-label="I am human">',
-        '<input id="c" type="checkbox"> I am human</div>',
     ],
 )
 def test_i34_checkpoint_markers_beyond_the_oversized_prefix(tmp_path: Path, marker: str) -> None:
@@ -4096,7 +4083,7 @@ def test_i34_checkpoint_markers_beyond_the_oversized_prefix(tmp_path: Path, mark
 def test_i34_oversized_ordinary_page_starts_no_cooldown(tmp_path: Path) -> None:
     title = "I am human"
     html = _history_html(
-        card_text=f'<input type="checkbox"><a href="/dp/B000FIX01A">{title}</a><p>{title}</p>'
+        card_text=f'<label><input type="checkbox">{title}</label><input type="checkbox" aria-label="{title}">'
         '<form action="/gp/buyagain?next=/checkpoint/x"></form>' + "x" * 300
     )
     cd_path = tmp_path / "cooldown.json"
@@ -4134,6 +4121,13 @@ def test_i34_marker_text_in_order_content_or_hidden_does_not_count(title: str) -
         _history_html(card_text=f"<form>{checkbox}</form>"),
         _history_html(beside_cards=f'<input type="checkbox"><a href="/dp/B000FIX01A">{title}</a>'),
         _history_html(beside_cards=f'<div class="a-carousel">{checkbox}</div>'),
+        _history_html(beside_cards=f'<div class="item">{checkbox}</div>'),
+        _history_html(beside_cards=f'<input type="checkbox" aria-label="{title}">'),
+        "<main id='orderDetails'>Order # 111-0000001-0000001"
+        f"<form action='/returns'><div data-component='purchasedItems'>{checkbox}</div></form></main>",
+        f"<table class='invoice-summary'><tr><td>{checkbox}</td></tr></table>",
+        f"<div class='order-item'>{checkbox}</div>",
+        f"<form><label><input type='checkbox'><a href='/dp/B000FIX01A'>{title}</a></label></form>",
         details.replace("Ceramic Mug", title),
         details.replace("Ceramic Mug", checkbox),
         f"<form>{details.replace('Ceramic Mug', checkbox)}</form>",
@@ -4172,6 +4166,87 @@ def test_i34_unrecognized_redirect_survives_oversized_and_stalled_loads(tmp_path
     _assert_cooldown(oversized, exc, "unrecognized_redirect")
     exc = _cdp_fetch_error(stalled, U_UNKNOWN, PLAIN_PAGE, stalled=True)
     _assert_cooldown(stalled, exc, "unrecognized_redirect")
+
+
+@pytest.mark.parametrize(
+    ("html", "server_kwargs", "limits"),
+    [
+        pytest.param(PLAIN_PAGE, {"close_target_returns_false": True}, {}, id="cleanup"),
+        pytest.param(
+            '<div class="csd-encrypted-sensitive"></div>', {}, {"navigation_timeout_seconds": 0.25}, id="hydration"
+        ),
+        pytest.param(
+            PLAIN_PAGE, {"eval_exception_urls": {U_HIST}, "page_responses": {U_HIST: (200, {})}}, {}, id="read"
+        ),
+        pytest.param(
+            PLAIN_PAGE,
+            {"corrupt_eval_frame_urls": {U_HIST}, "page_responses": {U_HIST: (200, {})}},
+            {},
+            id="connection",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("final_url", "cooldown"),
+    [
+        (U_UNKNOWN, True),
+        (U_HIST, False),
+        (U_DET, False),
+        ("https://www.amazon.com/ap/signin", False),
+        ("https://www.amazon.co.uk/some/page", False),
+        ("https://evil.example/some/page", False),
+    ],
+)
+def test_i34_unrecognized_address_outranks_later_load_failures(
+    tmp_path: Path, final_url: str, cooldown: bool, html: str, server_kwargs: dict[str, Any], limits: dict[str, Any]
+) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    with FakeLoopbackCdpServer({U_HIST: (final_url, html)}, **server_kwargs) as server:
+        with _fast_fetcher(cdp_url=server.cdp_url, cooldown_path=cd_path, **limits) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_list_pages()
+    if cooldown:
+        _assert_cooldown(cd_path, exc_info.value, "unrecognized_redirect")
+    else:
+        assert exc_info.value.code != "unrecognized_redirect"
+        assert not cd_path.exists()
+
+
+def test_i34_human_check_outranks_unrecognized_address_when_cleanup_fails(tmp_path: Path) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    with FakeLoopbackCdpServer({U_HIST: (U_UNKNOWN, CHECKPOINT_PAGE)}, close_target_returns_false=True) as server:
+        with _fast_fetcher(cdp_url=server.cdp_url, cooldown_path=cd_path) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_list_pages()
+    _assert_cooldown(cd_path, exc_info.value, "captcha_detected")
+
+
+@pytest.mark.parametrize("action", ["/challenge/validate", "/account/verify"])
+def test_i34_verification_words_alone_are_sign_in_only_at_a_recognized_address(tmp_path: Path, action: str) -> None:
+    html = f'<h1>One more step</h1><form action="{action}"><button>Continue</button></form>'
+    unknown, known = tmp_path / "unknown.json", tmp_path / "known.json"
+    exc = _fetch_error(unknown, FetchedPage(url=U_UNKNOWN, html=html, observed_at=OBS_T1))
+    _assert_cooldown(unknown, exc, "unrecognized_redirect")
+    assert _fetch_error(known, FetchedPage(url=U_HIST, html=html, observed_at=OBS_T1)).code == "auth_required"
+    assert not known.exists()
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        SIGN_IN_PAGE,
+        '<form action="/ax/claim"><button>Go</button></form>',
+        '<form action="/verify"><input name="email" type="email"></form>',
+        '<form action="/verify"><input autocomplete="one-time-code"></form>',
+        '<form action="/verify">Enter the verification code <input name="code"></form>',
+        "<title>Amazon Sign-In</title><p>Hello</p>",
+    ],
+)
+def test_i34_real_sign_in_at_an_unrecognized_address_starts_no_cooldown(tmp_path: Path, html: str) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    exc = _fetch_error(cd_path, FetchedPage(url=U_UNKNOWN, html=html, observed_at=OBS_T1))
+    assert exc.code == "auth_required"
+    assert not cd_path.exists()
 
 
 def test_i34_unrecognized_redirect_honors_a_longer_retry_after(tmp_path: Path) -> None:
