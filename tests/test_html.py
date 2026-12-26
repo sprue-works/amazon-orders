@@ -713,6 +713,26 @@ def test_unfamiliar_charge_is_other_and_stays_partial(label: str, grand_total: s
         "SNAP EBT",
         "Refunding to original method",
         "Reimbursement",
+        "Returned items",
+        "Chargeback",
+        "Direct Debit",
+        "Amount debited",
+        "Bank Transfer",
+        "Cash on Delivery",
+        "Repayment",
+        "Overpayment",
+        "Amount payable",
+        "Amount billed",
+        "Installment",
+        "SNAP benefits",
+        "Affirm",
+        "Price dropped by",
+        "Price adjustment",
+        "5% back",
+        "Cash\u2011back",
+        "Fee waiver",
+        "Deduction",
+        "Credited",
     ],
 )
 def test_positive_totals_tenders_and_savings_are_never_charges(label: str) -> None:
@@ -720,16 +740,18 @@ def test_positive_totals_tenders_and_savings_are_never_charges(label: str) -> No
     assert not {"other", "fee"} & {t for t, _ in _amounts(order)}
 
 
-def test_row_marked_as_a_total_is_never_a_charge() -> None:
-    page = _summary_page([_SUB, ("Mystery", "$5.00"), ("Grand Total", "$15.00")])
+@pytest.mark.parametrize("label", ["Mystery", "Bottle Deposit Fee"])
+def test_row_marked_as_a_total_is_never_a_charge(label: str) -> None:
+    page = _summary_page([_SUB, (label, "$5.00"), ("Grand Total", "$15.00")])
     marked = page.html.replace(
-        '<div class="summary-row"><span class="summary-label">Mystery',
-        '<div class="summary-row" data-total-basis="before_tenders"><span class="summary-label">Mystery',
+        f'<div class="summary-row"><span class="summary-label">{label}',
+        f'<div class="summary-row" data-total-basis="refund_total"><span class="summary-label">{label}',
     )
     assert marked != page.html
     order = parse_pages([PageDocument(html=marked, observed_at=OBS_T1)])[0]
     assert isinstance(order.data, OrderData)
     assert _amounts(order.data) == []
+    assert _summary_states(order.data) == ("partial", "partial")
 
 
 @pytest.mark.parametrize(
@@ -749,19 +771,24 @@ def test_unfamiliar_charges_are_dropped_when_recognized_rows_explain_the_total(
     assert _summary_states(order) == ("partial", "partial")
 
 
-def test_fee_beside_a_gift_card_does_not_keep_repeated_savings() -> None:
-    # Counting the savings twice also gives $8.00 if the gift card is ignored.
-    order = _summary_order(
-        [
-            _SUB,
-            ("Bottle Deposit Fee", "$2.00"),
-            ("Coupon", "-$2.00"),
-            ("Your Savings", "-$2.00"),
-            ("Gift Card", "-$2.00"),
-            ("Amount Due", "$8.00"),
-        ]
-    )
-    assert _amounts(order) == [("fee", Decimal("2.00")), ("coupon", Decimal("-2.00"))]
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        (
+            [("Bottle Deposit Fee", "$1.00"), ("Prime Savings", "-$2.00"), ("Gift Card", "-$2.00"), _GRAND],
+            [("fee", Decimal("1.00")), ("other", Decimal("-2.00"))],
+        ),
+        (
+            [("Prime Savings", "-$1.00"), ("Regular Price", "$25.00"), ("Gift Card", "-$1.00"), _GRAND],
+            [("other", Decimal("-1.00"))],
+        ),
+    ],
+)
+def test_discount_equal_to_the_gift_card_is_kept(
+    rows: list[tuple[str, str]], expected: list[tuple[str, Decimal]]
+) -> None:
+    # The total matches with or without the gift card, so dropping the discount would add up too.
+    assert _amounts(_summary_order([_SUB, *rows])) == expected
 
 
 @pytest.mark.parametrize("reverse", [False, True])

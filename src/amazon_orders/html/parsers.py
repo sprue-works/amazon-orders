@@ -1864,11 +1864,12 @@ _FEE_LABEL_RE = re.compile(
 )
 _NOT_A_CHARGE_RE = re.compile(
     # Totals, refunds and payments
-    r"\b(?:(?:sub)?totals?|refund(?:s|ed|ing)?|reimburse(?:d|ments?)|balances?|(?:pre)?(?:pay(?:ments?)?|paid)"
-    r"|paypal|ebt|charged|\w*cards?|certificates?|points|ending)\b"
+    r"\b(?:(?:sub)?totals?|balances?|points|\w*cards?|certificates?|ending|refund(?:s|ed|ing)?|returned"
+    r"|reimburse\w*|chargebacks?|\w*pay(?:s|able|ing|ments?|pal)?|\w*paid|charged|billed|debit(?:s|ed)?"
+    r"|bank\s+transfers?|cash\w*|install?ments?|ebt|snap|affirm|klarna)\b"
     # Savings, which some pages show as a positive amount
-    r"|\b(?:sav(?:es?|ed|ings?)|discount(?:s|ed)?|offers?|deals?|rebates?|markdowns?|credits?|rewards?|vouchers?"
-    r"|cash[\s-]?back|price\s+(?:drops?|cuts?|reductions?)|reduced|off|free)\b",
+    r"|\b(?:sav(?:es?|ed|ings?)|discount\w*|offers?|deals?|rebates?|markdowns?|credit(?:s|ed)?|rewards?"
+    r"|vouchers?|deduct\w*|waive\w*|price\s+(?:drop|cut|reduc|adjust)\w*|reduced|back|off|free)\b",
     re.IGNORECASE,
 )
 
@@ -1977,7 +1978,7 @@ def _classify_summary_and_tenders(
     subtotal_currency: str | None = None
     explicit_gross_total: tuple[Decimal, str] | None = None
     adjustment_items: list[tuple[Decimal, str]] = []
-    has_new_charge = False  # A fee or an unfamiliar charge
+    has_other_charge = False
 
     for label, dec, cur, explicit_basis in summary_rows:
         low = label.lower()
@@ -2117,7 +2118,7 @@ def _classify_summary_and_tenders(
             )
         ) or low == "total"
 
-        if dec > 0 and _FEE_LABEL_RE.fullmatch(label) is not None:
+        if dec > 0 and explicit_basis is None and _FEE_LABEL_RE.fullmatch(label) is not None:
             adjustments.append(
                 _build(
                     OrderAdjustment,
@@ -2127,7 +2128,6 @@ def _classify_summary_and_tenders(
                 )
             )
             adjustment_items.append((dec, cur))
-            has_new_charge = True
             continue
 
         if not is_known_total_label or dec < 0:
@@ -2135,7 +2135,7 @@ def _classify_summary_and_tenders(
             # charge keeps its amount so consumers can still see it. The raw label is never emitted.
             unclassified_rows += 1
             is_other_charge = dec > 0 and explicit_basis is None and _is_other_charge_label(label)
-            has_new_charge = has_new_charge or is_other_charge
+            has_other_charge = has_other_charge or is_other_charge
             if is_other_charge or (dec < 0 and _is_other_deduction_label(label)):
                 adjustments.append(
                     _build(
@@ -2271,14 +2271,13 @@ def _classify_summary_and_tenders(
     # Only a breakdown that adds up to the page's own final total may claim complete coverage. Otherwise a
     # page that omits a deduction could outrank another view that shows it.
     reconciles = breakdown_reconciles(adjustments, totals, planned_tenders)
-    if reconciles is False or has_new_charge:
+    if reconciles is False or has_other_charge:
         # An aggregate such as "Your Savings" repeats deductions already listed: drop unfamiliar rows when
-        # the recognized ones already explain the final total. Fees and unfamiliar charges are always checked,
-        # since they can make a summary add up by coincidence. Failing that, drop only unfamiliar charges when
-        # the summary adds up without them.
-        recognized = [a for a in adjustments if a.type != "other"]
+        # the recognized ones already explain the final total. Unfamiliar charges go first, so that they never
+        # change which discounts are kept, and are always checked, since they can add up by coincidence.
         without_charges = [a for a in adjustments if a.type != "other" or a.amount.amount < 0]
-        for kept in (recognized, without_charges):
+        recognized = [a for a in adjustments if a.type != "other"]
+        for kept in (without_charges, recognized):
             if len(kept) < len(adjustments) and breakdown_reconciles(kept, totals, planned_tenders):
                 adjustments = kept
                 break
