@@ -733,6 +733,13 @@ def test_unfamiliar_charge_is_other_and_stays_partial(label: str, grand_total: s
         "Fee waiver",
         "Deduction",
         "Credited",
+        "Due today",
+        "Amount financed",
+        "Amount collected",
+        "Grandtotal",
+        "Point(s) redeemed",
+        "Instant reduction",
+        "5% less",
     ],
 )
 def test_positive_totals_tenders_and_savings_are_never_charges(label: str) -> None:

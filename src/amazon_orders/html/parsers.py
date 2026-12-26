@@ -1864,12 +1864,13 @@ _FEE_LABEL_RE = re.compile(
 )
 _NOT_A_CHARGE_RE = re.compile(
     # Totals, refunds and payments
-    r"\b(?:(?:sub)?totals?|balances?|points|\w*cards?|certificates?|ending|refund(?:s|ed|ing)?|returned"
+    r"\bpoint\(s\)|\b(?:\w*totals?|balances?|points|\w*cards?|certificates?|ending|refund(?:s|ed|ing)?|returned"
     r"|reimburse\w*|chargebacks?|\w*pay(?:s|able|ing|ments?|pal)?|\w*paid|charged|billed|debit(?:s|ed)?"
-    r"|bank\s+transfers?|cash\w*|install?ments?|ebt|snap|affirm|klarna)\b"
+    r"|bank\s+transfers?|cash\w*|install?ments?|ebt|snap|affirm|klarna|due|financed"
+    r"|collected)\b"
     # Savings, which some pages show as a positive amount
     r"|\b(?:sav(?:es?|ed|ings?)|discount\w*|offers?|deals?|rebates?|markdowns?|credit(?:s|ed)?|rewards?"
-    r"|vouchers?|deduct\w*|waive\w*|price\s+(?:drop|cut|reduc|adjust)\w*|reduced|back|off|free)\b",
+    r"|vouchers?|deduct\w*|waive\w*|price\s+(?:drop|cut|reduc|adjust)\w*|reduced|reductions?|less|back|off|free)\b",
     re.IGNORECASE,
 )
 
