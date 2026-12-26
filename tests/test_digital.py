@@ -441,6 +441,23 @@ def test_digital_order_on_the_main_list_without_a_link_is_never_guessed() -> Non
 
 
 @pytest.mark.parametrize("link", ["details", None])
+@pytest.mark.parametrize("main_date", ["January 10, 2026", None])
+def test_digital_card_outside_the_range_still_prevents_a_built_address(link: str | None, main_date: str | None) -> None:
+    other = "111-5555555-5555555"
+    t = _transport(
+        {
+            U_MAIN: _list_page(_card(other, date=main_date, link=None)),
+            U_DIGITAL: _list_page(_card(other, date="February 10, 2026", link=link), _card(D2, date="February 10, 2026")),
+            _details_url(other): _order_page(other, date_html="<p>Subscription charged on February 10, 2026</p>"),
+        }
+    )
+    records, warnings = _list(t, before="2026-02-01")
+    assert t.visited_urls == [U_MAIN, U_DIGITAL, *([_details_url(other), U_TX] if link else [])]
+    assert records == ()
+    assert [code for code, _ in warnings] == ([] if link else ["digital_orders_skipped"])
+
+
+@pytest.mark.parametrize("link", ["details", None])
 def test_order_on_both_lists_is_only_opened_through_a_card_link(link: str | None) -> None:
     other = "111-5555555-5555555"
     t = _transport(

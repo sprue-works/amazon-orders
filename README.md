@@ -124,7 +124,7 @@ Amazon keeps digital purchases and subscriptions in a separate Digital Orders li
 
 - **Extra page loads:** at least one page per run, plus one or more for each year in the date range when the default view (the past 3 months) does not cover it, plus the pages of each digital order found. Without `--since`, every year in the menu is read. An order in both lists is opened and reported once.
 - **Dates:** a subscription's `placed` date is the "Subscription charged on" date.
-- **`digital_orders_skipped` warning:** a digital order is opened only through the link on its own card, never at a guessed address. If the card has no usable link, or the order's page cannot be read, the order is left out and counted.
+- **`digital_orders_skipped` warning:** a digital order is opened only through the link on its own card, never at a guessed address. If the card has no usable link, or the order's page or its invoice cannot be read, the order is left out and counted.
 - **`digital_orders_incomplete` warning:** if the Digital Orders list cannot be read, or Amazon does not show the requested year, the run continues with the main list's orders and any digital orders already found. Sign-in pages, human checks, HTTP `429`/`503`, unrecognized redirects and the page budget still end the run.
 
 ### Amazon Fresh Orders
