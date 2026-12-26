@@ -79,6 +79,13 @@ def _fixture_html(name: str) -> str:
     return (FIXTURES_DIR / name).read_text(encoding="utf-8")
 
 
+U_DIGITAL_LIST = "https://www.amazon.com/your-orders/orders?orderFilter=digital"
+EMPTY_DIGITAL_LIST_HTML = (
+    '<html lang="en"><head><title>Your Orders</title></head><body>'
+    '<main id="ordersContainer" class="order-history"><p>0 orders</p></main></body></html>'
+)
+
+
 # ---------------------------------------------------------------------------
 # Mock In-Process Transport
 # ---------------------------------------------------------------------------
@@ -126,7 +133,10 @@ def _fast_fetcher(*args: Any, **kwargs: Any) -> BrowserPageFetcher:
 
 
 class MockBrowserTransport:
-    """In-process deterministic `BrowserTransport` double for unit tests."""
+    """In-process deterministic `BrowserTransport` double for unit tests.
+
+    The Digital Orders list, which every `list` run reads, is empty unless a route says otherwise.
+    """
 
     def __init__(
         self,
@@ -135,7 +145,10 @@ class MockBrowserTransport:
         clock: FakeClock | None = None,
         load_duration: float = 0.0,
     ) -> None:
-        self._routes = dict(routes)
+        self._routes: dict[str, FetchedPage | Exception] = {
+            U_DIGITAL_LIST: FetchedPage(url=U_DIGITAL_LIST, html=EMPTY_DIGITAL_LIST_HTML, observed_at=OBS_T1),
+            **routes,
+        }
         self._clock = clock
         self._load_duration = load_duration
         self.visited_urls: list[str] = []
@@ -250,7 +263,7 @@ class FakeLoopbackCdpServer:
         network_noise: list[dict[str, Any]] | None = None,
         omit_frame_id: bool = False,
     ) -> None:
-        self._pages = dict(pages)
+        self._pages = {U_DIGITAL_LIST: (U_DIGITAL_LIST, EMPTY_DIGITAL_LIST_HTML), **pages}
         self._page_responses = dict(page_responses or {})
         self._extra_info_headers = dict(extra_info_headers or {})
         self._subresource_responses = dict(subresource_responses or {})
@@ -1165,7 +1178,7 @@ def test_browser_fetcher_list_pagination_early_stopping_and_tx_deduplication() -
 
     # Early stop: page 3 never fetched; Jan 10 and Mar 10 details never fetched; transactions fetched ONCE!
     assert u_hist3 not in transport.visited_urls
-    assert transport.visited_urls == [u_hist1, u_hist2, u_dig, u_twin, u_tx]
+    assert transport.visited_urls == [u_hist1, u_hist2, U_DIGITAL_LIST, u_dig, u_twin, u_tx]
     assert [r.id for r in records if r.kind == "order"] == [
         "111-0000004-0000004",
         "D01-0000005-0000004",
@@ -1219,8 +1232,8 @@ def test_browser_fetcher_mixed_linked_and_default_transactions_urls() -> None:
     with _fast_fetcher(transport) as fetcher:
         docs = fetcher.fetch_pages()
 
-    assert transport.visited_urls == [u_hist, u_a, u_b, u_tx_a, u_tx_default]
-    assert len(docs) == 5
+    assert transport.visited_urls == [u_hist, U_DIGITAL_LIST, u_a, u_b, u_tx_a, u_tx_default]
+    assert len(docs) == 6
 
 
 def test_browser_fetcher_bounded_max_pages_and_byte_limits() -> None:
@@ -1230,7 +1243,7 @@ def test_browser_fetcher_bounded_max_pages_and_byte_limits() -> None:
         <span class="order-date">Order Placed: February 8, 2026</span>
         <span class="order-total">Total: $14.99</span>
         <span class="order-id">Order # D01-0000005-0000004</span>
-      </div></article>
+      </div><a href="/gp/your-account/order-details?orderID=D01-0000005-0000004">Order details</a></article>
       <a rel="next" href="/your-orders/orders?startIndex=10">Next</a>
     </main></body></html>"""
 
@@ -1298,7 +1311,7 @@ def test_browser_fetcher_bounded_max_pages_and_byte_limits() -> None:
         <span class="order-date">Order Placed: February 8, 2026</span>
         <span class="order-total">Total: $14.99</span>
         <span class="order-id">Order # D01-0000005-0000004</span>
-      </div></article>
+      </div><a href="/gp/your-account/order-details?orderID=D01-0000005-0000004">Order details</a></article>
       <a rel="next" href="/your-orders/orders">Loop Back</a>
     </main></body></html>"""
     t_cycle = MockBrowserTransport(
@@ -1503,13 +1516,13 @@ def test_cli_get_and_list_over_real_loopback_cdp_piped_to_validator(
         list_out, list_err, list_sleeps = _run(
             "list", "--cdp-url", server.cdp_url, "--since", "2026-01-01", "--before", "2026-02-01"
         )
-        four_pages = "".join(f"fetched page {n}/60\n" for n in range(1, 5))
-        assert list_err == four_pages
-        assert list_sleeps == [pytest.approx(5.0)] * 3
+        five_pages = "".join(f"fetched page {n}/60\n" for n in range(1, 6))
+        assert list_err == five_pages
+        assert list_sleeps == [pytest.approx(5.0)] * 4
 
         monkeypatch.setenv("AMAZON_ORDERS_CDP_URL", server.cdp_url)
         env_out, env_err, _env_sleeps = _run("list")
-        assert env_err == four_pages
+        assert env_err == five_pages
         assert len(env_out.decode("utf-8").splitlines()) == 2
 
         for stream in (get_out, list_out):
@@ -1714,7 +1727,7 @@ def test_r1_time_filter_year_expansion_undated_cards_empty_pages_and_ascending_d
         recs = list_snapshots(fetcher, since="2025-06-01", before="2026-02-01")
     # Crawled months-3 -> year-2026 -> year-2025 -> year-2025 p2 (and skipped year-2024!),
     # recovered undated card's date from details page!
-    assert t.visited_urls == [u_hist, u_y2026, u_y2025, u_y2025_p2, u_det, u_tx]
+    assert t.visited_urls == [u_hist, u_y2026, u_y2025, u_y2025_p2, U_DIGITAL_LIST, u_det, u_tx]
     assert [r.id for r in recs if r.kind == "order"] == ["111-0000001-0000001"]
 
     # Ascending dates on page 1 must NOT early-stop before page 2!
@@ -1728,7 +1741,7 @@ def test_r1_time_filter_year_expansion_undated_cards_empty_pages_and_ascending_d
         <span class="order-date">Order Placed: February 8, 2026</span>
         <span class="order-total">Total: $14.99</span>
         <span class="order-id">Order # D01-0000005-0000004</span>
-      </div></article>
+      </div><a href="/gp/your-account/order-details?orderID=D01-0000005-0000004">Order details</a></article>
     </main></body></html>"""
     u_p2 = "https://www.amazon.com/your-orders/orders?startIndex=10"
     u_dig = "https://www.amazon.com/gp/your-account/order-details?orderID=D01-0000005-0000004"
@@ -1983,7 +1996,7 @@ def test_r2_continuation_controls_amazon_payment_widget_and_hidden_carousel_excl
         <span class="order-date">Order Placed: February 8, 2026</span>
         <span class="order-total">Total: $14.99</span>
         <span class="order-id">Order # D01-0000005-0000004</span>
-      </div></article>
+      </div><a href="/gp/your-account/order-details?orderID=D01-0000005-0000004">Order details</a></article>
       <button class="a-hidden">Next</button>
       <div class="a-carousel-container"><button>Next</button></div>
     </main></body></html>"""
@@ -1999,7 +2012,7 @@ def test_r2_continuation_controls_amazon_payment_widget_and_hidden_carousel_excl
     with _fast_fetcher(t_ok) as fetcher:
         recs = list_snapshots(fetcher)
     # Followed ?page=2 AND ignored hidden/carousel Next buttons on final page!
-    assert t_ok.visited_urls == [u_hist, u_hist_p2, u_det, u_tx]
+    assert t_ok.visited_urls == [u_hist, u_hist_p2, U_DIGITAL_LIST, u_det, u_tx]
     assert [r.id for r in recs if r.kind == "order"] == ["D01-0000005-0000004"]
 
     # 2. Active unsupported continuation controls MUST fail closed with unsupported_pagination
@@ -2097,7 +2110,7 @@ def test_r2_singleton_early_stop_scoped_tx_mismatch_and_invoice_dated_fetch_page
         <span class="order-date">Order Placed: February 8, 2026</span>
         <span class="order-total">Total: $14.99</span>
         <span class="order-id">Order # D01-0000005-0000004</span>
-      </div></article>
+      </div><a href="/gp/your-account/order-details?orderID=D01-0000005-0000004">Order details</a></article>
     </main></body></html>"""
     t_sing = MockBrowserTransport(
         {
@@ -2248,7 +2261,7 @@ def test_r3_year_subpage_redirect_text_30d_aria_next_standalone_btn_dup_oid_and_
     )
     with _fast_fetcher(t_aria) as fetcher:
         fetcher.fetch_list_pages()
-    assert t_aria.visited_urls == [u_hist, u_p2]
+    assert t_aria.visited_urls == [u_hist, u_p2, U_DIGITAL_LIST]
 
     hist_btn_next = """<!DOCTYPE html><html lang="en"><head><title>Your Orders</title></head><body>
     <main id="ordersContainer" class="order-history"><p>0 orders</p><button>Next</button></main></body></html>"""
@@ -2470,10 +2483,10 @@ def test_paced_delay_between_page_loads_across_kinds_and_cached_pages_free(tmp_p
     ) as fetcher:
         docs = fetcher.fetch_list_pages()
 
-    assert len(docs) == 4
-    assert progress == [(1, 60), (2, 60), (3, 60), (4, 60)]
-    # 4 page loads -> 3 inter-page waits, each exactly 5.0 seconds (no random jitter)
-    assert clock.sleeps == [5.0, 5.0, 5.0]
+    assert len(docs) == 5
+    assert progress == [(1, 60), (2, 60), (3, 60), (4, 60), (5, 60)]
+    # 5 page loads -> 4 inter-page waits, each exactly 5.0 seconds (no random jitter)
+    assert clock.sleeps == [5.0, 5.0, 5.0, 5.0]
     # Strictly sequential: start of load i+1 is >= end of load i + 5.0
     for i in range(len(transport.load_spans) - 1):
         _url_a, _start_a, end_a = transport.load_spans[i]
@@ -2561,8 +2574,8 @@ def test_shared_page_budget_covers_all_page_kinds_without_extra_sleep(tmp_path: 
         '<a href="/gp/css/summary/print.html?orderID=111-0000001-0000001">Print invoice</a></main>',
     )
 
-    # Full list needs 4 pages (history + details + invoice + tx). With max_pages=3 it stops
-    # before loading transactions, without wasting a 3rd sleep!
+    # Full list needs 5 pages (history + digital list + details + invoice + tx). With max_pages=4 it stops
+    # before loading transactions, without wasting a 4th sleep!
     clock = FakeClock()
     transport = MockBrowserTransport(
         {
@@ -2575,7 +2588,7 @@ def test_shared_page_budget_covers_all_page_kinds_without_extra_sleep(tmp_path: 
     )
     with BrowserPageFetcher(
         transport,
-        max_pages=3,
+        max_pages=4,
         cooldown_path=tmp_path / "cooldown.json",
         monotonic_clock=clock.monotonic,
         wall_clock=clock.wall,
@@ -2586,8 +2599,8 @@ def test_shared_page_budget_covers_all_page_kinds_without_extra_sleep(tmp_path: 
     assert exc_info.value.code == "page_limit_exceeded"
     assert "--since" in exc_info.value.message
     assert "--before" in exc_info.value.message
-    assert transport.visited_urls == [u_hist, u_det, u_inv]
-    assert clock.sleeps == [5.0, 5.0]
+    assert transport.visited_urls == [u_hist, U_DIGITAL_LIST, u_det, u_inv]
+    assert clock.sleeps == [5.0, 5.0, 5.0]
     assert not (tmp_path / "cooldown.json").exists()
 
     # Subprocess CLI reaching --max-pages 1 exits 1 with empty stdout and date-range advice
@@ -2647,7 +2660,7 @@ def test_stop_on_objection_no_further_loads_and_cooldown_written(
     cd_path = tmp_path / "amazon-orders" / "cooldown.json"
     clock = FakeClock(start_wall=_dt.datetime(2026, 3, 15, 12, 0, 0, tzinfo=_dt.timezone.utc))
 
-    # Page 1 (history) succeeds, page 2 (order 1 details) returns objection -> order 2 NEVER loaded!
+    # Both lists succeed, page 3 (order 1 details) returns objection -> order 2 NEVER loaded!
     transport = MockBrowserTransport(
         {
             u_hist: FetchedPage(url=u_hist, html=hist_two, observed_at=OBS_T1, http_status=200),
@@ -2667,8 +2680,8 @@ def test_stop_on_objection_no_further_loads_and_cooldown_written(
             fetcher.fetch_list_pages()
 
     assert exc_info.value.code == expected_code
-    assert "2026-03-16T12:00:05Z" in exc_info.value.message
-    assert transport.visited_urls == [u_hist, u_det]
+    assert "2026-03-16T12:00:10Z" in exc_info.value.message
+    assert transport.visited_urls == [u_hist, U_DIGITAL_LIST, u_det]
     assert u_det2 not in transport.visited_urls
 
     # Cooldown file exists with owner-only 0600 permissions and ONLY expires_at + reason
@@ -2678,7 +2691,7 @@ def test_stop_on_objection_no_further_loads_and_cooldown_written(
     raw_text = cd_path.read_text(encoding="utf-8")
     payload = json.loads(raw_text)
     assert set(payload.keys()) == {"expires_at", "reason"}
-    assert payload == {"expires_at": "2026-03-16T12:00:05Z", "reason": expected_code}
+    assert payload == {"expires_at": "2026-03-16T12:00:10Z", "reason": expected_code}
     # Never stores order IDs, URLs, or page HTML
     assert "111-0000001-0000001" not in raw_text
     assert "amazon.com" not in raw_text
@@ -2695,7 +2708,7 @@ def test_stop_on_objection_no_further_loads_and_cooldown_written(
         with pytest.raises(BrowserFetchError) as cd_exc:
             blocked_fetcher.fetch_order_pages("111-0000001-0000001")
     assert cd_exc.value.code == "cooldown_active"
-    assert "2026-03-16T12:00:05Z" in cd_exc.value.message
+    assert "2026-03-16T12:00:10Z" in cd_exc.value.message
     assert refuse_transport.visited_urls == []
 
     # Advance wall clock past expiry -> fetching is permitted again and expired file is removed!
@@ -2896,7 +2909,7 @@ def test_cooldown_persistence_across_subprocesses_expiry_and_local_mode_unaffect
         )
         assert p3.returncode == 0, p3.stderr.decode("utf-8", errors="replace")
         assert p3.stdout == b""
-        assert p3.stderr.decode("utf-8") == "fetched page 1/60\n"
+        assert p3.stderr.decode("utf-8") == "fetched page 1/60\nfetched page 2/60\n"
         assert srv_resumed.connections_accepted > 0
         assert not cd_file.exists()
 
@@ -3513,14 +3526,14 @@ def test_page_budget_boundary_and_command_specific_advice(tmp_path: Path) -> Non
     )
     with FakeLoopbackCdpServer({U_HIST: (U_HIST, empty_history)}) as server:
         proc = subprocess.run(
-            _cli_cmd() + ["list", "--cdp-url", server.cdp_url, "--max-pages", "1"],
+            _cli_cmd() + ["list", "--cdp-url", server.cdp_url, "--max-pages", "2"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             env=_clean_env({"XDG_STATE_HOME": str(tmp_path / "state")}),
             check=False,
         )
     assert (proc.returncode, proc.stdout) == (0, b"")
-    assert proc.stderr == b"fetched page 1/1\n"
+    assert proc.stderr == b"fetched page 1/2\nfetched page 2/2\n"
 
 
 def test_progress_tolerates_closed_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
