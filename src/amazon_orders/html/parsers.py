@@ -3683,6 +3683,36 @@ def _has_pagination_controls(soup: BeautifulSoup) -> bool:
 
 _TX_GROUP_DATE_CLASS = "apx-transaction-date-container"
 _TX_GROUP_HEADER_CLASS = "apx-transactions-sleeve-header-container"
+_TX_STATUS_WORDS = "|".join(sorted(_EXACT_TX_STATUS_MAP, key=len, reverse=True))
+_TX_STATUS_WORD_RE = re.compile(rf"\b(?:{_TX_STATUS_WORDS})\b", re.IGNORECASE)
+_TX_NEGATED_STATUS_RE = re.compile(rf"\bnot\s+(?:yet\s+)?(?:{_TX_STATUS_WORDS})\b", re.IGNORECASE)
+_MONTH_AND_DAY_RE = re.compile(
+    rf"\b(?:(?:{_MONTH_ALT})\.?\s+\d{{1,2}}|\d{{1,2}}\s+(?:{_MONTH_ALT}))\b", re.IGNORECASE | re.ASCII
+)
+
+
+def _exact_tx_status(text: str) -> TransactionStatus | None:
+    return _EXACT_TX_STATUS_MAP.get(_norm_space(text).rstrip(":.").lower())
+
+
+def _tx_status_under_header(row: Tag, header: Tag) -> TransactionStatus:
+    """Return the status `row` states in its own text, else its group header's.
+
+    Status wording in the row that is unclear, or that contradicts the header, gives `unknown`.
+    """
+    header_status = _exact_tx_status(header.get_text(" ", strip=True)) or "unknown"
+    if _TX_NEGATED_STATUS_RE.search(_norm_space(row.get_text(" ", strip=True))):
+        return "unknown"
+    own: set[TransactionStatus] = set()
+    for text in row.stripped_strings:
+        exact = _exact_tx_status(text)
+        if exact is not None:
+            own.add(exact)
+        elif _TX_STATUS_WORD_RE.search(text) and _normalize_tx_status(text) != header_status:
+            own.add("unknown")
+    if not own:
+        return header_status
+    return next(iter(own)) if len(own) == 1 else "unknown"
 
 
 def _find_tx_group_labels(
@@ -3701,10 +3731,10 @@ def _find_tx_group_labels(
             classes = sib.get("class") or []
             if _TX_GROUP_HEADER_CLASS in classes:
                 return date_el, sib
-            if id(sib) in header_holders:
-                return date_el, None  # `sib` wraps a whole other group
+            if id(sib) in header_holders or "a-box" in classes:
+                return date_el, None  # `sib` is, or wraps, another group
             if not date_done and id(sib) in date_holders:
-                # A block that merely contains a date is another group's box: stop looking for a date there
+                # A block that merely contains a date also holds that date's rows: look no further
                 date_done = True
                 if _TX_GROUP_DATE_CLASS in classes:
                     date_el = sib
@@ -3918,16 +3948,19 @@ def _parse_related_transactions(
 
         # Section-level status hint
         section_status: TransactionStatus = "unknown"
+        section_is_nearer = False
         for parent_sec in row_el.find_parents(["table", "div", "section"]):
             sec_attr = parent_sec.get("data-status")
             if isinstance(sec_attr, str) and sec_attr.strip():
                 section_status = _normalize_tx_status(sec_attr)
                 if section_status != "unknown":
+                    section_is_nearer = id(parent_sec) not in group_header_holders
                     break
             sec_heading = parent_sec.find(["h2", "h3", "caption"], recursive=False)
             if sec_heading is not None:
                 section_status = _normalize_tx_status(sec_heading.get_text(" ", strip=True))
                 if section_status != "unknown":
+                    section_is_nearer = id(parent_sec) not in group_header_holders
                     break
 
         # Row-level status
@@ -3942,16 +3975,15 @@ def _parse_related_transactions(
         else:
             status = section_status
 
-        # The group header applies only when the row states no status of its own, not even an unfamiliar one
-        use_group_status = (
+        # The group header applies only when neither the row nor a section inside the group states a status
+        if (
             group_header_el is not None
+            and not section_is_nearer
             and not (isinstance(status_attr, str) and status_attr.strip())
             and (status_el is None or not _norm_space(status_el.get_text(" ", strip=True)))
-        )
-        if use_group_status:
-            status = "unknown"
-
-        if status == "unknown" and (use_group_status or id(row_el) in widget_row_ids):
+        ):
+            status = _tx_status_under_header(row_el, group_header_el)
+        elif status == "unknown" and id(row_el) in widget_row_ids:
             leaf_statuses: set[TransactionStatus] = set()
             saw_conflicting_unknown = False
             for leaf in row_el.find_all(["div", "span"]):
@@ -3969,8 +4001,6 @@ def _parse_related_transactions(
                     leaf_statuses.add(mapped)
             if not saw_conflicting_unknown and len(leaf_statuses) == 1:
                 status = next(iter(leaf_statuses))
-            elif use_group_status and group_header_el is not None and not saw_conflicting_unknown and not leaf_statuses:
-                status = _normalize_tx_status(group_header_el.get_text(" ", strip=True))
 
         # Date
         date_el = row_el.select_one(".tx-date, .transaction-date, td.date, [data-component='tx-date']")
@@ -3984,8 +4014,15 @@ def _parse_related_transactions(
             and group_date_el is not None
             and (date_el is None or not _norm_space(date_el.get_text(" ", strip=True)))
         ):
+            row_text = _norm_space(row_el.get_text(" ", strip=True))
             group_date_text = _norm_space(group_date_el.get_text(" ", strip=True))
-            if _EXACT_DATE_ONLY_RE.fullmatch(group_date_text):
+            tx_date = _parse_date(row_text, prefer_dmy=prefer_dmy)
+            # A partial or impossible date in the row is still the row's own, so it stays undated
+            if (
+                tx_date is None
+                and not _MONTH_AND_DAY_RE.search(row_text)
+                and _EXACT_DATE_ONLY_RE.fullmatch(group_date_text)
+            ):
                 tx_date = _parse_date(group_date_text, prefer_dmy=prefer_dmy)
 
         # Signed amount: collect ALL eligible dedicated amount cells (excluding allocation ancestors);
@@ -4119,12 +4156,24 @@ def _parse_related_transactions(
                         tx_source_id = cand
                         break
 
+        # Grouped rows name their order in a link's text; without it, a dated row could match another order's charge
+        link_text_order_ids: list[str] = []
+        if group_date_el is not None or group_header_el is not None:
+            for row_link in row_el.find_all("a"):
+                link_text = _norm_space(row_link.get_text(" ", strip=True))
+                if not _SENSITIVE_TOKEN_RE.search(link_text):
+                    link_text_order_ids.extend(_extract_order_ids(link_text))
+
         order_links = _extract_row_order_links(
             row_el,
-            fallback_order_ids=tuple(header_order_ids),
+            fallback_order_ids=() if link_text_order_ids else tuple(header_order_ids),
             source_label=source_label,
             view=view,
         )
+        if not order_links:
+            order_links = tuple(
+                ParsedOrderLink(order_id=oid, amount=None) for oid in dict.fromkeys(link_text_order_ids)
+            )
         for ol in order_links:
             covered_order_ids.add(ol.order_id)
 
