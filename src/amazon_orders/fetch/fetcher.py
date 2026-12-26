@@ -978,6 +978,7 @@ class BrowserPageFetcher:
         *,
         order_id: str,
         detail_url: str,
+        open_invoice: bool = True,
     ) -> tuple[str | None, ParsedPage, ParsedPage | None]:
         """Fetch order details + optional allowlisted printable invoice; return (linked_tx, detail, invoice)."""
         detail_doc, final_detail_url, parsed_detail = session.fetch(
@@ -986,11 +987,15 @@ class BrowserPageFetcher:
             expected_order_id=order_id,
         )
         link_soup = _parse_link_soup(detail_doc.html)
-        invoice_url = _extract_printable_invoice_url(
-            link_soup,
-            base_url=final_detail_url,
-            marketplace=self._marketplace,
-            order_id=order_id,
+        invoice_url = (
+            _extract_printable_invoice_url(
+                link_soup,
+                base_url=final_detail_url,
+                marketplace=self._marketplace,
+                order_id=order_id,
+            )
+            if open_invoice
+            else None
         )
         parsed_invoice: ParsedPage | None = None
         if invoice_url is not None:
@@ -1480,6 +1485,8 @@ class BrowserPageFetcher:
                     session,
                     order_id=order_id,
                     detail_url=detail_url,
+                    # A digital order's own page has every amount, and its invoice link may lead anywhere.
+                    open_invoice=order_id not in crawl.digital_order_ids,
                 )
             except (BrowserFetchError, HtmlParseError) as exc:
                 if order_id not in crawl.digital_order_ids or not _is_unreadable_page(exc):
