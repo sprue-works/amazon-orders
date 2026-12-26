@@ -38,7 +38,7 @@ from .cooldown import (
     write_cooldown,
 )
 from .errors import BrowserFetchError
-from .guards import check_fetched_page, check_objection
+from .guards import check_fetched_page, check_objection, check_unrecognized_redirect
 from .transport import BrowserTransport, FetchedPage
 from .urls import (
     AmazonLinkKind,
@@ -577,22 +577,32 @@ class _FetchSession:
             ) from None
 
         html_bytes = len(raw_page.html.encode("utf-8", errors="strict"))
-        size_error: BrowserFetchError | None = None
+        load_error: BrowserFetchError | None = None
         if html_bytes > self._max_html_bytes:
-            size_error = BrowserFetchError(
+            load_error = BrowserFetchError(
                 "page_too_large",
                 f"Fetched HTML page exceeds maximum supported size of {self._max_html_bytes} bytes.",
             )
         elif self._total_bytes + html_bytes > self._max_total_bytes:
-            size_error = BrowserFetchError(
+            load_error = BrowserFetchError(
                 "total_size_exceeded",
                 f"Total fetched HTML size exceeds maximum supported aggregate limit of {self._max_total_bytes} bytes.",
             )
-        if size_error is not None:
+        if load_error is not None:
             check_objection(raw_page, max_html_chars=self._max_html_bytes)
-            raise size_error from None
-
-        check_fetched_page(raw_page, marketplace=self._marketplace)
+        else:
+            try:
+                check_fetched_page(raw_page, marketplace=self._marketplace)
+            except BrowserFetchError as exc:
+                if exc.code != "empty_page":
+                    raise
+                load_error = exc
+        # An unknown page may be a human check, even if it is empty or too large to keep.
+        check_unrecognized_redirect(
+            raw_page, marketplace=self._marketplace, max_html_chars=self._max_html_bytes
+        )
+        if load_error is not None:
+            raise load_error from None
         return raw_page, html_bytes
 
     def fetch(
@@ -641,7 +651,8 @@ class _FetchSession:
                 self._handle_objection(exc)
             raise
 
-        # Enforce that the post-redirect final URL STILL belongs to `allowed_kinds`
+        # Enforce that the post-redirect final URL STILL belongs to `allowed_kinds`. Only another
+        # recognized order page gets here, so this redirect starts no cooldown.
         try:
             final_canonical = validate_amazon_url(
                 raw_page.url,

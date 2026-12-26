@@ -47,6 +47,7 @@ from .errors import AmazonObjectionError, BrowserFetchError
 from .guards import (
     check_fetched_page,
     check_human_verification_bounded,
+    check_unrecognized_redirect,
     http_objection,
     make_objection,
     url_objection,
@@ -1060,9 +1061,9 @@ def _reduce_lifecycle_event(msg: dict[str, Any]) -> dict[str, Any]:
 
 
 class _MainDocumentHttpTracker:
-    """Track only HTTP status, explicit CAPTCHA-URL objection, and `Retry-After` for one tab.
+    """Track only HTTP status, explicit CAPTCHA/checkpoint-URL objection, and `Retry-After` for one tab.
 
-    The first main-document objection (HTTP 429/503 or explicit Amazon CAPTCHA path) is latched,
+    The first main-document objection (HTTP 429/503 or explicit Amazon CAPTCHA/checkpoint path) is latched,
     so nothing that happens later in the load can hide it. A response is attributed to the main
     document only once its frame ID is known. Raw URLs, request headers, and cookies are never stored.
     """
@@ -1625,6 +1626,21 @@ class CdpBrowserTransport:
 
             nav_host = (urlsplit(safe_url).hostname or "").lower()
 
+            def _check_redirect(url_val: str, html_val: str) -> None:
+                # An unknown page may be a human check, so it outranks a timeout or size error.
+                if nav_host in KNOWN_MARKETPLACE_HOSTS:
+                    check_unrecognized_redirect(
+                        FetchedPage(
+                            url=url_val,
+                            html=html_val,
+                            observed_at=_utc_now_rfc3339(),
+                            http_status=tracker.http_status,
+                            retry_after=tracker.retry_after,
+                        ),
+                        marketplace=nav_host,
+                        max_html_chars=self._max_html_bytes,
+                    )
+
             # Wait for navigation load completion; if a stale about:blank load event raced
             # ahead of the real navigation, wait for the subsequent load event within deadline.
             final_url = ""
@@ -1663,6 +1679,7 @@ class CdpBrowserTransport:
                                 max_html_chars=self._max_html_bytes,
                                 retry_after=tracker.retry_after,
                             )
+                            _check_redirect(probe_url, probe_html)
                     raise
                 final_url, html_text = self._extract_dom(
                     ws,
@@ -1708,7 +1725,12 @@ class CdpBrowserTransport:
                         retry_after=tracker.retry_after,
                     )
                 _check_pending_terminal_events()
-                _validate_html_utf8_and_size(html_val)
+                try:
+                    _validate_html_utf8_and_size(html_val)
+                except BrowserFetchError as size_exc:
+                    if size_exc.code == "page_too_large":
+                        _check_redirect(url_val, html_val)
+                    raise
 
             def _is_gate_or_redirect(url_val: str, html_val: str) -> bool:
                 if nav_host not in KNOWN_MARKETPLACE_HOSTS:

@@ -3958,3 +3958,260 @@ def test_r3_ordinary_closed_and_item_row_dialogs_do_not_start_cooldown() -> None
     ]
     for html in harmless_pages:
         check_fetched_page(FetchedPage(url=U_DIG, html=html, observed_at=OBS_T1), marketplace="www.amazon.com")
+
+
+# ---------------------------------------------------------------------------
+# 12. Issue #34: Checkpoint Pages & Unrecognized Redirects
+# ---------------------------------------------------------------------------
+
+U_DET = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
+U_UNKNOWN = "https://www.amazon.com/some/new-page?token=CANARY_URL_TOKEN"
+CHECKPOINT_CANARIES = ("CANARY", "checkpoint", "tmms", "amazon.com", "I am human", "Check the box")
+NAV = '<header id="navbar"><form action="/s" name="site-search"><input name="field-keywords"></form></header>'
+# Synthetic page with only the structure described in issue #34: no title, iframe, or CAPTCHA wording.
+CHECKPOINT_PAGE = f"""<html><head></head><body>{NAV}
+  <div id="tmms-challenge"><h4>Check the box to continue.</h4>
+    <form method="POST" action="/checkpoint/validate" id="checkpointForm">
+      <input type="hidden" name="token" value="CANARY_FORM_TOKEN">
+      <input type="checkbox" id="continueCheck"><label for="continueCheck">I am human</label>
+      <button type="submit" disabled>Continue shopping</button>
+    </form></div></body></html>"""
+PLAIN_PAGE = f"<html><body>{NAV}<h1>Hello</h1><p>CANARY_PAGE_TEXT</p></body></html>"
+SIGN_IN_PAGE = '<html><body><form name="signIn" action="/ap/signin"><input id="ap_password" type="password"></form></body></html>'
+
+
+def _fetch_error(cooldown_path: Path, page: FetchedPage, **limits: Any) -> BrowserFetchError:
+    """Load `page` as the answer to the first order-history request and return the error."""
+    transport = MockBrowserTransport({U_HIST: page})
+    with _fast_fetcher(transport, cooldown_path=cooldown_path, **limits) as fetcher:
+        with pytest.raises(BrowserFetchError) as exc_info:
+            fetcher.fetch_list_pages()
+    assert transport.visited_urls == [U_HIST]
+    return exc_info.value
+
+
+def _cdp_fetch_error(cooldown_path: Path, final_url: str, html: str, *, stalled: bool = False, **limits: Any) -> BrowserFetchError:
+    if stalled:
+        limits["navigation_timeout_seconds"] = 0.15
+    with FakeLoopbackCdpServer(
+        {U_HIST: (final_url, html)}, no_load_event_urls={U_HIST} if stalled else None
+    ) as server:
+        with _fast_fetcher(cdp_url=server.cdp_url, cooldown_path=cooldown_path, **limits) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_list_pages()
+        assert len(server.created_targets) == 1
+        assert server.closed_targets == server.created_targets
+    return exc_info.value
+
+
+def _assert_cooldown(cooldown_path: Path, exc: BrowserFetchError, code: str) -> None:
+    raw = cooldown_path.read_text(encoding="utf-8")
+    assert exc.code == code
+    assert json.loads(raw) == {"expires_at": "2026-03-16T12:00:00Z", "reason": code}
+    assert "cooldown until 2026-03-16T12:00:00Z" in exc.message
+    for canary in CHECKPOINT_CANARIES:
+        assert canary not in str(exc)
+        assert canary not in raw
+
+
+@pytest.mark.parametrize(
+    ("final_url", "html", "code"),
+    [
+        pytest.param(U_UNKNOWN, CHECKPOINT_PAGE, "captcha_detected", id="checkpoint"),
+        pytest.param(U_UNKNOWN, PLAIN_PAGE, "unrecognized_redirect", id="unrecognized"),
+    ],
+)
+def test_i34_stop_writes_cooldown_and_next_run_never_connects(
+    tmp_path: Path, final_url: str, html: str, code: str
+) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    _assert_cooldown(cd_path, _cdp_fetch_error(cd_path, final_url, html), code)
+
+    with FakeLoopbackCdpServer({U_HIST: (U_HIST, _history_html())}) as server:
+        with _fast_fetcher(cdp_url=server.cdp_url, cooldown_path=cd_path) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_list_pages()
+        assert server.connections_accepted == 0
+    assert exc_info.value.code == "cooldown_active"
+    assert f"until 2026-03-16T12:00:00Z (reason: {code})" in exc_info.value.message
+
+
+@pytest.mark.parametrize(
+    ("url", "html"),
+    [
+        (U_HIST, CHECKPOINT_PAGE),
+        (U_HIST, '<form action="/checkpoint/validate"></form>'),
+        (U_HIST, '<form action=" HTTPS://www.amazon.com/Checkpoint/validate?x=1"></form>'),
+        (U_HIST, '<form action="/%63heckpoint/validate"></form>'),
+        (U_HIST, '<form action="/-/en/checkpoint/validate"></form>'),
+        (U_HIST, '<div id="tmms-challenge"></div>'),
+        (U_HIST, '<form id="checkpointForm"></form>'),
+        (U_HIST, '<input type="checkbox" id="c"><label for="c">I am <b>human</b></label>'),
+        (U_HIST, '<label><input type="checkbox"><span>I am human.</span></label>'),
+        (U_HIST, '<div><input type="checkbox"> I am human</div>'),
+        (U_HIST, '<input type="checkbox" aria-label="I am human">'),
+        (U_HIST, '<span id="t">I am human</span><div role="checkbox" aria-labelledby="t"></div>'),
+        (U_HIST, '<div role="checkbox">I\u2019m human</div>'),
+        (U_HIST, _history_html(beside_cards='<label><input type="checkbox">I am human</label>')),
+        (
+            U_HIST,
+            "<main id='orderDetails'>Order # 111-0000001-0000001"
+            "<form><label><input type='checkbox'>I am human</label></form></main>",
+        ),
+        ("https://www.amazon.com/checkpoint/validate?x=1", PLAIN_PAGE),
+        ("https://www.amazon.com/checkpoint", PLAIN_PAGE),
+        ("https://www.amazon.com/-/en/checkpoint/validate", ""),
+        ("https://www.amazon.com/ap/signin", CHECKPOINT_PAGE),
+        (U_HIST, CHECKPOINT_PAGE + SIGN_IN_PAGE),
+    ],
+)
+def test_i34_each_checkpoint_marker_starts_the_cooldown(tmp_path: Path, url: str, html: str) -> None:
+    for name, limits in (("normal", {}), ("over_total", {"max_total_bytes": 1})):
+        cd_path = tmp_path / f"{name}.json"
+        exc = _fetch_error(cd_path, FetchedPage(url=url, html=html, observed_at=OBS_T1), **limits)
+        _assert_cooldown(cd_path, exc, "captcha_detected")
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        '<form method="POST" action="/checkpoint/validate">',
+        "<form action='https://www.amazon.com/checkpoint/validate'>",
+        '<div id="tmms-challenge">',
+        '<form id="checkpointForm">',
+        '<input type="checkbox" id="c"><label for="c">I am human</label>',
+        '<label><input type="checkbox"><i></i><span>I am human</span></label>',
+        '<input type="checkbox" aria-label="I am human">',
+        '<input id="c" type="checkbox"> I am human</div>',
+    ],
+)
+def test_i34_checkpoint_markers_beyond_the_oversized_prefix(tmp_path: Path, marker: str) -> None:
+    html = f"<html><body>{'x' * 300}{marker}</body></html>"
+    page = FetchedPage(url=U_HIST, html=html, observed_at=OBS_T1)
+    mock_path, cdp_path = tmp_path / "mock.json", tmp_path / "cdp.json"
+    _assert_cooldown(mock_path, _fetch_error(mock_path, page, max_html_bytes=200), "captcha_detected")
+    _assert_cooldown(cdp_path, _cdp_fetch_error(cdp_path, U_HIST, html, max_html_bytes=200), "captcha_detected")
+
+
+def test_i34_oversized_ordinary_page_starts_no_cooldown(tmp_path: Path) -> None:
+    title = "I am human"
+    html = _history_html(
+        card_text=f'<input type="checkbox"><a href="/dp/B000FIX01A">{title}</a><p>{title}</p>'
+        '<form action="/gp/buyagain?next=/checkpoint/x"></form>' + "x" * 300
+    )
+    cd_path = tmp_path / "cooldown.json"
+    for exc in (
+        _fetch_error(cd_path, FetchedPage(url=U_HIST, html=html, observed_at=OBS_T1), max_html_bytes=200),
+        _cdp_fetch_error(cd_path, U_HIST, html, max_html_bytes=200),
+    ):
+        assert exc.code == "page_too_large"
+    assert not cd_path.exists()
+
+
+def test_i34_checkpoint_survives_a_stalled_or_failed_load(tmp_path: Path) -> None:
+    stalled = tmp_path / "stalled.json"
+    _assert_cooldown(stalled, _cdp_fetch_error(stalled, U_HIST, CHECKPOINT_PAGE, stalled=True), "captcha_detected")
+
+    # The page can't be read, so only the main document's address shows the check.
+    failed = tmp_path / "failed.json"
+    with FakeLoopbackCdpServer(
+        {U_HIST: ("https://www.amazon.com/checkpoint/validate", CHECKPOINT_PAGE)},
+        page_responses={U_HIST: (200, {})},
+        eval_exception_urls={U_HIST},
+    ) as server:
+        with _fast_fetcher(cdp_url=server.cdp_url, cooldown_path=failed) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_list_pages()
+    _assert_cooldown(failed, exc_info.value, "captcha_detected")
+
+
+@pytest.mark.parametrize("title", ["I am human", "Check the box to continue"])
+def test_i34_marker_text_in_order_content_or_hidden_does_not_count(title: str) -> None:
+    checkbox = f'<label><input type="checkbox">{title}</label>'
+    details = _fixture_html("order_details_standard.html")
+    pages = [
+        _history_html(card_text=checkbox),
+        _history_html(card_text=f"<form>{checkbox}</form>"),
+        _history_html(beside_cards=f'<input type="checkbox"><a href="/dp/B000FIX01A">{title}</a>'),
+        _history_html(beside_cards=f'<div class="a-carousel">{checkbox}</div>'),
+        details.replace("Ceramic Mug", title),
+        details.replace("Ceramic Mug", checkbox),
+        f"<form>{details.replace('Ceramic Mug', checkbox)}</form>",
+        f"<main id='orderDetails'>Order # 111-0000001-0000001 {checkbox}</main>",
+        f"<h1>Order Details</h1><p>Order # 111-0000001-0000001</p>{checkbox}",
+        f"<p>{title}</p>",
+        f'<label><input type="checkbox">{title}: the novel</label>',
+        f'<div style="display:none">{CHECKPOINT_PAGE}</div>',
+        f"<script>const page = '{CHECKPOINT_PAGE}'</script>",
+        '<form action="/gp/buyagain?next=/checkpoint/validate"></form>',
+        '<form action="/gp/checkpoint-guide/"></form>',
+    ]
+    for html in pages:
+        check_fetched_page(FetchedPage(url=U_HIST, html=html, observed_at=OBS_T1), marketplace="www.amazon.com")
+
+
+@pytest.mark.parametrize(
+    ("html", "limits"),
+    [
+        pytest.param(PLAIN_PAGE, {}, id="plain"),
+        pytest.param("", {}, id="empty"),
+        pytest.param(PLAIN_PAGE, {"max_html_bytes": 50}, id="oversized"),
+        pytest.param(PLAIN_PAGE, {"max_total_bytes": 50}, id="over-total"),
+    ],
+)
+def test_i34_unrecognized_redirect_starts_the_cooldown(tmp_path: Path, html: str, limits: dict[str, int]) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    exc = _fetch_error(cd_path, FetchedPage(url=U_UNKNOWN, html=html, observed_at=OBS_T1), **limits)
+    _assert_cooldown(cd_path, exc, "unrecognized_redirect")
+    assert "does not recognize, which may be a human check" in exc.message
+
+
+def test_i34_unrecognized_redirect_survives_oversized_and_stalled_loads(tmp_path: Path) -> None:
+    oversized, stalled = tmp_path / "oversized.json", tmp_path / "stalled.json"
+    exc = _cdp_fetch_error(oversized, U_UNKNOWN, PLAIN_PAGE, max_html_bytes=50)
+    _assert_cooldown(oversized, exc, "unrecognized_redirect")
+    exc = _cdp_fetch_error(stalled, U_UNKNOWN, PLAIN_PAGE, stalled=True)
+    _assert_cooldown(stalled, exc, "unrecognized_redirect")
+
+
+def test_i34_unrecognized_redirect_honors_a_longer_retry_after(tmp_path: Path) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    _fetch_error(cd_path, FetchedPage(url=U_UNKNOWN, html=PLAIN_PAGE, observed_at=OBS_T1, retry_after="172800"))
+    assert json.loads(cd_path.read_text(encoding="utf-8"))["expires_at"] == EXPIRY_48H
+
+
+@pytest.mark.parametrize(
+    ("url", "html", "code"),
+    [
+        ("https://www.amazon.com/ap/signin", SIGN_IN_PAGE, "auth_required"),
+        ("https://www.amazon.com/ap/mfa", "<p>Two-Step Verification</p>", "auth_required"),
+        ("https://www.amazon.com/gp/some-sign-in", SIGN_IN_PAGE, "auth_required"),
+        (U_DET, _history_html(), "unexpected_redirect"),
+        ("https://www.amazon.com/gp/css/summary/print.html?orderID=x", "<p>Invoice</p>", "unexpected_redirect"),
+        ("https://www.amazon.com/cpe/yourpayments/transactions", "<p>Hi</p>", "unexpected_redirect"),
+        ("https://www.amazon.co.uk/some/page", PLAIN_PAGE, "off_marketplace_redirect"),
+        ("https://evil.example/checkpoint/validate", CHECKPOINT_PAGE, "off_marketplace_redirect"),
+        ("http://www.amazon.com/some/page", PLAIN_PAGE, "off_marketplace_redirect"),
+        (U_HIST, "", "empty_page"),
+    ],
+)
+def test_i34_ordinary_redirects_start_no_cooldown(tmp_path: Path, url: str, html: str, code: str) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    assert _fetch_error(cd_path, FetchedPage(url=url, html=html, observed_at=OBS_T1)).code == code
+    # The same redirects stay cooldown-free when a size limit ends the load first.
+    if html:
+        page = FetchedPage(url=url, html=html, observed_at=OBS_T1)
+        assert _fetch_error(cd_path, page, max_total_bytes=1).code == "total_size_exceeded"
+    assert not cd_path.exists()
+
+
+@pytest.mark.parametrize("reason", ["http_429", "http_503", "captcha_detected", "unrecognized_redirect"])
+def test_i34_cooldown_file_with_any_reason_blocks_until_it_expires(tmp_path: Path, reason: str) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    cd_path.write_text(json.dumps({"expires_at": "2026-03-16T12:00:00Z", "reason": reason}), encoding="utf-8")
+    with pytest.raises(BrowserFetchError) as exc_info:
+        check_cooldown(cd_path, wall_clock=lambda: WALL_T0)
+    assert exc_info.value.code == "cooldown_active"
+    assert f"(reason: {reason})" in exc_info.value.message
+    check_cooldown(cd_path, wall_clock=lambda: WALL_T0 + _dt.timedelta(days=2))
+    assert not cd_path.exists()
