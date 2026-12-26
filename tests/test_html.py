@@ -405,9 +405,9 @@ def test_2026_subscription_saving_label_reconciles_to_grand_total() -> None:
     assert order.extensions["amazon"]["subscribe_and_save"] is True
 
 
-def _summary_page(rows: list[tuple[str, str]], *, invoice: bool = False) -> PageDocument:
+def _summary_page(rows: list[tuple[str, str]], *, invoice: bool = False, colon: str = ":") -> PageDocument:
     body = "".join(
-        f'<div class="summary-row"><span class="summary-label">{label}:</span>'
+        f'<div class="summary-row"><span class="summary-label">{label}{colon}</span>'
         f'<span class="summary-value">{amount}</span></div>'
         for label, amount in rows
     )
@@ -585,6 +585,156 @@ def test_aggregate_savings_row_is_not_double_counted() -> None:
     )[0]
     assert isinstance(order.data, OrderData)
     assert [(a.type, a.amount.amount) for a in order.data.adjustments or ()] == [("coupon", Decimal("-2.00"))]
+
+
+_FEE_EXAMPLE = [
+    ("Item(s) Subtotal:", "$20.00"),
+    ("Shipping &amp; Handling:", "$0.00"),
+    ("Subscribe &amp; Save:", "-$1.00"),
+    ("XX Bottle Deposit Fee", "$0.50"),
+    ("Sweetened Beverage Surcharge (Local)", "$0.75"),
+    ("Total before tax:", "$20.25"),
+    ("Estimated tax to be collected:", "$1.50"),
+    ("Grand Total:", "$21.75"),
+]
+
+
+def _summary_order(rows: list[tuple[str, str]], *, invoice: bool = False, colon: str = ":") -> OrderData:
+    records = parse_pages([_summary_page(rows, invoice=invoice, colon=colon)])
+    _assert_contract_valid(records)
+    assert isinstance(records[0].data, OrderData)
+    return records[0].data
+
+
+def _summary_states(order: OrderData) -> tuple[str, str]:
+    assert order.coverage.adjustments is not None and order.coverage.totals is not None
+    return order.coverage.adjustments.state, order.coverage.totals.state
+
+
+@pytest.mark.parametrize("invoice", [False, True])
+def test_bottle_deposit_and_beverage_surcharge_are_fees(invoice: bool) -> None:
+    order = _summary_order(_FEE_EXAMPLE, invoice=invoice, colon="")
+    assert _amounts(order) == [
+        ("shipping", Decimal("0.00")),
+        ("subscribe_and_save_discount", Decimal("-1.00")),
+        ("fee", Decimal("0.50")),
+        ("fee", Decimal("0.75")),
+        ("tax", Decimal("1.50")),
+    ]
+    assert _summary_states(order) == ("complete", "complete")
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "XX Bottle Deposit Fee",
+        "Bottle Deposit Fee",
+        "Bottle Deposit",
+        "bottle deposit fee (local)",
+        "XX BOTTLE DEPOSIT",
+        "Sweetened Beverage Surcharge",
+        "XX Sweetened Beverage Surcharge (Local)",
+        "BEVERAGE SURCHARGE",
+    ],
+)
+@pytest.mark.parametrize("colon", ["", ":", " :"])
+def test_fee_label_variants_count_toward_the_total(label: str, colon: str) -> None:
+    order = _summary_order([_SUB, (label, "$0.50"), ("Tax", "$0.25"), ("Grand Total", "$10.75")], colon=colon)
+    assert _amounts(order) == [("fee", Decimal("0.50")), ("tax", Decimal("0.25"))]
+    assert _summary_states(order) == ("complete", "complete")
+
+
+def test_fee_is_part_of_the_basis_check() -> None:
+    order = _summary_order([_SUB, ("Bottle Deposit Fee", "$0.50"), ("Grand Total", "$10.50")])
+    assert [t.basis for t in order.totals or () if t.label == "Grand Total"] == ["before_tenders"]
+
+
+def test_fee_that_does_not_add_up_stays_partial() -> None:
+    order = _summary_order([_SUB, ("Bottle Deposit Fee", "$0.50"), ("Grand Total", "$11.00")])
+    assert _amounts(order) == [("fee", Decimal("0.50"))]
+    assert _summary_states(order) == ("partial", "partial")
+
+
+@pytest.mark.parametrize("amount", ["-$0.50", "$0.00"])
+@pytest.mark.parametrize("label", ["Bottle Deposit Fee", "Mystery Charge"])
+def test_fee_and_unfamiliar_rows_without_a_positive_amount_stay_unreported(label: str, amount: str) -> None:
+    order = _summary_order([_SUB, (label, amount), ("Grand Total", "$10.00")])
+    assert _amounts(order) == []
+    assert _summary_states(order) == ("partial", "partial")
+
+
+@pytest.mark.parametrize(
+    "label", ["Mystery Charge", "Gift Wrap", "Bottle Deposit Fee and Handling", "Pickup point service"]
+)
+@pytest.mark.parametrize("grand_total", ["$12.00", "$13.00"])
+def test_unfamiliar_charge_is_other_and_stays_partial(label: str, grand_total: str) -> None:
+    order = _summary_order([_SUB, (label, "$2.00"), ("Grand Total", grand_total)])
+    assert _amounts(order) == [("other", Decimal("2.00"))]
+    assert _summary_states(order) == ("partial", "partial")
+    assert [t.basis for t in order.totals or () if t.label == "Grand Total"] == ["unknown"]
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Total Charges",
+        "Totals",
+        "Sub-total of fees",
+        "Refund Amount",
+        "Refunds",
+        "Available balance",
+        "Payment",
+        "Payments received",
+        "Amount paid",
+        "Store Card",
+        "Gift Cards",
+        "Giftcard",
+        "Visa ending in 1234",
+        "Mastercard",
+        "Points",
+        "Your Savings",
+        "Prime Savings",
+        "You saved",
+        "Special Offers",
+        "Deal of the day",
+        "Rebate",
+        "Markdown",
+        "Promotional credit",
+        "10% off",
+    ],
+)
+def test_positive_totals_tenders_and_savings_are_never_charges(label: str) -> None:
+    order = _summary_order([_SUB, (label, "$5.00"), ("Grand Total", "$15.00")])
+    assert not {"other", "fee"} & {t for t, _ in _amounts(order)}
+
+
+def test_row_marked_as_a_total_is_never_a_charge() -> None:
+    page = _summary_page([_SUB, ("Mystery", "$5.00"), ("Grand Total", "$15.00")])
+    marked = page.html.replace(
+        '<div class="summary-row"><span class="summary-label">Mystery',
+        '<div class="summary-row" data-total-basis="before_tenders"><span class="summary-label">Mystery',
+    )
+    assert marked != page.html
+    order = parse_pages([PageDocument(html=marked, observed_at=OBS_T1)])[0]
+    assert isinstance(order.data, OrderData)
+    assert _amounts(order.data) == []
+
+
+@pytest.mark.parametrize(
+    "unfamiliar",
+    [
+        [("Fees and deposits", "$0.50")],
+        # These cancel out, so the numbers add up with or without them.
+        [("Mystery Charge", "$1.00"), ("Prime Savings", "-$1.00")],
+        [("Import Charge", "€3.00")],
+    ],
+)
+def test_unfamiliar_charges_are_dropped_when_recognized_rows_explain_the_total(
+    unfamiliar: list[tuple[str, str]],
+) -> None:
+    order = _summary_order([_SUB, ("Bottle Deposit Fee", "$0.50"), *unfamiliar, ("Grand Total", "$10.50")])
+    assert _amounts(order) == [("fee", Decimal("0.50"))]
+    assert _summary_states(order) == ("partial", "partial")
 
 
 def test_replacement_status_link_never_fabricates_refund_vs_issued_refund() -> None:

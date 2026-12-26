@@ -1017,6 +1017,57 @@ def test_cli_warns_on_unrecognized_summary_deduction_without_leaking_label(tmp_p
         ]
 
 
+def _fee_page(path: Path, rows: list[tuple[str, str]]) -> Path:
+    body = "".join(
+        f'<div class="summary-row"><span class="summary-label">{label}</span>'
+        f'<span class="summary-value">{amount}</span></div>'
+        for label, amount in rows
+    )
+    path.write_text(
+        f"""<html><body><main id="orderDetails" class="order-details"><h1>Order Details</h1>
+        <span class="order-id">111-0000065-0000065</span><span class="order-date">Ordered on January 5, 2026</span>
+        <div id="od-subtotals" class="order-summary">{body}</div>
+        <div class="order-item"><a class="item-title" href="/dp/B000WRN001">Item</a><span class="unit-price">$20.00</span></div>
+        </main></body></html>""",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_cli_reports_fees_without_a_warning_or_their_labels(tmp_path: Path) -> None:
+    page = _fee_page(
+        tmp_path / "order.html",
+        [
+            ("Item(s) Subtotal:", "$20.00"),
+            ("XX Bottle Deposit Fee", "$0.50"),
+            ("Sweetened Beverage Surcharge (Local)", "$0.75"),
+            ("Grand Total:", "$21.25"),
+        ],
+    )
+    proc = _run_cli("list", "--from", str(page))
+    assert (proc.returncode, proc.stderr) == (0, b"")
+    assert _parse_jsonl_bytes(proc.stdout)[0]["data"]["adjustments"] == [
+        {"type": "fee", "amount": {"amount": "0.50", "currency": "USD"}},
+        {"type": "fee", "amount": {"amount": "0.75", "currency": "USD"}},
+    ]
+    stdout = proc.stdout.decode("utf-8").lower()
+    assert not any(word in stdout for word in ("bottle", "deposit", "beverage", "surcharge"))
+
+
+def test_cli_warns_on_unfamiliar_charge_without_leaking_label(tmp_path: Path) -> None:
+    page = _fee_page(
+        tmp_path / "order.html",
+        [("Item(s) Subtotal:", "$20.00"), ("CANARY_LABEL charge", "$2.00"), ("Grand Total:", "$22.00")],
+    )
+    proc = _run_cli("list", "--from", str(page))
+    assert proc.returncode == 0
+    assert proc.stderr.startswith(b"warning [partial_adjustments]: 1 order(s)")
+    assert b"CANARY_LABEL" not in proc.stderr + proc.stdout
+    assert _parse_jsonl_bytes(proc.stdout)[0]["data"]["adjustments"] == [
+        {"type": "other", "amount": {"amount": "2.00", "currency": "USD"}}
+    ]
+
+
 def test_cli_closed_stderr_does_not_fail_successful_warning_run(tmp_path: Path) -> None:
     page = tmp_path / "order.html"
     page.write_text(

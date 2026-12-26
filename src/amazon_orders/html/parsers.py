@@ -1856,6 +1856,27 @@ def _is_other_deduction_label(label: str) -> bool:
     return _OTHER_DEDUCTION_RE.search(label) is not None and _NOT_A_DEDUCTION_RE.search(label) is None
 
 
+# Whole labels only, with an optional two-letter state code and "(Local)" suffix.
+_FEE_LABEL_RE = re.compile(
+    r"(?:[a-z]{2}\s+)?(?:bottle\s+deposits?(?:\s+fees?)?|(?:sweetened\s+)?beverage\s+surcharges?)"
+    r"(?:\s*\(local\))?[\s:]*",
+    re.IGNORECASE,
+)
+_NOT_A_CHARGE_RE = re.compile(
+    # Totals, refunds and payments
+    r"\b(?:(?:sub)?totals?|refund(?:s|ed)?|balances?|payments?|paid|\w*cards?|certificates?|points|ending)\b"
+    # Savings, which some pages show as a positive amount
+    r"|\b(?:sav(?:e|ed|ings?)|discount(?:s|ed)?|offers?|deals?|rebates?|markdowns?|credits?|rewards?|vouchers?"
+    r"|cash\s?back|off|free)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_other_charge_label(label: str) -> bool:
+    """Match any unfamiliar label except totals, refunds, tenders and savings, which are not charges."""
+    return _NOT_A_CHARGE_RE.search(label) is None and _parse_tender_hint(label) is None
+
+
 _FINAL_TOTAL_RE = re.compile(
     r"grand total|order total|^total$|amount due|balance due|remaining (?:balance|due|total)", re.IGNORECASE
 )
@@ -1955,6 +1976,7 @@ def _classify_summary_and_tenders(
     subtotal_currency: str | None = None
     explicit_gross_total: tuple[Decimal, str] | None = None
     adjustment_items: list[tuple[Decimal, str]] = []
+    has_other_charge = False
 
     for label, dec, cur, explicit_basis in summary_rows:
         low = label.lower()
@@ -2094,11 +2116,25 @@ def _classify_summary_and_tenders(
             )
         ) or low == "total"
 
+        if dec > 0 and _FEE_LABEL_RE.fullmatch(label) is not None:
+            adjustments.append(
+                _build(
+                    OrderAdjustment,
+                    {"type": "fee", "amount": {"amount": dec, "currency": cur}},
+                    source_label=source_label,
+                    view=view,
+                )
+            )
+            adjustment_items.append((dec, cur))
+            continue
+
         if not is_known_total_label or dec < 0:
-            # Coverage stays "partial" and the basis stays conservative, but an unfamiliar discount
-            # keeps its amount so consumers can still see it. The raw label is never emitted.
+            # Coverage stays "partial" and the basis stays conservative, but an unfamiliar discount or
+            # charge keeps its amount so consumers can still see it. The raw label is never emitted.
             unclassified_rows += 1
-            if dec < 0 and _is_other_deduction_label(label):
+            is_other_charge = dec > 0 and explicit_basis is None and _is_other_charge_label(label)
+            has_other_charge = has_other_charge or is_other_charge
+            if is_other_charge or (dec < 0 and _is_other_deduction_label(label)):
                 adjustments.append(
                     _build(
                         OrderAdjustment,
@@ -2233,9 +2269,10 @@ def _classify_summary_and_tenders(
     # Only a breakdown that adds up to the page's own final total may claim complete coverage. Otherwise a
     # page that omits a deduction could outrank another view that shows it.
     reconciles = breakdown_reconciles(adjustments, totals, planned_tenders)
-    if reconciles is False:
+    if reconciles is False or has_other_charge:
         # An aggregate such as "Your Savings" repeats deductions already listed: drop unfamiliar rows when
-        # the recognized ones already explain the final total.
+        # the recognized ones already explain the final total. An unfamiliar charge is always checked, since
+        # it can cancel out an unfamiliar discount or be in another currency.
         recognized = [a for a in adjustments if a.type != "other"]
         if len(recognized) < len(adjustments) and breakdown_reconciles(recognized, totals, planned_tenders):
             adjustments = recognized
