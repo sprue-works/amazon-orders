@@ -44,6 +44,7 @@ OBJECTION_ERROR_CODES: frozenset[str] = frozenset(
         "http_429",
         "http_503",
         "captcha_detected",
+        "unrecognized_redirect",
     }
 )
 

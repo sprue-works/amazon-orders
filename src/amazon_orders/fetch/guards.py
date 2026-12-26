@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import warnings
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, NavigableString, Tag, XMLParsedAsHTMLWarning
 
@@ -17,7 +17,7 @@ from amazon_orders.html.detectors import (
 
 from .errors import AmazonObjectionError, BrowserFetchError
 from .transport import FetchedPage
-from .urls import KNOWN_MARKETPLACE_HOSTS, validate_marketplace
+from .urls import KNOWN_MARKETPLACE_HOSTS, is_recognized_page_url, validate_marketplace
 
 _WS_RE = re.compile(r"\s+")
 
@@ -26,6 +26,13 @@ _CAPTCHA_PATH_MARKERS: tuple[str, ...] = (
     "/ap/captcha",
     "/captcha",
 )
+
+# Matched against a decoded, lowercased path. Amazon can put a language prefix (`/-/en/`) before it.
+_CHECKPOINT_PATH_RE = re.compile(r"\A(?:/-/[^/]+)?/+checkpoint(?:/|\Z)")
+
+# The whole label of a "prove you're human" checkbox, so a longer product title never matches.
+_HUMAN_CHECKBOX_LABEL_RE = re.compile(r"\Ai(?: a|')m human[\s.!]*\Z")
+_CHECKBOX_SELECTOR = "input[type='checkbox' i], [role='checkbox']"
 
 _AUTH_PATH_PREFIXES: tuple[str, ...] = (
     "/ap/",
@@ -68,6 +75,8 @@ _CAPTCHA_ELEMENT_IDS: frozenset[str] = frozenset(
     {
         "captcha-container",
         "amzn-captcha-verify-button",
+        "tmms-challenge",
+        "checkpointform",
     }
 )
 
@@ -158,12 +167,23 @@ _STRUCTURAL_CAPTCHA_HTML_RE = re.compile(
     r"human\s+verification|verify\s+you\s+are\s+human|are\s+you\s+a\s+robot)[^<]{0,200}</title>"
     r"|<form\b[^>]{0,1000}\baction\s*=\s*[\"']?[^\"'\s>]{0,500}(?:validatecaptcha|/captcha)"
     r"|<input\b[^>]{0,1000}\b(?:id\s*=\s*[\"']?captchacharacters|name\s*=\s*[\"']?field-keywords-captcha)\b"
-    r"|\bid\s*=\s*[\"']?(?:captcha-container|amzn-captcha-verify-button)\b"
+    r"|\bid\s*=\s*[\"']?(?:captcha-container|amzn-captcha-verify-button|tmms-challenge|checkpointform)\b"
+    r"|<form\b[^>]{0,1000}\baction\s*=\s*[\"']?\s*(?:(?:https?:)?//[^/\"'\s>]{1,200})?(?:/-/[^/\"'\s>]{1,20})?"
+    r"/checkpoint/"
+    # A checkbox, or a label, whose own text is "I am human" with no link (a product title) between.
+    r"|<input\b(?=[^>]{0,1000}\btype\s*=\s*[\"']?checkbox\b)[^>]{0,1000}"
+    r"\baria-label\s*=\s*[\"']?\s*i(?:\s+a|['\u2019])m\s+human[\s.!]*[\"'>]"
+    r"|<(?:label\b|input\b(?=[^>]{0,1000}\btype\s*=\s*[\"']?checkbox\b))[^>]{0,1000}>"
+    r"(?:\s{0,100}<(?!/?a\b)[^>]{0,500}>){0,8}\s{0,100}i(?:\s+a|['\u2019])m\s+human[\s.!]*<"
     r")"
 )
 
 _CAPTCHA_MESSAGE = (
     "Amazon presented a CAPTCHA or human-verification challenge; stopped immediately with no retry."
+)
+_UNRECOGNIZED_REDIRECT_MESSAGE = (
+    "Amazon sent a page that this tool does not recognize, which may be a human check; "
+    "stopped immediately with no retry."
 )
 _HTTP_OBJECTIONS: dict[int, tuple[str, str]] = {
     429: (
@@ -186,7 +206,7 @@ def http_objection(http_status: int | None, retry_after: str | None) -> AmazonOb
 
 
 def url_objection(url: str | None, retry_after: str | None = None) -> AmazonObjectionError | None:
-    """Return `captcha_detected` if `url` is an explicit Amazon CAPTCHA path, else `None`."""
+    """Return `captcha_detected` if `url` is an explicit Amazon CAPTCHA or checkpoint path, else `None`."""
     if not isinstance(url, str) or not url:
         return None
     try:
@@ -197,19 +217,23 @@ def url_objection(url: str | None, retry_after: str | None = None) -> AmazonObje
     if not _is_amazon_host(host):
         return None
     decoded_path = unquote(parts.path or "").lower()
-    if any(marker in decoded_path for marker in _CAPTCHA_PATH_MARKERS):
+    if any(marker in decoded_path for marker in _CAPTCHA_PATH_MARKERS) or (
+        _CHECKPOINT_PATH_RE.match(decoded_path) is not None
+    ):
         return AmazonObjectionError("captcha_detected", _CAPTCHA_MESSAGE, retry_after=retry_after)
     return None
 
 
 def make_objection(code: str, retry_after: str | None = None) -> AmazonObjectionError:
-    """Construct an `AmazonObjectionError` from a closed objection code (`http_429`/`http_503`/`captcha_detected`)."""
+    """Construct an `AmazonObjectionError` from one of the closed `OBJECTION_ERROR_CODES`."""
     if code == "http_429":
         return AmazonObjectionError("http_429", _HTTP_OBJECTIONS[429][1], retry_after=retry_after)
     if code == "http_503":
         return AmazonObjectionError("http_503", _HTTP_OBJECTIONS[503][1], retry_after=retry_after)
     if code == "captcha_detected":
         return AmazonObjectionError("captcha_detected", _CAPTCHA_MESSAGE, retry_after=retry_after)
+    if code == "unrecognized_redirect":
+        return AmazonObjectionError(code, _UNRECOGNIZED_REDIRECT_MESSAGE, retry_after=retry_after)
     raise BrowserFetchError("invalid_config", "Unknown Amazon objection code.") from None
 
 
@@ -324,6 +348,48 @@ def _has_challenge_heading(root: Tag, excluded: set[int]) -> bool:
     return False
 
 
+def _checkbox_labels(soup: BeautifulSoup, box: Tag, excluded: set[int]) -> list[str]:
+    """Return the normalized texts that can label `box`, leaving out product titles."""
+    labels: list[Tag | None] = [box, box.find_parent("label")]
+    box_id = box.get("id")
+    if box_id:
+        labels.extend(label for label in soup.find_all("label") if label.get("for") == box_id)
+    ref_ids = str(box.get("aria-labelledby", "")).split()
+    if ref_ids:
+        labels.extend(soup.find_all(id=ref_ids))
+    if box.parent is not None and len(box.parent.select(_CHECKBOX_SELECTOR)) == 1:
+        labels.append(box.parent)
+    texts = [_text_without(label, excluded) for label in labels if label is not None]
+    return [_norm(str(box.get("aria-label", ""))), *texts]
+
+
+def _has_human_checkbox(
+    soup: BeautifulSoup,
+    *,
+    item_content: set[int],
+    order_containers: set[int],
+    skip_outer: bool,
+) -> bool:
+    """Look for an "I am human" checkbox that does not select an order item.
+
+    Inside an order container (or anywhere, with `skip_outer`), it must be in a form or dialog.
+    """
+    interactive = {id(tag) for tag in soup.select(_INTERACTIVE_CHALLENGE_SELECTOR)}
+    for box in soup.select(_CHECKBOX_SELECTOR):
+        ancestors = [id(anc) for anc in box.parents]
+        if any(anc in item_content for anc in ancestors):
+            continue
+        nearest = next((anc for anc in ancestors if anc in interactive or anc in order_containers), None)
+        if nearest not in interactive and (nearest is not None or skip_outer):
+            continue
+        if any(
+            _HUMAN_CHECKBOX_LABEL_RE.match(text.replace("\u2019", "'")) is not None
+            for text in _checkbox_labels(soup, box, item_content)
+        ):
+            return True
+    return False
+
+
 def _has_human_check_prompt(soup: BeautifulSoup) -> bool:
     """Look for challenge wording outside order content, where a product title could contain it."""
     product_text = {id(tag) for tag in soup.select(_PRODUCT_TEXT_SELECTOR)}
@@ -344,6 +410,13 @@ def _has_human_check_prompt(soup: BeautifulSoup) -> bool:
             soup, outer_excluded
         ):
             return True
+    if _has_human_checkbox(
+        soup,
+        item_content=product_text | item_rows | order_cards,
+        order_containers=order_content,
+        skip_outer=skip_outer_free_text,
+    ):
+        return True
 
     # A challenge dialog or verification form can be rendered inside an order container
     # (or on a title-recognized order page). Exclude product titles, item rows, and nested
@@ -366,12 +439,20 @@ def _has_human_check_prompt(soup: BeautifulSoup) -> bool:
     return False
 
 
+def _is_checkpoint_action(action: str) -> bool:
+    try:
+        path = urlsplit(urljoin("https://www.amazon.com/", action)).path
+    except ValueError:
+        return False
+    return _CHECKPOINT_PATH_RE.match(unquote(path).lower()) is not None
+
+
 def _is_human_check_dom(soup: BeautifulSoup, title_text: str) -> bool:
     if any(phrase in title_text for phrase in _CAPTCHA_TITLE_PHRASES):
         return True
     for form in soup.find_all("form"):
         action = str(form.get("action", "")).strip().lower()
-        if "validatecaptcha" in action or "/captcha" in action:
+        if "validatecaptcha" in action or "/captcha" in action or _is_checkpoint_action(action):
             return True
     for inp in soup.find_all("input"):
         inp_id = str(inp.get("id", "")).strip().lower()
@@ -544,6 +625,22 @@ def _check_auth_dom(soup: BeautifulSoup, title_text: str) -> None:
             ) from None
 
 
+def check_unrecognized_redirect(page: FetchedPage, *, marketplace: str, max_html_chars: int) -> None:
+    """Raise `unrecognized_redirect` for a marketplace page that is not an order, invoice, or transactions page.
+
+    Off-marketplace, sign-in, and MFA pages return quietly, because they have their own errors. Call it
+    after the human-verification check, which outranks it.
+    """
+    if is_recognized_page_url(page.url, marketplace=marketplace):
+        return
+    try:
+        _check_final_url(page.url, expected_marketplace=marketplace)
+        _check_auth_dom(*_parse_visible_soup(page.html[:max_html_chars]))
+    except BrowserFetchError:
+        return
+    raise make_objection("unrecognized_redirect", page.retry_after)
+
+
 def check_fetched_page(page: FetchedPage, *, marketplace: str) -> None:
     """Inspect a fetched page's HTTP status, DOM, and final URL, failing closed on gates.
 
@@ -569,6 +666,7 @@ __all__ = [
     "check_human_verification",
     "check_human_verification_bounded",
     "check_objection",
+    "check_unrecognized_redirect",
     "http_objection",
     "make_objection",
     "url_objection",

@@ -390,6 +390,15 @@ def validate_amazon_url(
     return urlunsplit(("https", expected_host, path, parts.query, ""))
 
 
+def is_recognized_page_url(url: str, *, marketplace: str) -> bool:
+    """Return True iff `url` is any order, invoice, or transactions page on `marketplace`."""
+    try:
+        validate_amazon_url(url, marketplace=marketplace, allowed_kinds=tuple(_ALLOWLISTED_PATHS))
+    except BrowserFetchError:
+        return False
+    return True
+
+
 def resolve_allowlisted_link(
     href: str,
     *,
@@ -481,6 +490,7 @@ __all__ = [
     "build_transactions_url",
     "extract_query_order_ids",
     "is_loopback_ip",
+    "is_recognized_page_url",
     "resolve_allowlisted_link",
     "validate_amazon_order_id",
     "validate_amazon_url",
