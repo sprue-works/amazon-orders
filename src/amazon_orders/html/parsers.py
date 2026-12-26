@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 import datetime as _dt
 from decimal import Decimal, InvalidOperation, localcontext
 import re
@@ -86,6 +87,7 @@ _WIDGET_ALLOWED_HREF_PREFIXES: tuple[str, ...] = (
     "/gp/your-account/order-details",
     "/your-orders/order-details",
     "/uff/your-account/order-details",
+    "/gp/css/order-details",
     "/gp/css/summary/print.html",
     "/gp/digital/your-account/order-summary.html",
     "/spr/returns",
@@ -198,6 +200,7 @@ _ORDER_DETAIL_HREF_PATHS: frozenset[str] = frozenset(
         "/gp/your-account/order-details",
         "/your-orders/order-details",
         "/uff/your-account/order-details",
+        "/gp/css/order-details",
         "/gp/css/summary/print.html",
         "/gp/digital/your-account/order-summary.html",
     }
@@ -328,6 +331,11 @@ _PLACED_DATE_LABEL_RE = re.compile(
     r"(?:order\s+placed|ordered\s+on|placed\s+on|order\s+date)\s*:?\s*",
     re.IGNORECASE,
 )
+
+# Subscription orders show this instead. Only a date right after the label counts.
+_SUBSCRIPTION_DATE_LABEL_RE = re.compile(r"\Asubscription\s+charged\s+on\s*:?\s*", re.IGNORECASE)
+_OTHER_CHARGE_BEFORE_LABEL_RE = re.compile(r"\b(?:next|upcoming|future|previous|last)\s*:?\Z", re.IGNORECASE)
+_LEADING_DATE_RE = re.compile(_EXACT_DATE_ONLY_RE.pattern.removesuffix(r"\Z") + r"(?!\d)", _EXACT_DATE_ONLY_RE.flags)
 
 # Quantity & cancelled quantity (explicit quantity markers only)
 _QTY_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -1164,6 +1172,10 @@ def _extract_order_id_from_page(soup: BeautifulSoup | Tag, *, source_label: str 
 
 
 def _extract_placed_date(container: Tag, *, prefer_dmy: bool = False) -> _dt.date | None:
+    charged = _extract_subscription_date(container, prefer_dmy=prefer_dmy)
+    if charged is not None:
+        return charged
+
     el = container.select_one(
         ".order-date, .placed-date, [data-component='order-date'], [data-testid='order-date']"
     )
@@ -1200,6 +1212,32 @@ def _extract_placed_date(container: Tag, *, prefer_dmy: bool = False) -> _dt.dat
                 dt = _parse_date(sib_txt, prefer_dmy=prefer_dmy)
                 if dt is not None:
                     return dt
+    return None
+
+
+def _extract_subscription_date(container: Tag, *, prefer_dmy: bool) -> _dt.date | None:
+    for tag in container.find_all(["span", "div", "p", "td", "th", "dt", "dd", "li"]):
+        if tag.find(_BLOCK_TAGS) is not None:
+            continue
+        txt = _norm_space(tag.get_text(" ", strip=True))
+        label = _SUBSCRIPTION_DATE_LABEL_RE.match(txt)
+        if label is None or _OTHER_CHARGE_BEFORE_LABEL_RE.search(_preceding_sibling_text(tag)) is not None:
+            continue
+        value = txt[label.end() :]
+        if not value:
+            nxt = _find_label_value_sibling(
+                tag,
+                label_text=txt,
+                value_tags=("td", "dd", "span", "div", "li", "p"),
+                stop_at=container,
+            )
+            if nxt is None or nxt.find(_BLOCK_TAGS) is not None:
+                continue
+            value = _norm_space(nxt.get_text(" ", strip=True))
+        date = _LEADING_DATE_RE.match(value)
+        dt = _parse_date(date.group(), prefer_dmy=prefer_dmy) if date is not None else None
+        if dt is not None:
+            return dt
     return None
 
 
@@ -1880,8 +1918,9 @@ def _is_other_charge_label(label: str) -> bool:
     return _NOT_A_CHARGE_RE.search(label) is None and _parse_tender_hint(label) is None
 
 
+_PLAIN_TOTAL_LABELS: frozenset[str] = frozenset({"total", "total for this order"})
 _FINAL_TOTAL_RE = re.compile(
-    r"grand total|order total|^total$|amount due|balance due|remaining (?:balance|due|total)", re.IGNORECASE
+    r"grand total|order total|^total$|^total for this order$|amount due|balance due|remaining (?:balance|due|total)", re.IGNORECASE
 )
 
 
@@ -2117,7 +2156,7 @@ def _classify_summary_and_tenders(
                 "grand total",
                 "order total",
             )
-        ) or low == "total"
+        ) or low in _PLAIN_TOTAL_LABELS
 
         if dec > 0 and explicit_basis is None and _FEE_LABEL_RE.fullmatch(label) is not None:
             adjustments.append(
@@ -2241,7 +2280,7 @@ def _classify_summary_and_tenders(
                 for tok in ("subtotal", "total before tax", "gross total", "total before gift", "total before rewards")
             ):
                 basis = "before_tenders"
-            elif any(tok in low for tok in ("grand total", "order total")) or low == "total":
+            elif any(tok in low for tok in ("grand total", "order total")) or low in _PLAIN_TOTAL_LABELS:
                 if unclassified_rows > 0 or other_cur_deductions or is_subscribe_and_save:
                     basis = "unknown"
                 elif same_cur_deduction_ids:
@@ -4157,11 +4196,15 @@ def parse_page(page: PageDocument) -> ParsedPage:
             source_label=page.source_label,
         )
     if view == "order_history":
-        return _parse_order_history(
+        parsed = _parse_order_history(
             soup,
             observed_at=page.observed_at,
             source_label=page.source_label,
         )
+        if page.skipped_order_ids:
+            kept = tuple(o for o in parsed.orders if o.order_id not in page.skipped_order_ids)
+            parsed = replace(parsed, orders=kept)
+        return parsed
     if view == "grocery_order_details":
         return _parse_grocery_order_details(
             soup,

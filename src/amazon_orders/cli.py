@@ -164,25 +164,28 @@ def _warn_partial_adjustments(records: Sequence[SnapshotRecord]) -> None:
         adjustments = getattr(coverage, "adjustments", None)
         if adjustments is not None and adjustments.state == "partial":
             count += 1
-    if not count:
-        return
-    try:
-        sys.stderr.write(
-            f"warning [partial_adjustments]: {count} order(s) have order-summary amounts that were not "
-            "fully recognized; see coverage.adjustments.\n"
+    if count:
+        _write_stderr_warning(
+            "partial_adjustments",
+            f"{count} order(s) have order-summary amounts that were not fully recognized; see coverage.adjustments.",
         )
-        sys.stderr.flush()
-    except OSError:
-        # The records were already written, so an unreadable stderr must not fail the command.
-        _redirect_to_devnull(sys.stderr)
+
+
+def _write_stderr_warning(code: str, message: str) -> None:
+    """Write one warning line. An unwritable stderr must not fail a command that is otherwise fine."""
+    _write_stderr_line(f"warning [{code}]: {message}\n")
 
 
 def _write_stderr_progress(loaded: int, limit: int) -> None:
     """Emit page-count-only progress on stderr during paced browser runs."""
+    _write_stderr_line(f"fetched page {loaded}/{limit}\n")
+
+
+def _write_stderr_line(line: str) -> None:
     if sys.stderr is None:  # started with stderr closed (`2>&-`)
         return
     try:
-        sys.stderr.write(f"fetched page {loaded}/{limit}\n")
+        sys.stderr.write(line)
         sys.stderr.flush()
     except ValueError:  # stream object already closed
         return
@@ -364,6 +367,7 @@ def _resolve_browser_source(
         max_pages=effective_max_pages,
         page_delay_seconds=effective_delay,
         progress_callback=_write_stderr_progress,
+        warning_callback=_write_stderr_warning,
     )
 
 
@@ -691,7 +695,9 @@ def list_command(
             max_pages=max_pages,
             delay=delay,
         )
-        records = list_snapshots(fetcher, since=since_date, before=before_date)
+        records = list_snapshots(
+            fetcher, since=since_date, before=before_date, warning_callback=_write_stderr_warning
+        )
     except (QueryError, PageSourceError, HtmlParseError) as exc:
         _handle_query_exception(exc)
         return  # pragma: no cover - unreachable

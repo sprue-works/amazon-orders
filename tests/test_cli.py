@@ -561,7 +561,8 @@ def test_cli_list_date_range_boundaries_post_window_payments_and_null_placed_exc
         str(capture_dir),
     )
     assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
-    assert proc.stderr == b""
+    assert proc.stderr.startswith(b"warning [undated_orders]: 1 order(s)")
+    assert proc.stderr.count(b"\n") == 1
     recs = _parse_jsonl_bytes(proc.stdout)
     assert [r["id"] for r in recs if r["kind"] == "order"] == [
         "111-0000004-0000004",
@@ -620,7 +621,7 @@ def test_cli_list_date_range_boundaries_post_window_payments_and_null_placed_exc
     proc_empty = _run_cli("list", "--since", "2030-01-01", "--html-dir", str(capture_dir))
     assert proc_empty.returncode == 0
     assert proc_empty.stdout == b""
-    assert proc_empty.stderr == b""
+    assert proc_empty.stderr.startswith(b"warning [undated_orders]: 1 order(s)")
     val_empty = subprocess.run(
         _validate_cmd() + ["--stream", "-", "--expect-source", "amazon"],
         input=proc_empty.stdout,
