@@ -1565,3 +1565,17 @@ def test_keep_only_round3_merged_text_reservation_and_last4_exhaustion(tmp_path:
     ctx.reserve_raw_identifiers(" ".join(f"{n:04d}" for n in range(1, 10000)))
     with pytest.raises(SanitizationError, match="distinct synthetic card last-4"):
         ctx.map_last4("1111")
+
+
+@pytest.mark.parametrize("text", ["Jan 09, 2026", "January 09, 2026", "Jan 09", "Date: Jan 09, 2026", "Charged"])
+def test_leading_zero_dates_and_charged_status_are_kept(text: str) -> None:
+    doc = sanitize_html(f"<html><body><p>{text}</p></body></html>")
+    assert BeautifulSoup(doc.html, "html.parser").p.get_text() == text
+
+
+@pytest.mark.parametrize(
+    "text", ["Jan 00, 2026", "Jan 009, 2026", "Feb 030, 2026", "Jan 09, 2026 Morgan", "Charged to Morgan"]
+)
+def test_near_miss_dates_and_charged_prose_are_still_redacted(text: str) -> None:
+    doc = sanitize_html(f"<html><body><p>{text}</p></body></html>")
+    assert BeautifulSoup(doc.html, "html.parser").p.get_text() == TEXT_PLACEHOLDER
