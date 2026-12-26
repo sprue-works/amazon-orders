@@ -4044,6 +4044,7 @@ def test_i34_stop_writes_cooldown_and_next_run_never_connects(
         (U_HIST, '<form action=" HTTPS://www.amazon.com/Checkpoint/validate?x=1"></form>'),
         (U_HIST, '<form action="/%63heckpoint/validate"></form>'),
         (U_HIST, '<form action="/-/en/checkpoint/validate"></form>'),
+        ("https://www.amazon.com/ap/signin", '<base href="/checkpoint/"><form action="validate"></form>'),
         (U_HIST, '<div id="tmms-challenge"></div>'),
         (U_HIST, '<form id="checkpointForm"></form>'),
         (U_HIST, '<input type="checkbox" id="c"><label for="c">I am <b>human</b></label>'),
@@ -4212,6 +4213,23 @@ def test_i34_unrecognized_address_outranks_later_load_failures(
         assert not cd_path.exists()
 
 
+def test_i34_blank_reading_does_not_hide_an_unrecognized_address(tmp_path: Path) -> None:
+    cd_path = tmp_path / "cooldown.json"
+    with FakeLoopbackCdpServer(
+        {U_HIST: (U_UNKNOWN, PLAIN_PAGE)},
+        page_responses={U_HIST: (200, {})},
+        response_order="before_reply",
+        no_load_event_urls={U_HIST},
+        stale_about_blank_urls={U_HIST},
+    ) as server:
+        with _fast_fetcher(
+            cdp_url=server.cdp_url, cooldown_path=cd_path, navigation_timeout_seconds=0.25
+        ) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_list_pages()
+    _assert_cooldown(cd_path, exc_info.value, "unrecognized_redirect")
+
+
 def test_i34_human_check_outranks_unrecognized_address_when_cleanup_fails(tmp_path: Path) -> None:
     cd_path = tmp_path / "cooldown.json"
     with FakeLoopbackCdpServer({U_HIST: (U_UNKNOWN, CHECKPOINT_PAGE)}, close_target_returns_false=True) as server:
@@ -4223,7 +4241,9 @@ def test_i34_human_check_outranks_unrecognized_address_when_cleanup_fails(tmp_pa
 
 @pytest.mark.parametrize("action", ["/challenge/validate", "/account/verify"])
 def test_i34_verification_words_alone_are_sign_in_only_at_a_recognized_address(tmp_path: Path, action: str) -> None:
-    html = f'<h1>One more step</h1><form action="{action}"><button>Continue</button></form>'
+    # The usual header offers sign-in on every page, so it says nothing about this one.
+    header = '<header><a href="/ap/signin">Hello, sign in</a></header>'
+    html = f'{header}<h1>One more step</h1><form action="{action}"><input name="answer"><button>Continue</button></form>'
     unknown, known = tmp_path / "unknown.json", tmp_path / "known.json"
     exc = _fetch_error(unknown, FetchedPage(url=U_UNKNOWN, html=html, observed_at=OBS_T1))
     _assert_cooldown(unknown, exc, "unrecognized_redirect")
@@ -4240,6 +4260,10 @@ def test_i34_verification_words_alone_are_sign_in_only_at_a_recognized_address(t
         '<form action="/verify"><input autocomplete="one-time-code"></form>',
         '<form action="/verify">Enter the verification code <input name="code"></form>',
         "<title>Amazon Sign-In</title><p>Hello</p>",
+        '<form action="/challenge"><h1>Sign in</h1><input name="user"><button>Continue</button></form>',
+        '<form action="/challenge"><input type="email" autocomplete="username"><button>Continue</button></form>',
+        '<h1>Two-Step Verification</h1><form action="/verify"><label>Enter the code we sent to your phone'
+        '<input name="code" inputmode="numeric"></label><button>Continue</button></form>',
     ],
 )
 def test_i34_real_sign_in_at_an_unrecognized_address_starts_no_cooldown(tmp_path: Path, html: str) -> None:

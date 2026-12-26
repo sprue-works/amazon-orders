@@ -402,9 +402,11 @@ def _has_human_check_prompt(soup: BeautifulSoup) -> bool:
     return False
 
 
-def _is_checkpoint_action(action: str) -> bool:
+def _is_checkpoint_action(soup: BeautifulSoup, action: str) -> bool:
+    base = soup.find("base", href=True)
+    base_href = str(base["href"]).strip() if isinstance(base, Tag) else ""
     try:
-        path = urlsplit(urljoin("https://www.amazon.com/", action)).path
+        path = urlsplit(urljoin(urljoin("https://www.amazon.com/", base_href), action)).path
     except ValueError:
         return False
     return _CHECKPOINT_PATH_RE.match(unquote(path).lower()) is not None
@@ -415,7 +417,7 @@ def _is_human_check_dom(soup: BeautifulSoup, title_text: str) -> bool:
         return True
     for form in soup.find_all("form"):
         action = str(form.get("action", "")).strip().lower()
-        if "validatecaptcha" in action or "/captcha" in action or _is_checkpoint_action(action):
+        if "validatecaptcha" in action or "/captcha" in action or _is_checkpoint_action(soup, action):
             return True
     for inp in soup.find_all("input"):
         inp_id = str(inp.get("id", "")).strip().lower()
@@ -524,12 +526,23 @@ def _check_final_url(url: str, *, expected_marketplace: str) -> None:
         ) from None
 
 
+def _has_sign_in_prompt(soup: BeautifulSoup, form: Tag) -> bool:
+    """True if `form` or a page heading mentions sign-in or MFA, or `form` asks for an account or password."""
+    if any(
+        str(inp.get("type", "")).strip().lower() in {"email", "password", "tel"}
+        or str(inp.get("autocomplete", "")).strip().lower() == "username"
+        for inp in form.find_all("input")
+    ):
+        return True
+    text = " ".join(_norm(tag.get_text(" ")) for tag in [form, *soup.find_all(["h1", "h2", "h3", "h4"])])
+    return any(phrase in text for phrase in (*_AUTH_TITLE_PHRASES, *_INLINE_AUTH_DIALOG_PHRASES))
+
+
 def _check_auth_dom(soup: BeautifulSoup, title_text: str, *, recognized_url: bool) -> None:
     """Fail closed on sign-in/MFA/CVF gates, including visible inline verification dialogs.
 
     At an unrecognized address, a form action that only says `verify` or `challenge` is not enough.
     """
-    form_action_re = _AUTH_FORM_ACTION_RE if recognized_url else _SIGN_IN_FORM_ACTION_RE
     for form in soup.find_all("form"):
         form_name = str(form.get("name", "")).strip().lower()
         form_id = str(form.get("id", "")).strip().lower()
@@ -537,7 +550,11 @@ def _check_auth_dom(soup: BeautifulSoup, title_text: str, *, recognized_url: boo
         if (
             form_name == "signin"
             or form_id in {"ap_signin_form", "auth-mfa-form"}
-            or form_action_re.search(action) is not None
+            or _SIGN_IN_FORM_ACTION_RE.search(action) is not None
+            or (
+                _AUTH_FORM_ACTION_RE.search(action) is not None
+                and (recognized_url or _has_sign_in_prompt(soup, form))
+            )
         ):
             raise BrowserFetchError(
                 "auth_required",
