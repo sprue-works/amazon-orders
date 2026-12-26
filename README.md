@@ -115,7 +115,7 @@ amazon-orders list --html-dir /path/to/saved-html \
 
 - **Bottle deposits and beverage surcharges** are adjustments of type `fee`, one per row. They count toward the Grand Total.
 - **Any other unfamiliar charge** is an adjustment of type `other` with a positive amount. Coverage stays `partial` even if the numbers add up. Rows that name a total, refund, balance, payment, card, points or savings are not reported as charges.
-- **`other` rows are left out** when the recognized rows already explain the final total, because they probably repeat amounts already listed.
+- **`other` rows are left out** when the recognized rows already explain the final total, because they probably repeat amounts already listed. Unfamiliar charges are also left out when the summary only adds up without them.
 - The page's own label for a `fee` or `other` row is never written to the output.
 
 ### Amazon Fresh Orders

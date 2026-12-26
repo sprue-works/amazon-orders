@@ -635,6 +635,7 @@ def test_bottle_deposit_and_beverage_surcharge_are_fees(invoice: bool) -> None:
         "Sweetened Beverage Surcharge",
         "XX Sweetened Beverage Surcharge (Local)",
         "BEVERAGE SURCHARGE",
+        "Sweetened Beverage Surcharge (<span>Local</span>)",
     ],
 )
 @pytest.mark.parametrize("colon", ["", ":", " :"])
@@ -701,6 +702,17 @@ def test_unfamiliar_charge_is_other_and_stays_partial(label: str, grand_total: s
         "Markdown",
         "Promotional credit",
         "10% off",
+        "Price reduction",
+        "Price drop",
+        "Cash-back",
+        "Prime saves you",
+        "Prepayment",
+        "Amount prepaid",
+        "Amount charged",
+        "PayPal",
+        "SNAP EBT",
+        "Refunding to original method",
+        "Reimbursement",
     ],
 )
 def test_positive_totals_tenders_and_savings_are_never_charges(label: str) -> None:
@@ -735,6 +747,31 @@ def test_unfamiliar_charges_are_dropped_when_recognized_rows_explain_the_total(
     order = _summary_order([_SUB, ("Bottle Deposit Fee", "$0.50"), *unfamiliar, ("Grand Total", "$10.50")])
     assert _amounts(order) == [("fee", Decimal("0.50"))]
     assert _summary_states(order) == ("partial", "partial")
+
+
+def test_fee_beside_a_gift_card_does_not_keep_repeated_savings() -> None:
+    # Counting the savings twice also gives $8.00 if the gift card is ignored.
+    order = _summary_order(
+        [
+            _SUB,
+            ("Bottle Deposit Fee", "$2.00"),
+            ("Coupon", "-$2.00"),
+            ("Your Savings", "-$2.00"),
+            ("Gift Card", "-$2.00"),
+            ("Amount Due", "$8.00"),
+        ]
+    )
+    assert _amounts(order) == [("fee", Decimal("2.00")), ("coupon", Decimal("-2.00"))]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unfamiliar_charge_that_does_not_add_up_never_hides_a_discount(reverse: bool) -> None:
+    rows = [_SUB, _PRIME, ("Regular Price", "$25.00"), _GRAND]
+    assert _amounts(_summary_order(rows, invoice=True)) == [("other", Decimal("-1.00"))]
+    pages = [_summary_page(rows, invoice=True), _summary_page([_SUB, ("Tax", "TBD"), _GRAND])]
+    order = parse_pages(pages[::-1] if reverse else pages)[0]
+    assert isinstance(order.data, OrderData)
+    assert _amounts(order.data) == [("other", Decimal("-1.00"))]
 
 
 def test_replacement_status_link_never_fabricates_refund_vs_issued_refund() -> None:
