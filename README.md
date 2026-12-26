@@ -103,7 +103,7 @@ amazon-orders list --html-dir /path/to/saved-html \
 
 ### CLI Hygiene & Exit Codes
 
-- **Streams:** Validated UTF-8 LF-terminated v1 JSON Lines are written exclusively to `stdout`; strictly redacted diagnostics are written exclusively to `stderr` (never echoing raw HTML, filesystem paths, raw user tokens, or Python tracebacks). A successful run may write `warning [partial_adjustments]` to `stderr` with a count of orders whose order summary had unrecognized rows or did not add up to its grand total; an unfamiliar discount (such as "Prime Savings") or charge is still emitted as an adjustment of type `other`.
+- **Streams:** Validated UTF-8 LF-terminated v1 JSON Lines are written exclusively to `stdout`; strictly redacted diagnostics are written exclusively to `stderr` (never echoing raw HTML, filesystem paths, raw user tokens, or Python tracebacks). A successful run may write `warning [partial_adjustments]` to `stderr` with a count of orders whose order summary had unrecognized rows or did not add up to its grand total; an unfamiliar discount (such as "Prime Savings") or charge is still emitted as an adjustment of type `other`. When `--since` or `--before` leaves out orders whose date could not be read, `warning [undated_orders]` gives their count, for saved pages too. Browser mode can also warn about [digital orders](#digital-orders-and-subscriptions). Warnings never identify an order and never change the exit code.
 - **Upfront validation:** Invalid RFC 3339 calendar dates, reversed/empty ranges (`--since >= --before`), missing input sources, unreadable paths, and layout drift fail before writing any bytes to `stdout`.
 - **Exit codes:**
   - `0` — success
@@ -117,6 +117,15 @@ amazon-orders list --html-dir /path/to/saved-html \
 - **Any other unfamiliar charge** is an adjustment of type `other` with a positive amount. Coverage stays `partial` even if the numbers add up. Rows that name a total, refund, balance, payment, card, points or savings are not reported as charges.
 - **`other` rows are left out** when the recognized rows already explain the final total, because they probably repeat amounts already listed. Unfamiliar charges are also left out when the summary only adds up without them.
 - The page's own label for a `fee` or `other` row is never written to the output.
+
+### Digital Orders and Subscriptions
+
+Amazon keeps digital purchases and subscriptions in a separate Digital Orders list. In browser mode, `list` reads it right after the main list, with the same date range, delay, page budget, progress lines and cooldown rules. `get` loads the same pages as before.
+
+- **Extra page loads:** at least one page per run, plus one or more for each year in the date range when the default view (the past 3 months) does not cover it, plus the pages of each digital order found. Without `--since`, every year in the menu is read. An order in both lists is opened and reported once.
+- **Dates:** a subscription's `placed` date is the "Subscription charged on" date.
+- **`digital_orders_skipped` warning:** a digital order is opened only through the link on its own card, never at a guessed address. If the card has no usable link, or the order's page cannot be read, the order is left out and counted.
+- **`digital_orders_incomplete` warning:** if the Digital Orders list cannot be read, or Amazon does not show the requested year, the run continues with the main list's orders and any digital orders already found. Sign-in pages, human checks, HTTP `429`/`503`, unrecognized redirects and the page budget still end the run.
 
 ### Amazon Fresh Orders
 

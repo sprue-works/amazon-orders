@@ -8,7 +8,7 @@ verification, and strictly redacted error messages.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 import datetime as _dt
 from typing import Any
 import unicodedata
@@ -316,6 +316,7 @@ def list_snapshots(
     since: str | _dt.date | None = None,
     before: str | _dt.date | None = None,
     source: str = "amazon",
+    warning_callback: Callable[[str, str], None] | None = None,
 ) -> tuple[SnapshotRecord, ...]:
     """Fetch, parse, and return current snapshots, optionally filtered to `placed in [since, before)`.
 
@@ -323,7 +324,7 @@ def list_snapshots(
       snapshots in deterministic order (shared charges/refunds emitted once).
     - With `since` and/or `before`: includes orders with `placed` in `[since, before)` (excluding
       orders where `placed is None`) plus all deduplicated connected `charge` and `refund`
-      snapshots.
+      snapshots. `warning_callback(code, message)` reports how many undated orders were left out.
     """
     _validate_fetcher(fetcher)
     validated_source = _validate_source_namespace(source)
@@ -347,11 +348,13 @@ def list_snapshots(
 
     selected_orders: list[SnapshotRecord] = []
     selected_order_ids: set[str] = set()
+    undated_count = 0
     for rec in all_records:
         if rec.kind != "order" or not isinstance(rec.data, OrderData):
             continue
         placed = rec.data.placed
         if placed is None:
+            undated_count += 1
             continue
         if since_date is not None and placed < since_date:
             continue
@@ -365,7 +368,13 @@ def list_snapshots(
         selected_order_ids,
     )
     selected = tuple(selected_orders + selected_charges + selected_refunds)
-    return _validate_emitted_stream(selected, source=validated_source)
+    validated = _validate_emitted_stream(selected, source=validated_source)
+    if undated_count and warning_callback is not None:
+        warning_callback(
+            "undated_orders",
+            f"{undated_count} order(s) were left out of the date range because their date could not be read.",
+        )
+    return validated
 
 
 __all__ = [

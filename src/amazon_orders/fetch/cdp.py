@@ -900,6 +900,7 @@ _WIDGET_ALLOWED_HREF_PREFIXES: tuple[str, ...] = (
     "/gp/your-account/order-details",
     "/your-orders/order-details",
     "/uff/your-account/order-details",
+    "/gp/css/order-details",
     "/gp/css/summary/print.html",
     "/gp/digital/your-account/order-summary.html",
 )

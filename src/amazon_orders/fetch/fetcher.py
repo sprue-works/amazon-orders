@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import datetime as _dt
 import math
 from pathlib import Path
@@ -16,6 +16,7 @@ import warnings
 from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, Tag, XMLParsedAsHTMLWarning
 
 from amazon_orders.html.detectors import _is_hidden_element
+from amazon_orders.html.errors import HtmlParseError
 from amazon_orders.html.parsers import _extract_order_ids, _select_outermost, parse_page
 from amazon_orders.html.types import ParsedPage
 from amazon_orders.sources import (
@@ -48,6 +49,7 @@ from .urls import (
     build_order_history_url,
     build_transactions_url,
     extract_query_order_ids,
+    is_digital_list_url,
     resolve_allowlisted_link,
     validate_amazon_order_id,
     validate_amazon_url,
@@ -90,6 +92,37 @@ _LINK_SOUP_STRIP_TAGS: tuple[str, ...] = (
     "svg",
     "math",
 )
+
+
+# The digital list, or one digital order, could not be read. Every other error still ends the run.
+_UNREADABLE_PAGE_CODES: frozenset[str] = frozenset(
+    {
+        "empty_page",
+        "incomplete_history_window",
+        "malformed_html",
+        "order_mismatch",
+        "pagination_cycle",
+        "unexpected_page_view",
+        "unexpected_redirect",
+        "unsupported_pagination",
+    }
+)
+
+
+def _is_unreadable_page(exc: BrowserFetchError | HtmlParseError) -> bool:
+    return isinstance(exc, HtmlParseError) or exc.code in _UNREADABLE_PAGE_CODES
+
+
+@dataclass
+class _ListCrawl:
+    """Orders found by one `list` run, shared by the main list and the Digital Orders list."""
+
+    digital: bool = False  # True while the Digital Orders list is being read
+    matching_orders: list[tuple[str, str]] = field(default_factory=list)
+    seen_order_ids: set[str] = field(default_factory=set)
+    unlinked_order_ids: set[str] = field(default_factory=set)
+    digital_list_order_ids: set[str] = field(default_factory=set)
+    read_doc_ids: set[int] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -780,6 +813,7 @@ class BrowserPageFetcher:
         wall_clock: Callable[[], _dt.datetime] = utc_now,
         sleeper: Callable[[float], None] = time.sleep,
         progress_callback: Callable[[int, int], None] | None = None,
+        warning_callback: Callable[[str, str], None] | None = None,
     ) -> None:
         if transport is not None and cdp_url is not None:
             raise BrowserFetchError(
@@ -845,6 +879,11 @@ class BrowserPageFetcher:
                 "invalid_config",
                 "progress_callback must be callable.",
             ) from None
+        if warning_callback is not None and not callable(warning_callback):
+            raise BrowserFetchError(
+                "invalid_config",
+                "warning_callback must be callable.",
+            ) from None
 
         if transport is None:
             self._transport: BrowserTransport = CdpBrowserTransport(
@@ -870,6 +909,7 @@ class BrowserPageFetcher:
         self._wall_clock = wall_clock
         self._sleeper = sleeper
         self._progress_callback = progress_callback
+        self._warning_callback = warning_callback
         self._last_load_end: float | None = None
         self._closed = False
 
@@ -1021,17 +1061,35 @@ class BrowserPageFetcher:
                 ) from None
             next_url = outcome.url
 
+    def _fetch_list_page(
+        self,
+        session: _FetchSession,
+        url: str,
+        *,
+        crawl: _ListCrawl,
+    ) -> tuple[PageDocument, str, ParsedPage, BeautifulSoup]:
+        """Fetch one order-list page, never leaving the Digital Orders list while reading it."""
+        if not crawl.digital or is_digital_list_url(url):
+            doc, final_url, parsed = session.fetch(url, allowed_kinds=("order_history",))
+            if not crawl.digital or is_digital_list_url(final_url):
+                return doc, final_url, parsed, _parse_link_soup(doc.html)
+        raise BrowserFetchError(
+            "unexpected_redirect",
+            "Amazon left the Digital Orders list.",
+        ) from None
+
     def _record_history_page_orders(
         self,
         *,
+        crawl: _ListCrawl,
+        doc: PageDocument,
         parsed: ParsedPage,
         link_soup: BeautifulSoup,
         final_hist_url: str,
         since_val: _dt.date | None,
         before_val: _dt.date | None,
-        matching_orders: list[tuple[str, str]],
-        seen_order_ids: set[str],
     ) -> list[_dt.date]:
+        crawl.read_doc_ids.add(id(doc))
         card_detail_urls = _extract_card_order_detail_urls(
             link_soup,
             base_url=final_hist_url,
@@ -1048,14 +1106,22 @@ class BrowserPageFetcher:
                     continue
             # Keep undated cards (`placed is None`) as candidates so their details page
             # can supply the authoritative placement date before query-layer filtering.
-            if order_view.order_id in seen_order_ids:
+            order_id = order_view.order_id
+            if order_id in crawl.seen_order_ids:
                 continue
-            seen_order_ids.add(order_view.order_id)
-            detail_url = card_detail_urls.get(order_view.order_id) or build_order_details_url(
-                self._marketplace,
-                order_view.order_id,
-            )
-            matching_orders.append((order_view.order_id, detail_url))
+            detail_url = card_detail_urls.get(order_id)
+            if detail_url is None:
+                if crawl.digital or order_id.startswith("D"):
+                    # The address of a digital order would be a guess, and a wrong guess can start a
+                    # cooldown. Another page may still show a card with a link.
+                    crawl.unlinked_order_ids.add(order_id)
+                    continue
+                detail_url = build_order_details_url(self._marketplace, order_id)
+            crawl.seen_order_ids.add(order_id)
+            crawl.unlinked_order_ids.discard(order_id)
+            if crawl.digital:
+                crawl.digital_list_order_ids.add(order_id)
+            crawl.matching_orders.append((order_id, detail_url))
         return page_dates
 
     def _crawl_history_stream(
@@ -1063,10 +1129,9 @@ class BrowserPageFetcher:
         session: _FetchSession,
         *,
         start_url: str,
+        crawl: _ListCrawl,
         since_val: _dt.date | None,
         before_val: _dt.date | None,
-        matching_orders: list[tuple[str, str]],
-        seen_order_ids: set[str],
         expected_time_filter: str | None = None,
         disallowed_redirect_url: str | None = None,
         initial_page: tuple[PageDocument, str, ParsedPage, BeautifulSoup] | None = None,
@@ -1097,12 +1162,10 @@ class BrowserPageFetcher:
                     ) from None
 
                 visited_in_stream.add(canonical)
-                hist_doc, final_hist_url, parsed = session.fetch(
-                    canonical,
-                    allowed_kinds=("order_history",),
+                hist_doc, final_hist_url, parsed, link_soup = self._fetch_list_page(
+                    session, canonical, crawl=crawl
                 )
                 visited_in_stream.add(final_hist_url)
-                link_soup = _parse_link_soup(hist_doc.html)
 
             if expected_time_filter is not None:
                 # Verify EVERY page in an expanded `timeFilter=year-YYYY` stream honored the
@@ -1136,17 +1199,23 @@ class BrowserPageFetcher:
                         "Order history page did not activate the requested year timeFilter.",
                         source_label=hist_doc.source_label,
                     ) from None
+                if crawl.digital and url_tf is None and not tf_state.present:
+                    raise BrowserFetchError(
+                        "incomplete_history_window",
+                        "Nothing on the Digital Orders page confirms the requested year.",
+                        source_label=hist_doc.source_label,
+                    ) from None
 
             is_first_page = False
 
             page_dates = self._record_history_page_orders(
+                crawl=crawl,
+                doc=hist_doc,
                 parsed=parsed,
                 link_soup=link_soup,
                 final_hist_url=final_hist_url,
                 since_val=since_val,
                 before_val=before_val,
-                matching_orders=matching_orders,
-                seen_order_ids=seen_order_ids,
             )
 
             # Update ordering evidence across the stream (never assume descending from a singleton page!)
@@ -1206,30 +1275,21 @@ class BrowserPageFetcher:
         self._fetch_transactions_pages(session, tx_url, expected_order_id=scoped_oid)
         return tuple(session.docs)
 
-    def fetch_list_pages(
+    def _crawl_order_list(
         self,
+        session: _FetchSession,
         *,
-        since: _dt.date | None = None,
-        before: _dt.date | None = None,
-    ) -> tuple[PageDocument, ...]:
-        """Paginate order history (including verified `timeFilter=year-YYYY` expansion) and fetch matched details/tx."""
-        since_val, before_val = _validate_date_window(since, before)
-        self._ensure_ready()
-        if since_val is not None and before_val is not None and since_val == before_val:
-            return ()
-
-        session = self._new_session()
-        matching_orders: list[tuple[str, str]] = []
-        seen_order_ids: set[str] = set()
-
+        crawl: _ListCrawl,
+        since_val: _dt.date | None,
+        before_val: _dt.date | None,
+    ) -> None:
+        """Read the main order list, or the Digital Orders list, for `[since, before)`."""
         # Fetch page 1 of default order history first so we inspect `timeFilter` BEFORE spending
         # pagination budget crawling pages 2..N of a rolling 3-month view.
-        start_url = build_order_history_url(self._marketplace)
-        first_doc, final_first_url, first_parsed = session.fetch(
-            start_url,
-            allowed_kinds=("order_history",),
+        start_url = build_order_history_url(self._marketplace, digital=crawl.digital)
+        first_doc, final_first_url, first_parsed, first_soup = self._fetch_list_page(
+            session, start_url, crawl=crawl
         )
-        first_soup = _parse_link_soup(first_doc.html)
         tf = _inspect_time_filter(first_soup)
 
         if tf.rolling_text_filter is not None:
@@ -1273,13 +1333,13 @@ class BrowserPageFetcher:
                 # Record page 1 matches (deduplicated by seen_order_ids), skip paginating rolling
                 # pages 2..N, and crawl each overlapping `year-YYYY` stream directly!
                 self._record_history_page_orders(
+                    crawl=crawl,
+                    doc=first_doc,
                     parsed=first_parsed,
                     link_soup=first_soup,
                     final_hist_url=final_first_url,
                     since_val=since_val,
                     before_val=before_val,
-                    matching_orders=matching_orders,
-                    seen_order_ids=seen_order_ids,
                 )
                 target_years = [
                     yr
@@ -1290,11 +1350,10 @@ class BrowserPageFetcher:
                     year_filter = f"year-{yr}"
                     self._crawl_history_stream(
                         session,
-                        start_url=build_order_history_url(self._marketplace, time_filter=year_filter),
+                        crawl=crawl,
+                        start_url=build_order_history_url(self._marketplace, time_filter=year_filter, digital=crawl.digital),
                         since_val=since_val,
                         before_val=before_val,
-                        matching_orders=matching_orders,
-                        seen_order_ids=seen_order_ids,
                         expected_time_filter=year_filter,
                         disallowed_redirect_url=final_first_url,
                     )
@@ -1302,11 +1361,10 @@ class BrowserPageFetcher:
                 # Rolling window covers [since, before) OR a specific year-YYYY is selected
                 self._crawl_history_stream(
                     session,
+                    crawl=crawl,
                     start_url=start_url,
                     since_val=since_val,
                     before_val=before_val,
-                    matching_orders=matching_orders,
-                    seen_order_ids=seen_order_ids,
                     initial_page=(first_doc, final_first_url, first_parsed, first_soup),
                 )
                 if selected_year is not None:
@@ -1319,11 +1377,10 @@ class BrowserPageFetcher:
                         year_filter = f"year-{yr}"
                         self._crawl_history_stream(
                             session,
-                            start_url=build_order_history_url(self._marketplace, time_filter=year_filter),
+                            crawl=crawl,
+                            start_url=build_order_history_url(self._marketplace, time_filter=year_filter, digital=crawl.digital),
                             since_val=since_val,
                             before_val=before_val,
-                            matching_orders=matching_orders,
-                            seen_order_ids=seen_order_ids,
                             expected_time_filter=year_filter,
                             disallowed_redirect_url=final_first_url,
                         )
@@ -1331,37 +1388,99 @@ class BrowserPageFetcher:
             # No timeFilter select present: paginate the default order history stream normally.
             self._crawl_history_stream(
                 session,
+                crawl=crawl,
                 start_url=start_url,
                 since_val=since_val,
                 before_val=before_val,
-                matching_orders=matching_orders,
-                seen_order_ids=seen_order_ids,
                 initial_page=(first_doc, final_first_url, first_parsed, first_soup),
             )
+            if crawl.digital and first_parsed.orders:
+                raise BrowserFetchError(
+                    "incomplete_history_window",
+                    "Digital Orders page has no time menu, so it may not show every order.",
+                    source_label=first_doc.source_label,
+                ) from None
 
-        if matching_orders:
-            tx_requests: list[tuple[str, str | None]] = []
-            seen_tx_urls: set[str] = set()
-            default_tx_url = build_transactions_url(self._marketplace)
-            for order_id, detail_url in matching_orders:
+    def fetch_list_pages(
+        self,
+        *,
+        since: _dt.date | None = None,
+        before: _dt.date | None = None,
+    ) -> tuple[PageDocument, ...]:
+        """Read the main and Digital Orders lists, then fetch each matching order and its transactions."""
+        since_val, before_val = _validate_date_window(since, before)
+        self._ensure_ready()
+        if since_val is not None and before_val is not None and since_val == before_val:
+            return ()
+
+        session = self._new_session()
+        crawl = _ListCrawl()
+        self._crawl_order_list(session, crawl=crawl, since_val=since_val, before_val=before_val)
+
+        crawl.digital = True
+        main_doc_count = len(session.docs)
+        digital_list_incomplete = False
+        try:
+            self._crawl_order_list(session, crawl=crawl, since_val=since_val, before_val=before_val)
+        except (BrowserFetchError, HtmlParseError) as exc:
+            if not _is_unreadable_page(exc):
+                raise
+            digital_list_incomplete = True
+            # Keep only the pages that passed every check. The others may list unrelated orders.
+            session.docs[main_doc_count:] = [
+                doc for doc in session.docs[main_doc_count:] if id(doc) in crawl.read_doc_ids
+            ]
+        list_doc_count = len(session.docs)
+
+        skipped_order_ids = set(crawl.unlinked_order_ids)
+        tx_requests: list[tuple[str, str | None]] = []
+        seen_tx_urls: set[str] = set()
+        default_tx_url = build_transactions_url(self._marketplace)
+        for order_id, detail_url in crawl.matching_orders:
+            doc_count = len(session.docs)
+            try:
                 linked_tx, _parsed_det, _parsed_inv = self._fetch_order_detail_and_invoice(
                     session,
                     order_id=order_id,
                     detail_url=detail_url,
                 )
-                tx_candidate = linked_tx or default_tx_url
-                if tx_candidate not in seen_tx_urls:
-                    seen_tx_urls.add(tx_candidate)
-                    scoped_oid = (
-                        order_id
-                        if linked_tx is not None and order_id in extract_query_order_ids(linked_tx)
-                        else None
-                    )
-                    tx_requests.append((tx_candidate, scoped_oid))
+            except (BrowserFetchError, HtmlParseError) as exc:
+                if order_id not in crawl.digital_list_order_ids or not _is_unreadable_page(exc):
+                    raise
+                del session.docs[doc_count:]
+                skipped_order_ids.add(order_id)
+                continue
+            tx_candidate = linked_tx or default_tx_url
+            if tx_candidate not in seen_tx_urls:
+                seen_tx_urls.add(tx_candidate)
+                scoped_oid = (
+                    order_id
+                    if linked_tx is not None and order_id in extract_query_order_ids(linked_tx)
+                    else None
+                )
+                tx_requests.append((tx_candidate, scoped_oid))
 
-            for tx_url, scoped_oid in tx_requests:
-                self._fetch_transactions_pages(session, tx_url, expected_order_id=scoped_oid)
+        for tx_url, scoped_oid in tx_requests:
+            self._fetch_transactions_pages(session, tx_url, expected_order_id=scoped_oid)
 
+        if skipped_order_ids:
+            # Otherwise the list card alone would still produce a record.
+            session.docs[:list_doc_count] = [
+                replace(doc, skipped_order_ids=frozenset(skipped_order_ids))
+                for doc in session.docs[:list_doc_count]
+            ]
+        if self._warning_callback is not None:
+            if digital_list_incomplete:
+                self._warning_callback(
+                    "digital_orders_incomplete",
+                    "the Digital Orders list could not be fully read; digital orders may be missing.",
+                )
+            if skipped_order_ids:
+                self._warning_callback(
+                    "digital_orders_skipped",
+                    f"{len(skipped_order_ids)} digital order(s) were left out because their list entry has no "
+                    "usable link or their page could not be read.",
+                )
         return tuple(session.docs)
 
     def fetch_pages(

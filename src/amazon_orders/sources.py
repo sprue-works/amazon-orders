@@ -204,12 +204,14 @@ class PageDocument:
 
     `repr()` intentionally omits raw HTML so tracebacks and logs never leak page bodies.
     `source_label` is restricted to a neutral ASCII identifier (never URLs or raw paths).
+    `skipped_order_ids` are orders the fetcher could not open; their cards on a list page are not read.
     """
 
     html: str
     observed_at: str
     view_hint: PageView | None = None
     source_label: str | None = None
+    skipped_order_ids: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         _validate_utf8_no_nul(self.html, field_name="html", allow_empty=True)
