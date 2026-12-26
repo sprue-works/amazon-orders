@@ -1103,6 +1103,12 @@ class BrowserPageFetcher:
         )
         page_dates: list[_dt.date] = []
         for order_view in parsed.orders:
+            order_id = order_view.order_id
+            if crawl.digital or order_id.startswith("D"):
+                # Even a card outside the range can supply the link that a digital order needs.
+                crawl.digital_order_ids.add(order_id)
+                if order_id in crawl.matching_orders and crawl.matching_orders[order_id] is None:
+                    crawl.matching_orders[order_id] = card_detail_urls.get(order_id)
             placed = order_view.placed
             if placed is not None:
                 page_dates.append(placed)
@@ -1112,13 +1118,7 @@ class BrowserPageFetcher:
                     continue
             # Keep undated cards (`placed is None`) as candidates so their details page
             # can supply the authoritative placement date before query-layer filtering.
-            order_id = order_view.order_id
-            if crawl.digital or order_id.startswith("D"):
-                crawl.digital_order_ids.add(order_id)
             if order_id not in crawl.matching_orders:
-                crawl.matching_orders[order_id] = card_detail_urls.get(order_id)
-            elif crawl.matching_orders[order_id] is None and order_id in crawl.digital_order_ids:
-                # A later card can still supply the link that a digital order needs.
                 crawl.matching_orders[order_id] = card_detail_urls.get(order_id)
         return page_dates
 
