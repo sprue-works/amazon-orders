@@ -3685,9 +3685,14 @@ _TX_GROUP_DATE_CLASS = "apx-transaction-date-container"
 _TX_GROUP_HEADER_CLASS = "apx-transactions-sleeve-header-container"
 _TX_STATUS_WORDS = "|".join(sorted(_EXACT_TX_STATUS_MAP, key=len, reverse=True))
 _TX_STATUS_WORD_RE = re.compile(rf"\b(?:{_TX_STATUS_WORDS})\b", re.IGNORECASE)
-_TX_NEGATED_STATUS_RE = re.compile(rf"\bnot\s+(?:yet\s+)?(?:{_TX_STATUS_WORDS})\b", re.IGNORECASE)
-_MONTH_AND_DAY_RE = re.compile(
-    rf"\b(?:(?:{_MONTH_ALT})\.?\s+\d{{1,2}}|\d{{1,2}}\s+(?:{_MONTH_ALT}))\b", re.IGNORECASE | re.ASCII
+_TX_NEGATED_STATUS_RE = re.compile(
+    rf"\b(?:not|never|unable|cannot|\w+n['’]t)\b(?:\W+\w+){{0,3}}?\W+(?:{_TX_STATUS_WORDS})\b", re.IGNORECASE
+)
+# A date `_parse_date` can't read: no year, a two-digit year or an impossible day
+_UNREADABLE_DATE_RE = re.compile(
+    rf"\b(?:(?:{_MONTH_ALT})\.?\s+\d{{1,2}}(?:st|nd|rd|th)?|\d{{1,2}}(?:st|nd|rd|th)?\s+(?:{_MONTH_ALT})|"
+    r"\d{1,2}/\d{1,2}(?:/\d{2,4})?|\d{1,2}([.-])\d{1,2}\1\d{2,4})\b",
+    re.IGNORECASE | re.ASCII,
 )
 
 
@@ -3695,23 +3700,22 @@ def _exact_tx_status(text: str) -> TransactionStatus | None:
     return _EXACT_TX_STATUS_MAP.get(_norm_space(text).rstrip(":.").lower())
 
 
-def _tx_status_under_header(row: Tag, header: Tag) -> TransactionStatus:
-    """Return the status `row` states in its own text, else its group header's.
+def _grouped_tx_status(row: Tag, group_status: TransactionStatus) -> TransactionStatus:
+    """Return the status `row` states in its own text, else `group_status`.
 
-    Status wording in the row that is unclear, or that contradicts the header, gives `unknown`.
+    Status wording in the row that is unclear, or that contradicts the group, gives `unknown`.
     """
-    header_status = _exact_tx_status(header.get_text(" ", strip=True)) or "unknown"
     if _TX_NEGATED_STATUS_RE.search(_norm_space(row.get_text(" ", strip=True))):
         return "unknown"
-    own: set[TransactionStatus] = set()
+    own = {_exact_tx_status(el.get_text(" ", strip=True)) for el in row.find_all(True)} - {None}
     for text in row.stripped_strings:
         exact = _exact_tx_status(text)
         if exact is not None:
             own.add(exact)
-        elif _TX_STATUS_WORD_RE.search(text) and _normalize_tx_status(text) != header_status:
+        elif {_exact_tx_status(word) for word in _TX_STATUS_WORD_RE.findall(text)} - {group_status}:
             own.add("unknown")
     if not own:
-        return header_status
+        return group_status
     return next(iter(own)) if len(own) == 1 else "unknown"
 
 
@@ -3731,7 +3735,7 @@ def _find_tx_group_labels(
             classes = sib.get("class") or []
             if _TX_GROUP_HEADER_CLASS in classes:
                 return date_el, sib
-            if id(sib) in header_holders or "a-box" in classes:
+            if id(sib) in header_holders or not {"a-box", "a-box-title"}.isdisjoint(classes):
                 return date_el, None  # `sib` is, or wraps, another group
             if not date_done and id(sib) in date_holders:
                 # A block that merely contains a date also holds that date's rows: look no further
@@ -3975,14 +3979,14 @@ def _parse_related_transactions(
         else:
             status = section_status
 
-        # The group header applies only when neither the row nor a section inside the group states a status
+        # The row's own status wins, then a section status inside the group, then the group header
         if (
             group_header_el is not None
-            and not section_is_nearer
             and not (isinstance(status_attr, str) and status_attr.strip())
             and (status_el is None or not _norm_space(status_el.get_text(" ", strip=True)))
         ):
-            status = _tx_status_under_header(row_el, group_header_el)
+            header_status = _exact_tx_status(group_header_el.get_text(" ", strip=True)) or "unknown"
+            status = _grouped_tx_status(row_el, section_status if section_is_nearer else header_status)
         elif status == "unknown" and id(row_el) in widget_row_ids:
             leaf_statuses: set[TransactionStatus] = set()
             saw_conflicting_unknown = False
@@ -4020,7 +4024,7 @@ def _parse_related_transactions(
             # A partial or impossible date in the row is still the row's own, so it stays undated
             if (
                 tx_date is None
-                and not _MONTH_AND_DAY_RE.search(row_text)
+                and not _UNREADABLE_DATE_RE.search(row_text)
                 and _EXACT_DATE_ONLY_RE.fullmatch(group_date_text)
             ):
                 tx_date = _parse_date(group_date_text, prefer_dmy=prefer_dmy)
@@ -4156,24 +4160,20 @@ def _parse_related_transactions(
                         tx_source_id = cand
                         break
 
-        # Grouped rows name their order in a link's text; without it, a dated row could match another order's charge
-        link_text_order_ids: list[str] = []
+        # A grouped row may name its order only in text or in an unrecognized link; without the order number,
+        # a dated row could match another order's charge
+        text_order_ids: tuple[str, ...] = ()
         if group_date_el is not None or group_header_el is not None:
-            for row_link in row_el.find_all("a"):
-                link_text = _norm_space(row_link.get_text(" ", strip=True))
-                if not _SENSITIVE_TOKEN_RE.search(link_text):
-                    link_text_order_ids.extend(_extract_order_ids(link_text))
+            text_order_ids = _extract_order_ids(_norm_space(row_el.get_text(" ", strip=True)))
 
         order_links = _extract_row_order_links(
             row_el,
-            fallback_order_ids=() if link_text_order_ids else tuple(header_order_ids),
+            fallback_order_ids=() if text_order_ids else tuple(header_order_ids),
             source_label=source_label,
             view=view,
         )
         if not order_links:
-            order_links = tuple(
-                ParsedOrderLink(order_id=oid, amount=None) for oid in dict.fromkeys(link_text_order_ids)
-            )
+            order_links = tuple(ParsedOrderLink(order_id=oid, amount=None) for oid in text_order_ids)
         for ol in order_links:
             covered_order_ids.add(ol.order_id)
 
