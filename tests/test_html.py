@@ -3961,6 +3961,18 @@ def test_group_header_is_nearer_than_an_outer_section_heading() -> None:
         ("<span>Can't be charged</span>", ("2026-01-11", "unknown")),
         ("<span>Charged, then declined</span>", ("2026-01-11", "unknown")),
         ("<span>Complete Foods 24-7</span>", ("2026-01-11", "completed")),
+        ("<span>24/7 Market</span>", ("2026-01-11", "completed")),
+        ("<span>Prime Visa (exp 04/27)</span>", ("2026-01-11", "completed")),
+        ("<span>Transaction date: 01 / 08 / 26</span>", (None, "completed")),
+        ("<span>08-Jan-26</span>", (None, "completed")),
+        ("<span>Jan-08-2026</span>", (None, "completed")),
+        ("<span>2026-1-8</span>", (None, "completed")),
+        ("<span>2026-02-30</span>", (None, "completed")),
+        ("<span>Status: In&nbsp;Progress</span>", ("2026-01-11", "unknown")),
+        ("<span>Status: In <b>Progress</b></span>", ("2026-01-11", "unknown")),
+        ("<span>In</span> <span>Progress</span>", ("2026-01-11", "unknown")),
+        ("<span>No amount has been charged</span>", ("2026-01-11", "unknown")),
+        ("<span>Payment has yet to be charged</span>", ("2026-01-11", "unknown")),
     ],
 )
 def test_date_or_status_inside_the_row_wins(extra: str, expected: tuple[str | None, str]) -> None:
@@ -4099,3 +4111,25 @@ def test_rows_on_a_page_without_group_blocks_are_unchanged() -> None:
     page = _payments_page(_group_box("January 11, 2026", _group_row("-$3.00", extra="<span>Charged</span>")))
     (row,) = parse_page(page).transactions
     assert (row.date, row.status, row.order_links) == (None, "unknown", ())
+
+
+@pytest.mark.parametrize("grouped_first", [True, False])
+@pytest.mark.parametrize(
+    "order_text", ["112\u20112222222\u20112222222", "112-\u200b2222222-\u200b2222222", "(number hidden)"]
+)
+def test_grouped_row_with_an_unreadable_order_number_never_absorbs_another_charge(
+    grouped_first: bool, order_text: str
+) -> None:
+    grouped = _payments_page(
+        _group_header("Completed"), _group_box(_group_date("January 11, 2026"), _group_row("-$3.00", order=order_text))
+    )
+    general = _payments_page(_widget_row("Jan 11, 2026", "-$3.00"), observed_at=OBS_T2)
+    records = parse_pages([grouped, general] if grouped_first else [general, grouped])
+    assert len([r for r in records if isinstance(r.data, ChargeData)]) == 2
+
+
+@pytest.mark.parametrize("quote", ["", '"', "'"])
+def test_session_id_in_a_grouped_row_is_never_read_as_an_order_number(quote: str) -> None:
+    row = _group_row("-$3.00", order="hidden", extra=f"<span>session-id={quote}133-1234567-1234567{quote}</span>")
+    page = _payments_page(_group_header("Completed"), _group_box(_group_date("January 11, 2026"), row))
+    assert parse_page(page).transactions[0].order_links == ()

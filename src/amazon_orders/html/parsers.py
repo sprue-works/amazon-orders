@@ -3686,14 +3686,16 @@ _TX_GROUP_HEADER_CLASS = "apx-transactions-sleeve-header-container"
 _TX_STATUS_WORDS = "|".join(sorted(_EXACT_TX_STATUS_MAP, key=len, reverse=True))
 _TX_STATUS_WORD_RE = re.compile(rf"\b(?:{_TX_STATUS_WORDS})\b", re.IGNORECASE)
 _TX_NEGATED_STATUS_RE = re.compile(
-    rf"\b(?:not|never|unable|cannot|\w+n['’]t)\b(?:\W+\w+){{0,3}}?\W+(?:{_TX_STATUS_WORDS})\b", re.IGNORECASE
+    rf"\b(?:no|not|never|yet|unable|cannot|\w+n['’]t)\b(?:\W+\w+){{0,3}}?\W+(?:{_TX_STATUS_WORDS})\b", re.IGNORECASE
 )
 # A date `_parse_date` can't read: no year, a two-digit year or an impossible day
 _UNREADABLE_DATE_RE = re.compile(
-    rf"\b(?:(?:{_MONTH_ALT})\.?\s+\d{{1,2}}(?:st|nd|rd|th)?|\d{{1,2}}(?:st|nd|rd|th)?\s+(?:{_MONTH_ALT})|"
-    r"\d{1,2}/\d{1,2}(?:/\d{2,4})?|\d{1,2}([.-])\d{1,2}\1\d{2,4})\b",
+    rf"\b(?:(?:{_MONTH_ALT})\.?[\s-]+\d{{1,2}}(?:st|nd|rd|th)?|\d{{1,2}}(?:st|nd|rd|th)?[\s-]+(?:{_MONTH_ALT})|"
+    r"(?:\d{1,2}|\d{4})\s*([/.-])\s*\d{1,2}\s*\1\s*\d{1,4})\b",
     re.IGNORECASE | re.ASCII,
 )
+# "1/8" is a date only as a whole text: "24/7 Market" is a name
+_MONTH_DAY_SLASH_RE = re.compile(r"\A\d{1,2}/\d{1,2}\Z", re.ASCII)
 
 
 def _exact_tx_status(text: str) -> TransactionStatus | None:
@@ -3705,17 +3707,24 @@ def _grouped_tx_status(row: Tag, group_status: TransactionStatus) -> Transaction
 
     Status wording in the row that is unclear, or that contradicts the group, gives `unknown`.
     """
-    if _TX_NEGATED_STATUS_RE.search(_norm_space(row.get_text(" ", strip=True))):
+    row_text = _norm_space(row.get_text(" ", strip=True))
+    if _TX_NEGATED_STATUS_RE.search(row_text):
         return "unknown"
+
+    def contradicts(text: str) -> bool:
+        words = _TX_STATUS_WORD_RE.findall(_norm_space(text))
+        return bool({_exact_tx_status(word) for word in words} - {group_status})
+
     own = {_exact_tx_status(el.get_text(" ", strip=True)) for el in row.find_all(True)} - {None}
     for text in row.stripped_strings:
         exact = _exact_tx_status(text)
         if exact is not None:
             own.add(exact)
-        elif {_exact_tx_status(word) for word in _TX_STATUS_WORD_RE.findall(text)} - {group_status}:
+        elif contradicts(text):
             own.add("unknown")
     if not own:
-        return group_status
+        # A phrase such as "In progress" can be split across elements
+        return "unknown" if contradicts(row_text) else group_status
     return next(iter(own)) if len(own) == 1 else "unknown"
 
 
@@ -4013,6 +4022,7 @@ def _parse_related_transactions(
             if date_el is not None
             else _parse_date(row_el.get_text(" ", strip=True), prefer_dmy=prefer_dmy)
         )
+        is_group_date = False
         if (
             tx_date is None
             and group_date_el is not None
@@ -4025,9 +4035,11 @@ def _parse_related_transactions(
             if (
                 tx_date is None
                 and not _UNREADABLE_DATE_RE.search(row_text)
+                and not any(_MONTH_DAY_SLASH_RE.fullmatch(text) for text in row_el.stripped_strings)
                 and _EXACT_DATE_ONLY_RE.fullmatch(group_date_text)
             ):
                 tx_date = _parse_date(group_date_text, prefer_dmy=prefer_dmy)
+                is_group_date = True
 
         # Signed amount: collect ALL eligible dedicated amount cells (excluding allocation ancestors);
         # require exactly 1 unambiguous eligible amount cell!
@@ -4164,7 +4176,9 @@ def _parse_related_transactions(
         # a dated row could match another order's charge
         text_order_ids: tuple[str, ...] = ()
         if group_date_el is not None or group_header_el is not None:
-            text_order_ids = _extract_order_ids(_norm_space(row_el.get_text(" ", strip=True)))
+            grouped_row_text = _norm_space(row_el.get_text(" ", strip=True))
+            if not _SENSITIVE_TOKEN_RE.search(grouped_row_text):
+                text_order_ids = _extract_order_ids(grouped_row_text)
 
         order_links = _extract_row_order_links(
             row_el,
@@ -4174,6 +4188,8 @@ def _parse_related_transactions(
         )
         if not order_links:
             order_links = tuple(ParsedOrderLink(order_id=oid, amount=None) for oid in text_order_ids)
+        if is_group_date and not order_links and re.search(r"\border\b", row_el.get_text(" "), re.IGNORECASE):
+            tx_date = None  # The row names an order that can't be read, so a date could match it to the wrong charge
         for ol in order_links:
             covered_order_ids.add(ol.order_id)
 
