@@ -210,6 +210,8 @@ def test_subscription_date_layouts_on_pages_and_cards(date_html: str) -> None:
     "date_html",
     [
         "<div><span>Next subscription charged on February 23, 2026</span></div>",
+        "<div>Next <span>subscription charged on</span> <span>February 23, 2026</span></div>",
+        "<div><span>Next</span><span>Subscription charged on</span><span>February 23, 2026</span></div>",
         "<div><span>Subscription charged on</span></div><div><span>Renews February 23, 2026</span></div>",
         "<div><span>Subscription charged on a later date. Renews February 23, 2026</span></div>",
     ],
@@ -218,9 +220,17 @@ def test_other_dates_near_the_subscription_label_are_not_used(date_html: str) ->
     assert _parse_one(_order_page(date_html=date_html)).placed is None
 
 
-def test_order_placed_outranks_the_subscription_date() -> None:
-    date_html = SUBSCRIPTION_DATE + "<div><span>Order placed</span></div><div><span>January 5, 2026</span></div>"
-    assert _parse_one(_order_page(date_html=date_html)).placed == _dt.date(2026, 1, 5)
+@pytest.mark.parametrize(
+    "other",
+    [
+        "<p>Subscription first ordered on January 23, 2025</p>",
+        "<div><span>Order placed</span></div><div><span>January 23, 2025</span></div>",
+        '<span class="order-date">January 23, 2025</span>',
+    ],
+)
+def test_subscription_charge_date_outranks_other_dates(other: str) -> None:
+    for date_html in (other + SUBSCRIPTION_DATE, SUBSCRIPTION_DATE + other):
+        assert _parse_one(_order_page(date_html=date_html)).placed == _dt.date(2026, 1, 23)
 
 
 def test_sanitizer_keeps_subscription_labels() -> None:
@@ -406,8 +416,25 @@ def test_unreadable_digital_order_page_does_not_lose_the_other_orders(route: Any
             _details_url(D1): route,
         }
     )
-    records, warnings = _list(t)
+    progress: list[int] = []
+    records, warnings = _list(t, progress_callback=lambda loaded, _limit: progress.append(loaded))
     assert _order_ids(records) == [R1]
+    assert [code for code, _ in warnings] == ["digital_orders_skipped"]
+    assert progress == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("digital_cards", [[_card(D1)], []], ids=["both-lists", "main-list-only"])
+def test_unreadable_digital_order_on_the_main_list_is_also_skipped(digital_cards: list[str]) -> None:
+    t = _transport(
+        {
+            U_MAIN: _list_page(_card(D1), _card(D2)),
+            U_DIGITAL: _list_page(*digital_cards),
+            _details_url(D1): "<html><head><title>Order Details</title></head><body><p>New layout</p></body></html>",
+            _details_url(D2): _order_page(D2),
+        }
+    )
+    records, warnings = _list(t)
+    assert _order_ids(records) == [D2]
     assert [code for code, _ in warnings] == ["digital_orders_skipped"]
 
 
@@ -433,9 +460,11 @@ _UNSUPPORTED_NEXT = '<ul class="a-pagination"><li class="a-last"><button>Next</b
 def test_unreadable_digital_list_keeps_the_main_orders_and_warns(route: Any) -> None:
     t = _transport({U_MAIN: MAIN_ONE, U_DIGITAL: route, U_R1: _fixture_html("order_details_standard.html")})
     for since in ("2026-01-01", None):
-        records, warnings = _list(t, since=since)
+        progress: list[int] = []
+        records, warnings = _list(t, since=since, progress_callback=lambda loaded, _limit: progress.append(loaded))
         assert _order_ids(records) == [R1]
         assert [code for code, _ in warnings] == ["digital_orders_incomplete"]
+        assert progress == [1, 2, 3, 4]
 
 
 _WRONG_CARD = _card("111-7777777-7777777", date="March 3, 2025")
@@ -461,6 +490,25 @@ def test_digital_year_that_is_not_applied_is_not_read(route: Any) -> None:
         assert t.visited_urls == [U_MAIN, U_DIGITAL, U_DIGITAL_2025]
         assert records == ()
         assert [code for code, _ in warnings] == ["digital_orders_incomplete"]
+
+
+@pytest.mark.parametrize("selected", ["months-3", "year-2026"])
+@pytest.mark.parametrize("page_2_selected", ["year-2025", "same"])
+def test_every_page_of_the_first_digital_view_keeps_its_time_range(selected: str, page_2_selected: str) -> None:
+    same = page_2_selected == "same"
+    u_next = f"{U_DIGITAL}&startIndex=10"
+    next_link = '<a rel="next" href="/your-orders/orders?orderFilter=digital&amp;startIndex=10">Next</a>'
+    t = _transport(
+        {
+            U_DIGITAL: _list_page(_card(D1), selected=selected, extra=next_link),
+            u_next: _list_page(_card(D2), selected=selected if same else page_2_selected),
+            _details_url(D1): _order_page(D1),
+            _details_url(D2): _order_page(D2),
+        }
+    )
+    records, warnings = _list(t)
+    assert _order_ids(records) == ([D1, D2] if same else [D1])
+    assert [code for code, _ in warnings] == ([] if same else ["digital_orders_incomplete"])
 
 
 @pytest.mark.parametrize(
