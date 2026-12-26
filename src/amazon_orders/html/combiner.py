@@ -776,7 +776,11 @@ def _merge_order_views(
             )
 
     # Time-varying `status` picks newest non-unknown observation across views; other scalars follow precedence
-    placed = next((v.placed for v in ordered_views if v.placed is not None), None)
+    # A subscription charge date outranks any other date, whichever page shows it.
+    placed = next(
+        (v.placed for v in ordered_views if v.placed is not None and v.placed_is_charge_date),
+        next((v.placed for v in ordered_views if v.placed is not None), None),
+    )
     views_newest_first = sorted(
         ordered_views,
         key=lambda v: (

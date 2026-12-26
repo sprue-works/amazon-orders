@@ -212,6 +212,8 @@ def test_subscription_date_layouts_on_pages_and_cards(date_html: str) -> None:
         "<div><span>Next subscription charged on February 23, 2026</span></div>",
         "<div>Next <span>subscription charged on</span> <span>February 23, 2026</span></div>",
         "<div><span>Next</span><span>Subscription charged on</span><span>February 23, 2026</span></div>",
+        "<div><span>Next</span><span><span>Subscription charged on</span><span>February 23, 2026</span></span></div>",
+        "<div>Previous</div><div><span>Subscription charged on</span> <span>December 23, 2025</span></div>",
         "<div><span>Subscription charged on</span></div><div><span>Renews February 23, 2026</span></div>",
         "<div><span>Subscription charged on a later date. Renews February 23, 2026</span></div>",
     ],
@@ -231,6 +233,18 @@ def test_other_dates_near_the_subscription_label_are_not_used(date_html: str) ->
 def test_subscription_charge_date_outranks_other_dates(other: str) -> None:
     for date_html in (other + SUBSCRIPTION_DATE, SUBSCRIPTION_DATE + other):
         assert _parse_one(_order_page(date_html=date_html)).placed == _dt.date(2026, 1, 23)
+
+
+def test_subscription_charge_date_outranks_other_dates_across_the_page_and_the_card() -> None:
+    first_ordered = "<p>Subscription first ordered on January 23, 2025</p>"
+    outside = _order_page(date_html=first_ordered).replace(
+        '<div id="orderDetails">', f'<div>{SUBSCRIPTION_DATE}</div><div id="orderDetails">'
+    )
+    assert _parse_one(outside).placed == _dt.date(2026, 1, 23)
+    t = _transport({U_DIGITAL: _list_page(_card(D1)), _details_url(D1): _order_page(date_html=first_ordered)})
+    records, warnings = _list(t, before="2026-02-01")
+    assert [r.data.placed for r in records if isinstance(r.data, OrderData)] == [_dt.date(2026, 1, 23)]
+    assert warnings == []
 
 
 def test_sanitizer_keeps_subscription_labels() -> None:
@@ -285,6 +299,19 @@ def test_css_order_details_link_counts_as_a_transaction_order_link_and_is_kept_b
     assert _needs_hydration_wait(ready) is False
 
 
+@pytest.mark.parametrize("path", ["order-details-promo", "order-details/edit", "order-details"])
+def test_css_order_details_link_without_an_order_id_is_not_a_payment(path: str) -> None:
+    promo = (
+        f'<div id="cpefront-mpo-widget"><a href="/gp/css/{path}"><div>Jan 23, 2026</div>'
+        "<div>Promotional credit</div><div>Prime Visa</div><div>+$5.00</div></a>{}</div>"
+    )
+    assert _needs_hydration_wait(promo.format("")) is True
+    charge = f'<a href="{_details_url(D1)}"><div>Jan 23, 2026</div><div>Prime Visa</div><div>-$10.90</div></a>'
+    page = "<html><head><title>Your Payments - Transactions</title></head><body>" + promo.format(charge) + "</body></html>"
+    rows = parse_page(PageDocument(html=page, observed_at=OBS_T1)).transactions
+    assert [row.kind for row in rows] == ["charge"]
+
+
 # ---------------------------------------------------------------------------
 # Live source: reading the Digital Orders list
 # ---------------------------------------------------------------------------
@@ -330,6 +357,21 @@ def test_digital_list_uses_years_dates_and_paging_of_the_range() -> None:
     records, warnings = _list(t, since="2025-02-01", before="2025-12-01")
     assert t.visited_urls == [U_MAIN, U_DIGITAL, U_DIGITAL_2025, p2, _details_url(D1), _details_url(D2), U_TX]
     assert _order_ids(records) == [D1, D2]
+    assert warnings == []
+
+
+def test_preselected_digital_year_outside_the_range_is_not_paged() -> None:
+    next_link = '<a rel="next" href="/your-orders/orders?orderFilter=digital&amp;startIndex=10">Next</a>'
+    t = _transport(
+        {
+            U_DIGITAL: _list_page(_card(D1), selected="year-2026", extra=next_link),
+            U_DIGITAL_2025: _list_page(_card(D2, date="May 23, 2025"), selected="year-2025"),
+            _details_url(D2): _order_page(D2, date_html="<div><span>Subscription charged on May 23, 2025</span></div>"),
+        }
+    )
+    records, warnings = _list(t, since="2025-01-01", before="2026-01-01")
+    assert t.visited_urls == [U_MAIN, U_DIGITAL, U_DIGITAL_2025, _details_url(D2), U_TX]
+    assert _order_ids(records) == [D2]
     assert warnings == []
 
 
@@ -396,6 +438,22 @@ def test_digital_order_on_the_main_list_without_a_link_is_never_guessed() -> Non
     records, warnings = _list(t)
     assert _order_ids(records) == [D1]
     assert warnings == []
+
+
+@pytest.mark.parametrize("link", ["details", None])
+def test_order_on_both_lists_is_only_opened_through_a_card_link(link: str | None) -> None:
+    other = "111-5555555-5555555"
+    t = _transport(
+        {
+            U_MAIN: _list_page(_card(other, link=None)),
+            U_DIGITAL: _list_page(_card(other, link=link)),
+            _details_url(other): _order_page(other),
+        }
+    )
+    records, warnings = _list(t)
+    assert t.visited_urls == [U_MAIN, U_DIGITAL, *([_details_url(other), U_TX] if link else [])]
+    assert _order_ids(records) == ([other] if link else [])
+    assert [code for code, _ in warnings] == ([] if link else ["digital_orders_skipped"])
 
 
 @pytest.mark.parametrize(
@@ -513,8 +571,12 @@ def test_every_page_of_the_first_digital_view_keeps_its_time_range(selected: str
 
 @pytest.mark.parametrize(
     "extra",
-    [_UNSUPPORTED_NEXT, '<a rel="next" href="/your-orders/orders?startIndex=10">Next</a>'],
-    ids=["button", "leaves-the-digital-list"],
+    [
+        _UNSUPPORTED_NEXT,
+        '<a rel="next" href="/your-orders/orders?startIndex=10">Next</a>',
+        '<a rel="next" href="?orderFilter=digital&amp;timeFilter=year-2025&amp;startIndex=10">Next</a>',
+    ],
+    ids=["button", "leaves-the-digital-list", "other-time-range"],
 )
 def test_digital_orders_already_read_are_kept_when_paging_stops(extra: str) -> None:
     t = _transport({U_DIGITAL: _list_page(_card(D1), extra=extra), _details_url(D1): _order_page()})
