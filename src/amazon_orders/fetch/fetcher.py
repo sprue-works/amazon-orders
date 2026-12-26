@@ -120,8 +120,8 @@ class _ListCrawl:
     digital: bool = False  # True while the Digital Orders list is being read
     matching_orders: list[tuple[str, str]] = field(default_factory=list)
     seen_order_ids: set[str] = field(default_factory=set)
+    digital_order_ids: set[str] = field(default_factory=set)
     unlinked_order_ids: set[str] = field(default_factory=set)
-    digital_list_order_ids: set[str] = field(default_factory=set)
     read_doc_ids: set[int] = field(default_factory=set)
 
 
@@ -550,6 +550,7 @@ class _FetchSession:
         self._progress_callback = progress_callback
         self._date_scoped = date_scoped
         self._pages_loaded = 0
+        self._pages_reported = 0
         self._total_bytes = 0
         self._counter = 0
         self._tx_stream_counter = 0
@@ -560,7 +561,13 @@ class _FetchSession:
         self._tx_stream_counter += 1
         return self._tx_stream_counter
 
+    def report_unreadable_page(self) -> None:
+        """Report a loaded page that the run goes on without, so that the progress count has no gap."""
+        if self._pages_reported < self._pages_loaded:
+            self._report_progress()
+
     def _report_progress(self) -> None:
+        self._pages_reported = self._pages_loaded
         if self._progress_callback is not None:
             self._progress_callback(self._pages_loaded, self._max_pages)
 
@@ -1107,11 +1114,13 @@ class BrowserPageFetcher:
             # Keep undated cards (`placed is None`) as candidates so their details page
             # can supply the authoritative placement date before query-layer filtering.
             order_id = order_view.order_id
+            if crawl.digital or order_id.startswith("D"):
+                crawl.digital_order_ids.add(order_id)
             if order_id in crawl.seen_order_ids:
                 continue
             detail_url = card_detail_urls.get(order_id)
             if detail_url is None:
-                if crawl.digital or order_id.startswith("D"):
+                if order_id in crawl.digital_order_ids:
                     # The address of a digital order would be a guess, and a wrong guess can start a
                     # cooldown. Another page may still show a card with a link.
                     crawl.unlinked_order_ids.add(order_id)
@@ -1119,8 +1128,6 @@ class BrowserPageFetcher:
                 detail_url = build_order_details_url(self._marketplace, order_id)
             crawl.seen_order_ids.add(order_id)
             crawl.unlinked_order_ids.discard(order_id)
-            if crawl.digital:
-                crawl.digital_list_order_ids.add(order_id)
             crawl.matching_orders.append((order_id, detail_url))
         return page_dates
 
@@ -1184,7 +1191,7 @@ class BrowserPageFetcher:
                         source_label=hist_doc.source_label,
                     ) from None
                 tf_state = _inspect_time_filter(link_soup)
-                if tf_state.rolling_text_filter is not None:
+                if tf_state.rolling_text_filter not in (None, expected_time_filter):
                     raise BrowserFetchError(
                         "incomplete_history_window",
                         "Order history year page fell back to a rolling time window.",
@@ -1199,7 +1206,12 @@ class BrowserPageFetcher:
                         "Order history page did not activate the requested year timeFilter.",
                         source_label=hist_doc.source_label,
                     ) from None
-                if crawl.digital and url_tf is None and not tf_state.present:
+                if (
+                    crawl.digital
+                    and _YEAR_FILTER_RE.fullmatch(expected_time_filter) is not None
+                    and url_tf is None
+                    and not tf_state.present
+                ):
                     raise BrowserFetchError(
                         "incomplete_history_window",
                         "Nothing on the Digital Orders page confirms the requested year.",
@@ -1365,6 +1377,7 @@ class BrowserPageFetcher:
                     start_url=start_url,
                     since_val=since_val,
                     before_val=before_val,
+                    expected_time_filter=selected if crawl.digital else None,
                     initial_page=(first_doc, final_first_url, first_parsed, first_soup),
                 )
                 if selected_year is not None:
@@ -1426,6 +1439,7 @@ class BrowserPageFetcher:
             if not _is_unreadable_page(exc):
                 raise
             digital_list_incomplete = True
+            session.report_unreadable_page()
             # Keep only the pages that passed every check. The others may list unrelated orders.
             session.docs[main_doc_count:] = [
                 doc for doc in session.docs[main_doc_count:] if id(doc) in crawl.read_doc_ids
@@ -1445,8 +1459,9 @@ class BrowserPageFetcher:
                     detail_url=detail_url,
                 )
             except (BrowserFetchError, HtmlParseError) as exc:
-                if order_id not in crawl.digital_list_order_ids or not _is_unreadable_page(exc):
+                if order_id not in crawl.digital_order_ids or not _is_unreadable_page(exc):
                     raise
+                session.report_unreadable_page()
                 del session.docs[doc_count:]
                 skipped_order_ids.add(order_id)
                 continue

@@ -334,6 +334,7 @@ _PLACED_DATE_LABEL_RE = re.compile(
 
 # Subscription orders show this instead. Only a date right after the label counts.
 _SUBSCRIPTION_DATE_LABEL_RE = re.compile(r"\Asubscription\s+charged\s+on\s*:?\s*", re.IGNORECASE)
+_OTHER_CHARGE_BEFORE_LABEL_RE = re.compile(r"\b(?:next|upcoming|future|previous|last)\s*:?\Z", re.IGNORECASE)
 _LEADING_DATE_RE = re.compile(_EXACT_DATE_ONLY_RE.pattern.removesuffix(r"\Z") + r"(?!\d)", _EXACT_DATE_ONLY_RE.flags)
 
 # Quantity & cancelled quantity (explicit quantity markers only)
@@ -1171,6 +1172,10 @@ def _extract_order_id_from_page(soup: BeautifulSoup | Tag, *, source_label: str 
 
 
 def _extract_placed_date(container: Tag, *, prefer_dmy: bool = False) -> _dt.date | None:
+    charged = _extract_subscription_date(container, prefer_dmy=prefer_dmy)
+    if charged is not None:
+        return charged
+
     el = container.select_one(
         ".order-date, .placed-date, [data-component='order-date'], [data-testid='order-date']"
     )
@@ -1207,7 +1212,7 @@ def _extract_placed_date(container: Tag, *, prefer_dmy: bool = False) -> _dt.dat
                 dt = _parse_date(sib_txt, prefer_dmy=prefer_dmy)
                 if dt is not None:
                     return dt
-    return _extract_subscription_date(container, prefer_dmy=prefer_dmy)
+    return None
 
 
 def _extract_subscription_date(container: Tag, *, prefer_dmy: bool) -> _dt.date | None:
@@ -1216,7 +1221,7 @@ def _extract_subscription_date(container: Tag, *, prefer_dmy: bool) -> _dt.date 
             continue
         txt = _norm_space(tag.get_text(" ", strip=True))
         label = _SUBSCRIPTION_DATE_LABEL_RE.match(txt)
-        if label is None:
+        if label is None or _OTHER_CHARGE_BEFORE_LABEL_RE.search(_preceding_sibling_text(tag)) is not None:
             continue
         value = txt[label.end() :]
         if not value:
