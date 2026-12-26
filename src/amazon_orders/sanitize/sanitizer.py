@@ -393,6 +393,7 @@ _CANONICAL_UI_LABELS: tuple[str, ...] = (
     "Credit",
     "Pending",
     "Completed",
+    "Charged",
     "Cancelled",
     "Canceled",
     "Delivered",
@@ -620,7 +621,7 @@ _MONTH_TO_NUM: dict[str, int] = {
 _MONTH_NAMES = "|".join(sorted(_MONTH_TO_NUM.keys(), key=len, reverse=True))
 _DATE_ISO_RE = re.compile(r"\A(?P<y>(?:19|20)\d{2})-(?P<m>0[1-9]|1[0-2])-(?P<d>0[1-9]|[12]\d|3[01])\Z", re.ASCII)
 _DATE_MDY_TEXT_RE = re.compile(
-    rf"\A(?P<mon>{_MONTH_NAMES})\s+(?P<d>[1-9]|[12]\d|3[01])(?:,\s*(?P<y>(?:19|20)\d{{2}}))?\Z",
+    rf"\A(?P<mon>{_MONTH_NAMES})\s+(?P<d>0?[1-9]|[12]\d|3[01])(?:,\s*(?P<y>(?:19|20)\d{{2}}))?\Z",
     re.IGNORECASE | re.ASCII,
 )
 _DATE_DMY_TEXT_RE = re.compile(
