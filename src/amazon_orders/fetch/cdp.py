@@ -1091,6 +1091,8 @@ class _MainDocumentHttpTracker:
 
     def note_page(self, url: str, html: str = "", *, max_html_chars: int = 0) -> None:
         """Remember only whether the tab is now on an unrecognized page, in case the load fails later."""
+        if not url.strip().lower().startswith(("http:", "https:")):
+            return  # `about:blank` or a browser error page says nothing about where Amazon sent the tab
         self.unrecognized_redirect = self.marketplace is not None and is_unrecognized_redirect(
             url, html, marketplace=self.marketplace, max_html_chars=max_html_chars
         )
