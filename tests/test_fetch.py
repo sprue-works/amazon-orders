@@ -4045,6 +4045,8 @@ def test_i34_stop_writes_cooldown_and_next_run_never_connects(
         (U_HIST, '<form action="/%63heckpoint/validate"></form>'),
         (U_HIST, '<form action="/-/en/checkpoint/validate"></form>'),
         ("https://www.amazon.com/ap/signin", '<base href="/checkpoint/"><form action="validate"></form>'),
+        ("https://www.amazon.com/ap/signin", '<base href="http://["><form action="/checkpoint/validate"></form>'),
+        ("https://www.amazon.com/signin", '<form action="checkpoint/validate"></form>'),
         (U_HIST, '<div id="tmms-challenge"></div>'),
         (U_HIST, '<form id="checkpointForm"></form>'),
         (U_HIST, '<input type="checkbox" id="c"><label for="c">I am <b>human</b></label>'),
@@ -4140,6 +4142,8 @@ def test_i34_marker_text_in_order_content_or_hidden_does_not_count(title: str) -
         f"<script>const page = '{CHECKPOINT_PAGE}'</script>",
         '<form action="/gp/buyagain?next=/checkpoint/validate"></form>',
         '<form action="/gp/checkpoint-guide/"></form>',
+        '<form action="checkpoint/save"><button>Save</button></form>',
+        '<base href="/checkpoint/"><form><button>Save</button></form>',
     ]
     for html in pages:
         check_fetched_page(FetchedPage(url=U_HIST, html=html, observed_at=OBS_T1), marketplace="www.amazon.com")
@@ -4262,6 +4266,10 @@ def test_i34_verification_words_alone_are_sign_in_only_at_a_recognized_address(t
         "<title>Amazon Sign-In</title><p>Hello</p>",
         '<form action="/challenge"><h1>Sign in</h1><input name="user"><button>Continue</button></form>',
         '<form action="/challenge"><input type="email" autocomplete="username"><button>Continue</button></form>',
+        '<form action="/challenge"><label>Username <input name="username"></label><button>Go</button></form>',
+        '<form action="/challenge"><input name="who"><input type="submit" value="Sign in"></form>',
+        '<form action="/verify">Enter the OTP we sent <input name="code"><button>Continue</button></form>',
+        '<form action="/verify"><input name="otp" inputmode="numeric"><button>Continue</button></form>',
         '<h1>Two-Step Verification</h1><form action="/verify"><label>Enter the code we sent to your phone'
         '<input name="code" inputmode="numeric"></label><button>Continue</button></form>',
     ],
