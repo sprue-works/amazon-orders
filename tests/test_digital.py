@@ -342,6 +342,57 @@ def test_order_in_both_lists_is_opened_and_reported_once() -> None:
     assert warnings == []
 
 
+def _invoice_url(order_id: str) -> str:
+    return f"{BASE}/gp/css/summary/print.html?orderID={order_id}"
+
+
+def _order_page_with_invoice(order_id: str) -> str:
+    return _order_page(order_id, extra=f'<a href="{_invoice_url(order_id)}">View or Print invoice</a>')
+
+
+@pytest.mark.parametrize("on_main_list", [False, True])
+def test_digital_order_invoice_is_not_opened(on_main_list: bool) -> None:
+    cards = _list_page(_card(D1))
+    t = _transport(
+        {
+            (U_MAIN if on_main_list else U_DIGITAL): cards,
+            (U_DIGITAL if on_main_list else U_MAIN): _list_page(),
+            _details_url(D1): _order_page_with_invoice(D1),
+        }
+    )
+    records, warnings = _list(t)
+    assert t.visited_urls == [U_MAIN, U_DIGITAL, _details_url(D1), U_TX]
+    (order,) = [r.data for r in records if isinstance(r.data, OrderData)]
+    assert order.placed == _dt.date(2026, 1, 23)
+    assert order.coverage.totals is not None and order.coverage.totals.state == "complete"
+    assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "complete"
+    assert warnings == []
+
+
+def test_other_invoices_are_still_opened() -> None:
+    page = _order_page_with_invoice(R1)
+    invoice = _order_page(R1).replace("Order Details", "Printable Invoice").replace("orderDetails", "printable-invoice")
+    t = _transport(
+        {
+            U_MAIN: _list_page(_card(R1)),
+            U_DIGITAL: _list_page(),
+            _details_url(R1): page,
+            _invoice_url(R1): invoice,
+        }
+    )
+    records, warnings = _list(t)
+    assert t.visited_urls == [U_MAIN, U_DIGITAL, _details_url(R1), _invoice_url(R1), U_TX]
+    assert _order_ids(records) == [R1]
+    assert warnings == []
+
+    # `get` still opens the invoice of a digital order.
+    url = f"{BASE}/gp/your-account/order-details?orderID={D1}"
+    t = _transport({url: _order_page_with_invoice(D1), _invoice_url(D1): invoice.replace(R1, D1)})
+    with _fast_fetcher(t) as fetcher:
+        fetcher.fetch_order_pages(D1)
+    assert t.visited_urls == [url, _invoice_url(D1), U_TX]
+
+
 def test_digital_list_uses_years_dates_and_paging_of_the_range() -> None:
     p2 = f"{U_DIGITAL_2025}&startIndex=10"
     next_link = '<ul class="a-pagination"><li class="a-last"><a href="/your-orders/orders?timeFilter=year-2025&amp;orderFilter=digital&amp;startIndex=10">Next</a></li></ul>'
