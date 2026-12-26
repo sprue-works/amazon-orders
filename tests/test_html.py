@@ -3904,7 +3904,9 @@ def test_unreadable_group_date_leaves_row_undated(bad_date: str) -> None:
     assert _dates_and_statuses(page) == [("2026-01-11", "completed"), (None, "completed")]
 
 
-@pytest.mark.parametrize("header", ["Something new", "Not yet completed", ""])
+@pytest.mark.parametrize(
+    "header", ["Something new", "Not yet completed", "Unable to complete", "Not authorized", ""]
+)
 def test_unfamiliar_group_header_stays_unknown(header: str) -> None:
     page = _payments_page(
         _group_header("Completed"),
@@ -3938,6 +3940,17 @@ def test_group_header_is_nearer_than_an_outer_section_heading() -> None:
         ("<span>Declined</span>", ("2026-01-11", "failed")),
         ("<span>Not completed</span>", ("2026-01-11", "unknown")),
         ("<span>Pending</span><span>Declined</span>", ("2026-01-11", "unknown")),
+        ("<span>Pending<span></span></span>", ("2026-01-11", "pending")),
+        ("<p>Pending</p>", ("2026-01-11", "pending")),
+        ("<span>Not charged</span>", ("2026-01-11", "unknown")),
+        ("<span>Not <b>charged</b></span>", ("2026-01-11", "unknown")),
+        ("<span>Payment declined</span>", ("2026-01-11", "unknown")),
+        ("<span>Status: Pending</span>", ("2026-01-11", "unknown")),
+        ("<span>Status: Completed</span>", ("2026-01-11", "completed")),
+        ('<span class="tx-date"></span><span>Jan 08, 2026</span>', ("2026-01-08", "completed")),
+        ("<span>Jan 8</span>", (None, "completed")),
+        ("<span>Jan 08 2026</span>", (None, "completed")),
+        ("<span>8 January</span>", (None, "completed")),
     ],
 )
 def test_date_or_status_inside_the_row_wins(extra: str, expected: tuple[str | None, str]) -> None:
@@ -3994,3 +4007,61 @@ def test_identical_charges_under_one_group_date_stay_two(with_general_page: bool
         pages.append(_payments_page(*[_widget_row("Jan 11, 2026", "-$3.00")] * 2, observed_at=OBS_T2))
     charges = [r.data for r in parse_pages(pages) if isinstance(r.data, ChargeData)]
     assert [(c.date, c.amount.amount) for c in charges] == [(_dt.date(2026, 1, 11), Decimal("-3.00"))] * 2
+
+
+@pytest.mark.parametrize(
+    ("later_group", "expected"),
+    [
+        (_group_box(_group_row("-$20.00")), "unknown"),
+        (_group_box("<h2>Pending</h2>", _group_row("-$20.00")), "pending"),
+        (f"<section><h2>Pending</h2>{_group_row('-$20.00')}</section>", "pending"),
+        (
+            '<div class="a-box a-box-title"><span>Pending</span></div>' + _group_box(_group_row("-$20.00")),
+            "unknown",
+        ),
+        (f'<div>{_group_header("Pending")}{_group_row("-$5.00")}</div>{_group_row("-$20.00")}', "unknown"),
+    ],
+)
+def test_group_status_never_carries_past_the_next_box_or_group(later_group: str, expected: str) -> None:
+    page = _payments_page(
+        _group_header("Completed"),
+        _group_box(_group_date("January 11, 2026"), _group_row("-$3.00")),
+        later_group,
+    )
+    rows = _dates_and_statuses(page)
+    assert rows[0] == ("2026-01-11", "completed")
+    assert rows[-1] == (None, expected)
+
+
+@pytest.mark.parametrize("attrs_and_heading", [("", "<h3>Pending</h3>"), (' data-status="pending"', "")])
+def test_section_status_inside_the_group_is_nearer_than_its_header(attrs_and_heading: tuple[str, str]) -> None:
+    attrs, heading = attrs_and_heading
+    page = _payments_page(
+        _group_header("Completed"),
+        f'<div class="a-box"{attrs}>{heading}{_group_date("January 11, 2026")}{_group_row("-$3.00")}</div>',
+    )
+    assert _dates_and_statuses(page) == [("2026-01-11", "pending")]
+
+
+def test_data_status_on_a_grouped_row_wins_even_when_unfamiliar() -> None:
+    row = _group_row("-$3.00").replace("component-container\">", "component-container\" data-status=\"On its way\">")
+    page = _payments_page(_group_header("Completed"), _group_box(_group_date("January 11, 2026"), row))
+    assert _dates_and_statuses(page) == [("2026-01-11", "unknown")]
+
+
+@pytest.mark.parametrize("grouped_first", [True, False])
+@pytest.mark.parametrize("order_text", ["113-2222222-2222222", "113-2222222-2222222, 113-3333333-3333333"])
+def test_same_day_charges_for_different_orders_stay_two(grouped_first: bool, order_text: str) -> None:
+    grouped = _payments_page(
+        _group_header("Completed"), _group_box(_group_date("January 11, 2026"), _group_row("-$3.00", order=order_text))
+    )
+    general = _payments_page(_widget_row("Jan 11, 2026", "-$3.00"), observed_at=OBS_T2)
+    assert [ol.order_id for ol in parse_page(grouped).transactions[0].order_links] == order_text.split(", ")
+    records = parse_pages([grouped, general] if grouped_first else [general, grouped])
+    assert len([r for r in records if isinstance(r.data, ChargeData)]) == 2
+
+
+def test_rows_on_a_page_without_group_blocks_are_unchanged() -> None:
+    page = _payments_page(_group_box("January 11, 2026", _group_row("-$3.00", extra="<span>Charged</span>")))
+    (row,) = parse_page(page).transactions
+    assert (row.date, row.status, row.order_links) == (None, "unknown", ())
