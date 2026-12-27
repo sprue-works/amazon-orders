@@ -6,12 +6,15 @@ import datetime as _dt
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
 import amazon_orders.fetch.cdp as cdp
+import amazon_orders.fetch.fetcher as fetcher_mod
 from amazon_orders.contract import SnapshotRecord
 from amazon_orders.fetch import BrowserFetchError, BrowserPageFetcher
+from amazon_orders.fetch.transport import FetchedPage
 from amazon_orders.html.errors import HtmlParseError
 from amazon_orders.query import get_order_snapshots, list_snapshots
 
@@ -435,3 +438,54 @@ def test_a_list_that_another_address_led_to_is_not_loaded_again(tmp_path: Path) 
     pages = {**pages, U_R1: _details(tx_href="/cpe/yourpayments/transactions?ref_=od"), u_ref: STEPS[0]["html"]}
     run = Run(tmp_path, STEPS, pages=pages, redirects={U_TX: u_ref})
     assert (run.error, run.charges, run.warnings) == (None, [], [WARNING])
+
+
+def test_a_list_that_reaches_back_during_the_delay_is_not_scrolled_again(tmp_path: Path) -> None:
+    # The January 2 row arrives by itself after the first scroll was read.
+    run = Run(tmp_path, [STEPS[0], {**STEPS[1], "next_after": "html"}, STEPS[2], STEPS[3]])
+    assert (run.error, run.scrolls, run.charges, run.warnings) == (None, 1, ["-43.20"], [])
+    # The delay was already spent, so the second scroll stays counted.
+    assert run.progress == [1, 2, 3, 4, 5, 6]
+    assert run.clock.sleeps == [5.0] * 5
+
+
+def test_rows_that_arrive_during_the_delay_do_not_hide_a_scroll_without_new_rows(tmp_path: Path) -> None:
+    more = _step([*ROWS_2, _row("January 10, 2026", "-$8.00")])
+    run = Run(tmp_path, [STEPS[0], {**STEPS[1], "next_after": "html"}, more])
+    assert (run.error, run.scrolls, run.warnings) == (None, 2, [WARNING])
+    assert run.progress == [1, 2, 3, 4, 5, 6]
+
+
+def test_request_addresses_seen_while_scrolling_are_not_kept() -> None:
+    tracker = cdp._MainDocumentHttpTracker(session_id="S1", main_frame_id="F1")
+    tracker.marketplace = "www.amazon.com"
+    tracker.scrolling = True
+    urlsplit.cache_clear()
+    for i in range(3):
+        url = f"{BASE}/data?secret={i}"
+        for event in (_request(f"r{i}", url), _response(429 if i else 200, url=url, req_id=f"r{i}")):
+            tracker.observe({"sessionId": "S1", **event})
+    assert tracker.objection is not None
+    assert urlsplit.cache_info().currsize == 0
+    assert "secret" not in repr(vars(tracker))
+
+
+def test_only_the_marketplace_host_counts_while_scrolling() -> None:
+    tracker = cdp._MainDocumentHttpTracker(session_id="S1", main_frame_id="F1")
+    tracker.marketplace = "www.amazon.com"
+    for url in ("https://WWW.amazon.com:443/x", BASE, f"{BASE}?a=1"):
+        assert tracker._is_marketplace_url(url)
+    for url in ("https://www.amazon.com.example.com/", "https://wwwxamazon.com/", f"https://example.com/{BASE}", None):
+        assert not tracker._is_marketplace_url(url)
+
+
+def test_only_the_latest_page_is_kept_while_scrolling() -> None:
+    session = fetcher_mod._FetchSession.__new__(fetcher_mod._FetchSession)
+    session._marketplace, session._pages_loaded, session._max_pages = "www.amazon.com", 0, 60
+    session._mark_load_ended = session._report_progress = session._wait_for_pacing = lambda: None  # type: ignore
+    kept: list[FetchedPage] = []
+    decide = session._scroll_decider(_dt.date.fromisoformat(SINCE), kept)
+    for step, waited in ((STEPS[0], False), (STEPS[0], True), (STEPS[1], False)):
+        page = FetchedPage(url=U_TX, html=step["html"], observed_at="2026-01-21T00:00:00Z")
+        assert decide(page, waited)
+        assert kept == [page]

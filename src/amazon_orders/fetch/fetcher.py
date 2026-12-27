@@ -618,7 +618,7 @@ class _FetchSession:
         self, canonical: str, *, scroll_since: _dt.date | None = None
     ) -> tuple[FetchedPage, int]:
         """Load one page and check it, first scrolling its transactions list back to `scroll_since`."""
-        kept: list[FetchedPage] = []
+        kept: list[FetchedPage] = []  # at most one
         try:
             if scroll_since is not None and isinstance(self._transport, ScrollingBrowserTransport):
                 raw_page = self._transport.fetch_and_scroll(
@@ -626,7 +626,7 @@ class _FetchSession:
                     check_page=self._check_loaded_page,
                     should_scroll=self._scroll_decider(scroll_since, kept),
                 )
-                raw_page = kept[-1] if kept else raw_page
+                raw_page = kept[0] if kept else raw_page
             else:
                 raw_page = self._transport.fetch_url(canonical)
         finally:
@@ -634,22 +634,25 @@ class _FetchSession:
         self._pages_loaded += 1
         return raw_page, self._check_loaded_page(raw_page)
 
-    def _scroll_decider(self, since: _dt.date, kept: list[FetchedPage]) -> Callable[[FetchedPage], bool]:
-        """Return the decision that runs after the load and after each scroll of the general transactions list.
+    def _scroll_decider(self, since: _dt.date, kept: list[FetchedPage]) -> Callable[[FetchedPage, bool], bool]:
+        """Return `should_scroll` for the general transactions list (see `ScrollingBrowserTransport`).
 
-        Before it agrees to another scroll, it counts the page, reports progress and waits for the usual delay.
-        The last page is left to the caller to count. The page to use is the last one in `kept`: a page is left
-        out if the list lost rows at the same address.
+        When it first agrees to a scroll, it counts the page, reports progress and waits for the usual delay.
+        That page stays counted if the scroll turns out not to be needed after the delay. The last page is left
+        to the caller to count. `kept` holds the page to use: the latest one, unless the list lost rows at the
+        same address.
         """
-        previous_rows = 0
+        kept_rows = 0
+        scrolled_rows = 0  # rows there were at the last scroll
 
-        def _should_scroll(page: FetchedPage) -> bool:
-            nonlocal previous_rows
+        def _should_scroll(page: FetchedPage, waited: bool) -> bool:
+            nonlocal kept_rows, scrolled_rows
             self._mark_load_ended()
             row_count = _count_list_rows(page.html)
-            if kept and row_count < previous_rows and page.url.split("#")[0] == kept[-1].url.split("#")[0]:
+            if kept and row_count < kept_rows and page.url.split("#")[0] == kept[0].url.split("#")[0]:
                 return False
-            kept.append(page)
+            kept[:] = [page]
+            kept_rows = row_count
             try:
                 final_url = validate_amazon_url(
                     page.url, marketplace=self._marketplace, allowed_kinds=("related_transactions",)
@@ -675,11 +678,13 @@ class _FetchSession:
             if (
                 not self.transactions_incomplete
                 or parsed.transactions[-1].date is None
-                or row_count <= previous_rows
-                or self._pages_loaded + 1 >= self._max_pages
+                or row_count <= scrolled_rows
+                or (not waited and self._pages_loaded + 1 >= self._max_pages)
             ):
                 return False
-            previous_rows = row_count
+            if waited:
+                scrolled_rows = row_count
+                return True
             self._pages_loaded += 1
             self._report_progress()
             self._wait_for_pacing()

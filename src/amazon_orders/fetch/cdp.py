@@ -1206,10 +1206,8 @@ class _MainDocumentHttpTracker:
     def _is_marketplace_url(self, url: Any) -> bool:
         if self.marketplace is None or not isinstance(url, str):
             return False
-        try:
-            return (urlsplit(url).hostname or "").lower() == self.marketplace
-        except ValueError:
-            return False
+        # Not `urlsplit`: it caches the addresses it parses, and request addresses must not be kept.
+        return re.match(rf"https?://{re.escape(self.marketplace)}(:\d+)?([/?#]|$)", url, re.IGNORECASE) is not None
 
     def _observe_response(self, params: dict[str, Any], req_id: str | None) -> None:
         if req_id is not None:
@@ -1611,9 +1609,9 @@ class CdpBrowserTransport:
         url: str,
         *,
         check_page: Callable[[FetchedPage], object],
-        should_scroll: Callable[[FetchedPage], bool],
+        should_scroll: Callable[[FetchedPage, bool], bool],
     ) -> FetchedPage:
-        """Like `fetch_url`, but scroll the transactions list to its end while `should_scroll(page)` agrees.
+        """Like `fetch_url`, but scroll the transactions list to its end while `should_scroll` agrees.
 
         Each scroll is one plain scroll of the list's own box, followed by a bounded wait for new rows.
         """
@@ -1624,7 +1622,7 @@ class CdpBrowserTransport:
         url: str,
         *,
         check_page: Callable[[FetchedPage], object] = lambda _page: None,
-        should_scroll: Callable[[FetchedPage], bool] | None = None,
+        should_scroll: Callable[[FetchedPage, bool], bool] | None = None,
     ) -> FetchedPage:
         safe_url = _validate_navigation_target_url(url)
         tracker = _MainDocumentHttpTracker()
@@ -1658,7 +1656,7 @@ class CdpBrowserTransport:
         safe_url: str,
         tracker: _MainDocumentHttpTracker,
         check_page: Callable[[FetchedPage], object],
-        should_scroll: Callable[[FetchedPage], bool] | None,
+        should_scroll: Callable[[FetchedPage, bool], bool] | None,
     ) -> FetchedPage:
         ws = self._ensure_connected()
         deadline = time.monotonic() + self._navigation_timeout
@@ -1990,15 +1988,16 @@ class CdpBrowserTransport:
                 return page
             list_url = state.get("url")
             check_page(page)
-            while should_scroll(page):
-                # The tab may have changed or moved during the delay, so read and check it before scrolling.
+            while should_scroll(page, False):
+                # The tab may have changed or moved during the delay, so read, check and decide again.
                 state = _wait_for_list(0, list_url, wait=0.0)
                 tracker.scrolling = True
                 page = _read_again()
-                if state.get("rows") is not None and state.get("url") == list_url:
-                    _list_state(scroll=True)
-                    _wait_for_list(state["rows"] + 1, list_url, wait=_SCROLL_ROWS_WAIT_SECONDS)
-                    page = _read_again()
+                if not should_scroll(page, True) or state.get("rows") is None or state.get("url") != list_url:
+                    break
+                _list_state(scroll=True)
+                _wait_for_list(state["rows"] + 1, list_url, wait=_SCROLL_ROWS_WAIT_SECONDS)
+                page = _read_again()
             return page
         except BaseException as exc:
             primary_error = exc
