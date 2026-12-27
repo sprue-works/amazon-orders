@@ -266,6 +266,7 @@ class FakeLoopbackCdpServer:
     ) -> None:
         # What a page with a scrollable list looks like after the load and after each scroll. Each step has
         # `html` and `rows`, and may have `url`, `ready` (false while loading) and `events` that the scroll causes.
+        # `next_after` ("html" or "state") moves on to the next step by itself once that has been read.
         self._scroll_steps = dict(scroll_steps or {})
         self.scrolls: list[str] = []
         self._pages = {U_DIGITAL_LIST: (U_DIGITAL_LIST, EMPTY_DIGITAL_LIST_HTML), **pages}
@@ -687,6 +688,8 @@ class FakeLoopbackCdpServer:
                         if is_list_script
                         else {"url": page_url, "html": step["html"]}
                     )
+                    if step.get("next_after") == ("state" if is_list_script else "html"):
+                        scroll_positions[tid] = scroll_positions.get(tid, 0) + 1
                 self._send_json_text(
                     conn,
                     {

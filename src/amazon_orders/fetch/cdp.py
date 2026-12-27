@@ -1147,12 +1147,15 @@ class _MainDocumentHttpTracker:
             self._observe_extra_info(params, req_id)
 
     def _observe_request(self, params: dict[str, Any], req_id: str) -> None:
-        if params.get("type") != "Document":
-            return
-        if self.main_frame_id is None or params.get("frameId") != self.main_frame_id:
-            return
         req = params.get("request")
         req_url = req.get("url") if isinstance(req, dict) else None
+        is_main = (
+            params.get("type") == "Document"
+            and self.main_frame_id is not None
+            and params.get("frameId") == self.main_frame_id
+        )
+        if not is_main and not (self.scrolling and self._is_marketplace_url(req_url)):
+            return
         if isinstance(req_url, str) and req_url.strip().lower() == "about:blank":
             return
         if len(self._known_main_request_ids) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
@@ -1906,57 +1909,74 @@ class CdpBrowserTransport:
                 )
 
             def _list_state(*, scroll: bool = False) -> dict[str, Any]:
-                state = self._evaluate(
-                    ws,
-                    _TRANSACTION_LIST_JS % ("true" if scroll else "false"),
-                    session_id=session_id,
-                    deadline=time.monotonic() + self._navigation_timeout,
-                    event_sink=pending_events,
-                )
+                try:
+                    state = self._evaluate(
+                        ws,
+                        _TRANSACTION_LIST_JS % ("true" if scroll else "false"),
+                        session_id=session_id,
+                        deadline=time.monotonic() + self._navigation_timeout,
+                        event_sink=pending_events,
+                    )
+                except BrowserFetchError as exc:
+                    if exc.code != "cdp_command_failed":
+                        raise
+                    state = None  # the tab is moving to another page
                 _check_pending_terminal_events()
                 return state if isinstance(state, dict) else {}
 
-            def _scroll_list() -> FetchedPage:
-                """Scroll the list to its end once, wait a bounded time for new rows, and read the page."""
-                rows_deadline = time.monotonic() + _SCROLL_ROWS_WAIT_SECONDS
-                scroll_deadline = rows_deadline + self._navigation_timeout
-                # This also handles everything the tab reported since the last read, before scrolling again.
-                before = _list_state()
-                tracker.scrolling = True
-                ready = True
-                if before.get("rows") is not None:
-                    _list_state(scroll=True)
-                    while True:
-                        time.sleep(_HYDRATION_POLL_INTERVAL_SECONDS)
-                        try:
-                            state = _list_state()
-                        except BrowserFetchError as exc:
-                            if exc.code != "cdp_command_failed":
-                                raise
-                            state = {}  # the tab is moving to another page
-                        ready = state.get("ready") is True
-                        now = time.monotonic()
-                        changed = any(state.get(key) != before.get(key) for key in ("rows", "url"))
-                        if (ready and (changed or now >= rows_deadline)) or now >= scroll_deadline:
-                            break
-                url_val, html_val = self._extract_dom(
+            def _wait_for_list(min_rows: int, url: Any, *, wait: float) -> dict[str, Any]:
+                """Wait until the page is loaded and, for up to `wait` seconds, until it has `min_rows` or moved."""
+                rows_deadline = time.monotonic() + wait
+                while True:
+                    state = _list_state()
+                    now = time.monotonic()
+                    if state.get("ready") is True and (
+                        (state.get("rows") or 0) >= min_rows or state.get("url") != url or now >= rows_deadline
+                    ):
+                        return state
+                    if now >= rows_deadline + self._navigation_timeout:
+                        _check_extracted_page(*_read_dom())
+                        raise BrowserFetchError(
+                            "browser_timeout",
+                            "Timed out waiting for the page to load while scrolling the transactions list.",
+                        ) from None
+                    time.sleep(_HYDRATION_POLL_INTERVAL_SECONDS)
+
+            def _read_dom() -> tuple[str, str]:
+                return self._extract_dom(
                     ws,
                     session_id=session_id,
                     deadline=time.monotonic() + self._navigation_timeout,
                     event_sink=pending_events,
                 )
-                if not ready:
-                    _check_extracted_page(url_val, html_val)
-                    raise BrowserFetchError(
-                        "browser_timeout",
-                        "Timed out waiting for the page to load after scrolling the transactions list.",
-                    ) from None
-                return _finish_page(url_val, html_val, deadline=time.monotonic() + self._navigation_timeout)
+
+            def _scroll_list(page: FetchedPage, last: dict[str, Any]) -> tuple[FetchedPage, dict[str, Any]]:
+                """Scroll the list to its end once, wait a bounded time for new rows, and read the page.
+
+                `last` is the state of the list when `page` was read.
+                """
+                # This also handles everything the tab reported since the last read, before scrolling again.
+                # The tab may have moved or reloaded meanwhile, and then there may be nothing to scroll.
+                state = _wait_for_list(0, last.get("url"), wait=0.0)
+                tracker.scrolling = True
+                if state.get("rows") is not None and state.get("url") == last.get("url"):
+                    _list_state(scroll=True)
+                    min_rows = max(state["rows"], last["rows"]) + 1
+                    state = _wait_for_list(min_rows, last.get("url"), wait=_SCROLL_ROWS_WAIT_SECONDS)
+                new_page = _finish_page(*_read_dom(), deadline=time.monotonic() + self._navigation_timeout)
+                if (
+                    state.get("rows") is not None
+                    and state["rows"] < last["rows"]
+                    and state.get("url") == last.get("url")
+                ):
+                    return page, last  # the list lost rows, so keep those it had
+                return new_page, state
 
             page = _finish_page(final_url, html_text, deadline=deadline)
             if should_scroll is not None:
-                while _list_state().get("rows") is not None and should_scroll(page):
-                    page = _scroll_list()
+                state = _list_state()
+                while state.get("rows") is not None and should_scroll(page):
+                    page, state = _scroll_list(page, state)
             return page
         except BaseException as exc:
             primary_error = exc
