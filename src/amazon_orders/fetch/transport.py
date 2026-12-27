@@ -142,8 +142,8 @@ class ScrollingBrowserTransport(BrowserTransport, Protocol):
 class SignInBrowserTransport(BrowserTransport, Protocol):
     """Optional extra: a transport whose browser can stay open for the user to sign in."""
 
-    def open_for_sign_in(self, url: str) -> None:
-        """Show `url` in a window and keep the browser open after `close`."""
+    def open_for_sign_in(self, url: str, *, check_page: Callable[[FetchedPage], object]) -> None:
+        """Load `url` in a window and keep the browser open after `close`, unless `check_page` raises."""
         ...
 
 

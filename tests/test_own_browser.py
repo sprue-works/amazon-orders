@@ -36,7 +36,6 @@ CAPTCHA_HTML = (
 PAGES = {U_MAIN: _history(R1), U_R1: _details(), U_TX: STEPS[0]["html"]}
 BACKGROUND_TAB = {"url": "about:blank", "background": True}
 WINDOW = {"url": "about:blank", "background": True, "newWindow": True}
-SIGN_IN_WINDOW = {"url": U_MAIN, "background": True, "newWindow": True}
 
 
 def _profile() -> Path:
@@ -297,8 +296,8 @@ def test_a_killed_run_does_not_block_the_next(beta: FakeBeta, capsys: pytest.Cap
     server = beta.start()
     script = (
         "import sys, time\n"
-        "sys.platform = 'darwin'\n"
         "from amazon_orders.fetch.own_browser import OwnBrowserTransport\n"
+        "sys.platform = 'darwin'\n"
         "OwnBrowserTransport(launcher=lambda _args: sys.exit('nothing to open')).fetch_url(sys.argv[1])\n"
         "print('ready', flush=True)\n"
         "time.sleep(60)\n"
@@ -369,12 +368,13 @@ def test_another_system_never_touches_a_browser(
     assert server.connections_accepted == 0
 
 
+@pytest.mark.parametrize("written", ["", "/devtools/browser/i"])
 def test_a_port_file_that_is_still_being_written_does_not_cause_a_launch(
-    beta: FakeBeta, capsys: pytest.CaptureFixture[str]
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], written: str
 ) -> None:
     beta.writes_port_file = False
     server = beta.start()
-    beta.write_port_file(server.port, "")
+    beta.write_port_file(server.port, written)
     timer = threading.Timer(0.2, beta.write_port_file, (server.port, server.browser_path))
     timer.start()
     assert _run(capsys, *LIST)[0] == 0
@@ -383,8 +383,9 @@ def test_a_port_file_that_is_still_being_written_does_not_cause_a_launch(
     assert server.has_quit
 
 
-def test_a_running_browser_that_answers_late_is_used(
-    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failure", ["browser_timeout", "browser_unreachable", "invalid_cdp_response"])
+def test_a_running_browser_that_fails_to_answer_once_is_used(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     server = beta.start()
     connect = cdp.CdpBrowserTransport.connect
@@ -393,13 +394,28 @@ def test_a_running_browser_that_answers_late_is_used(
     def _slow_first(self: cdp.CdpBrowserTransport, *, deadline: float) -> None:
         attempts.append(deadline)
         if len(attempts) == 1:
-            raise BrowserFetchError("browser_timeout", "slow")
+            raise BrowserFetchError(failure, "no answer")
         connect(self, deadline=deadline)
 
     monkeypatch.setattr(cdp.CdpBrowserTransport, "connect", _slow_first)
     assert _run(capsys, *LIST)[0] == 0
     assert beta.launches == []
     assert server.has_quit
+
+
+def test_a_running_browser_that_never_answers_gives_a_warning(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _frozen(_self: cdp.CdpBrowserTransport, *, deadline: float) -> None:
+        raise BrowserFetchError("browser_timeout", "no answer")
+
+    beta.start()
+    beta.error = BrowserFetchError("browser_launch_failed", "not opened")
+    monkeypatch.setattr(cdp.CdpBrowserTransport, "connect", _frozen)
+    code, _out, err = _run(capsys, *LIST)
+    assert code == 1
+    assert "error [browser_launch_failed]" in err
+    assert err.count("warning [browser_maybe_open]") == 1
 
 
 def test_malformed_json_at_a_leftover_address_is_not_a_browser(
@@ -543,6 +559,30 @@ def test_one_failed_connection_does_not_count_as_quit(beta: FakeBeta, monkeypatc
     assert beta.servers[0].has_quit
 
 
+@pytest.mark.parametrize("ignores", [False, True])
+def test_only_a_refused_connection_counts_as_quit(
+    beta: FakeBeta, monkeypatch: pytest.MonkeyPatch, ignores: bool
+) -> None:
+    beta.server_args["ignore_quit"] = ignores
+    warnings: list[str] = []
+    transport = own_browser.OwnBrowserTransport(warning_callback=lambda code, _message: warnings.append(code))
+    transport.fetch_url(U_MAIN)
+    connect = socket.socket.connect
+    resets = iter([True] * (1000 if ignores else 1))
+
+    class _ResettingSocket(socket.socket):
+        def connect(self, address: Any) -> None:
+            if next(resets, False):
+                raise ConnectionResetError
+            connect(self, address)
+
+    monkeypatch.setattr(socket, "socket", _ResettingSocket)
+    transport.close()
+    assert beta.servers[0].quit_requests >= 1
+    assert beta.servers[0].has_quit is not ignores
+    assert warnings == (["browser_still_open"] if ignores else [])
+
+
 def _ctrl_c_during_quit(monkeypatch: pytest.MonkeyPatch) -> None:
     quit_browser = cdp.CdpBrowserTransport.quit_browser
 
@@ -616,7 +656,7 @@ def test_only_a_sign_in_keeps_the_browser_open_and_the_next_run_quits_it(
     assert "stays open" in err and "run the command again" in err
     assert "warning" not in err
     [server] = beta.servers
-    assert server.created_params == [BACKGROUND_TAB, SIGN_IN_WINDOW]
+    assert server.created_params == [BACKGROUND_TAB, WINDOW]
     assert server.closed_targets == server.created_targets[:1]
     assert clock.sleeps == [5.0]  # the usual delay before the window's page load
     assert server.quit_requests == 0
@@ -636,8 +676,44 @@ def test_a_sign_in_page_met_later_in_the_run_keeps_the_browser_open(
     code, _out, err = _run(capsys, *LIST)
     assert code == 1
     assert "stays open" in err
-    assert beta.servers[0].created_params[-1] == SIGN_IN_WINDOW
+    assert beta.servers[0].created_params[-1] == WINDOW
     assert beta.servers[0].quit_requests == 0
+
+
+@pytest.mark.parametrize(
+    ("status", "html", "code"),
+    [
+        (429, "", "http_429"),
+        (503, "", "http_503"),
+        (200, CAPTCHA_HTML, "captcha_detected"),
+    ],
+)
+def test_an_objection_in_the_sign_in_window_starts_the_cooldown_and_quits(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], status: int, html: str, code: str
+) -> None:
+    beta.pages[U_R1] = SIGN_IN_HTML
+    beta.pages[U_MAIN] = html or PAGES[U_MAIN]
+    beta.server_args["page_responses"] = {U_MAIN: (status, {})}
+    exit_code, out, err = _run(capsys, "get", R1, "--source", "browser")
+    assert (exit_code, out) == (1, "")
+    assert f"error [{code}]" in err
+    assert "in cooldown until" in err
+    assert "stays open" not in err
+    assert beta.servers[0].created_params == [BACKGROUND_TAB, WINDOW]
+    assert beta.servers[0].has_quit
+
+
+def test_an_unknown_page_in_the_sign_in_window_starts_the_cooldown_and_quits(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str]
+) -> None:
+    beta.pages[U_R1] = SIGN_IN_HTML
+    server = beta.start()
+    server._pages[U_MAIN] = ("https://www.amazon.com/some/unknown/page", "<html><body>Hello</body></html>")
+    exit_code, _out, err = _run(capsys, "get", R1, "--source", "browser")
+    assert exit_code == 1
+    assert "error [unrecognized_redirect]" in err
+    assert resolve_default_cooldown_path().exists()
+    assert server.has_quit
 
 
 def test_ctrl_c_before_the_sign_in_window_opens_quits_the_browser(
@@ -655,7 +731,7 @@ def test_ctrl_c_before_the_sign_in_window_opens_quits_the_browser(
 def test_a_sign_in_window_that_does_not_open_quits_the_browser(
     beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _fail(_self: Any, _url: str) -> None:
+    def _fail(_self: Any, _url: str, **_kwargs: Any) -> None:
         raise BrowserFetchError("cdp_command_failed", "no window")
 
     beta.pages[U_MAIN] = SIGN_IN_HTML

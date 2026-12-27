@@ -117,6 +117,7 @@ class OwnBrowserTransport:
         self._lock_fd: int | None = None  # the open profile folder, locked for this run
         self._browser: CdpBrowserTransport | None = None
         self._launched = False
+        self._unanswered = False  # something listens at the browser's port, but does not answer as it should
         self._keep_open = False
         self._closed = False
 
@@ -134,9 +135,9 @@ class OwnBrowserTransport:
         """Load `url` in a visible window, because Amazon does not load older charges in a hidden tab."""
         return self._connected().fetch_and_scroll(url, check_page=check_page, should_scroll=should_scroll)
 
-    def open_for_sign_in(self, url: str) -> None:
-        """Show `url` in a window and keep the browser open after this run."""
-        self._connected().open_window(url)
+    def open_for_sign_in(self, url: str, *, check_page: Callable[[FetchedPage], object]) -> None:
+        """Load `url` in a window and keep the browser open after this run, unless `check_page` raises."""
+        self._connected().open_window(url, check_page=check_page)
         self._keep_open = True
 
     def close(self) -> None:
@@ -228,7 +229,8 @@ class OwnBrowserTransport:
     def _find_browser(self, *, wait: float, starting: bool) -> bool:
         """Connect to the browser named in the port file, trying for up to `wait` seconds.
 
-        Unless it is `starting`, stop as soon as it is clear that no browser is running there.
+        Unless it is `starting`, stop as soon as it is clear that no browser is running there: there is no
+        port file, or nothing listens at its port.
         """
         assert self._profile_dir is not None
         deadline = time.monotonic() + wait
@@ -244,7 +246,8 @@ class OwnBrowserTransport:
                     browser.connect(deadline=deadline)
                 except BrowserFetchError as exc:
                     browser.close()
-                    unclear = exc.code == "browser_timeout"
+                    unclear = not browser.is_gone(deadline=deadline)
+                    self._unanswered = unclear and exc.code != "browser_replaced"
                 else:
                     self._browser = browser
                     return True
@@ -255,10 +258,10 @@ class OwnBrowserTransport:
     def _quit(self) -> None:
         deadline = time.monotonic() + _QUIT_WAIT_SECONDS
         if self._browser is None and not self._find_browser(wait=_QUIT_WAIT_SECONDS, starting=self._launched):
-            if self._launched:
+            if self._launched or self._unanswered:
                 self._warn(
                     "browser_maybe_open",
-                    "Chrome Beta was started but did not answer; if it opens, quit it by hand, "
+                    "Chrome Beta did not answer and may still be starting or open; if it is, quit it by hand, "
                     "or the next run will use it.",
                 )
             return

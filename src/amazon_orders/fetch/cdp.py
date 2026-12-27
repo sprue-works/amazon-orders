@@ -1406,22 +1406,25 @@ class CdpBrowserTransport:
         """Connect to the browser now instead of at the first page load."""
         self._ensure_connected(deadline=deadline)
 
-    def open_window(self, url: str) -> None:
-        """Open `url` in a new visible window, without focus, and leave it open."""
-        safe_url = _validate_navigation_target_url(url)
-        ws = self._ensure_connected()
-        self._create_target(ws, safe_url, window=True, deadline=time.monotonic() + self._navigation_timeout)
+    def open_window(self, url: str, *, check_page: Callable[[FetchedPage], object]) -> None:
+        """Load `url` like `fetch_url`, but in a visible window that stays open unless the load or check fails."""
+        self._fetch(url, check_page=check_page, keep_open=True)
+
+    def is_gone(self, *, deadline: float) -> bool:
+        """Return whether the browser's port refuses connections. No other failure proves that it quit."""
+        address = (self._cdp_endpoint.host, self._cdp_endpoint.port)
+        try:
+            socket.create_connection(address, timeout=_time_left(deadline)).close()
+        except ConnectionRefusedError:
+            return True
+        except OSError:
+            pass
+        return False
 
     def quit_browser(self, *, timeout: float) -> bool:
         """Ask the browser to quit, and return whether it was gone within `timeout` seconds."""
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                _connect_loopback(self._cdp_endpoint, timeout=_time_left(deadline)).close()
-            except BrowserFetchError as exc:
-                if exc.code == "browser_unreachable":
-                    return True  # nothing listens there any more
-                continue
+        while True:
             try:
                 ws = self._ensure_connected(deadline=deadline)
                 self._send_command(ws, "Browser.close", deadline=deadline)
@@ -1430,8 +1433,11 @@ class CdpBrowserTransport:
             except BrowserFetchError as exc:
                 if exc.code == "browser_replaced":
                     return True
+            if self.is_gone(deadline=deadline):
+                return True
+            if time.monotonic() >= deadline:
+                return False
             time.sleep(min(_QUIT_POLL_SECONDS, _time_left(deadline)))
-        return False
 
     def _create_target(self, ws: _LoopbackWebSocket, url: str, *, window: bool, deadline: float) -> str:
         """Open a background tab, or a window that is visible but does not take the focus."""
@@ -1688,6 +1694,7 @@ class CdpBrowserTransport:
         *,
         check_page: Callable[[FetchedPage], object] = lambda _page: None,
         should_scroll: Callable[[FetchedPage, bool], bool] | None = None,
+        keep_open: bool = False,
     ) -> FetchedPage:
         safe_url = _validate_navigation_target_url(url)
         tracker = _MainDocumentHttpTracker()
@@ -1695,7 +1702,7 @@ class CdpBrowserTransport:
         tracker.marketplace = host if host in KNOWN_MARKETPLACE_HOSTS else None
         self._tracker = tracker
         try:
-            page = self._fetch_in_ephemeral_tab(safe_url, tracker, check_page, should_scroll)
+            page = self._fetch_in_ephemeral_tab(safe_url, tracker, check_page, should_scroll, keep_open)
         except BaseException as exc:
             # Single exit for failures: an HTTP 429/503 seen at any point outranks whatever ended
             # the load (navigation error, timeout, crash, oversized page, tab cleanup, Ctrl-C).
@@ -1722,6 +1729,7 @@ class CdpBrowserTransport:
         tracker: _MainDocumentHttpTracker,
         check_page: Callable[[FetchedPage], object],
         should_scroll: Callable[[FetchedPage, bool], bool] | None,
+        keep_open: bool,
     ) -> FetchedPage:
         ws = self._ensure_connected()
         deadline = time.monotonic() + self._navigation_timeout
@@ -1729,7 +1737,7 @@ class CdpBrowserTransport:
         target_id = self._create_target(
             ws,
             "about:blank",
-            window=self._scroll_in_window and should_scroll is not None,
+            window=keep_open or (self._scroll_in_window and should_scroll is not None),
             deadline=deadline,
         )
 
@@ -2040,6 +2048,8 @@ class CdpBrowserTransport:
                 return page
 
             page = _finish_page(final_url, html_text, deadline=deadline)
+            if keep_open:
+                check_page(page)
             if should_scroll is None:
                 return page
             state = _list_state()
@@ -2063,7 +2073,8 @@ class CdpBrowserTransport:
             raise
         finally:
             try:
-                self._close_target_verified(target_id)
+                if primary_error is not None or not keep_open:
+                    self._close_target_verified(target_id)
             except Exception as cleanup_exc:
                 self._reset_ws()
                 if primary_error is None:
