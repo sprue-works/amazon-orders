@@ -538,6 +538,13 @@ class FakeLoopbackCdpServer:
                 target_urls[tid] = params.get("url", "about:blank")
                 self._send_json_text(conn, {"id": cmd_id, "result": {"targetId": tid}})
 
+            elif method == "Target.getTargets":
+                with self._lock:
+                    still_open = [tid for tid in self.created_targets if tid not in self.closed_targets]
+                infos = [{"targetId": tid, "type": "page"} for tid in still_open]
+                infos.append({"targetId": "worker", "type": "service_worker"})
+                self._send_json_text(conn, {"id": cmd_id, "result": {"targetInfos": infos}})
+
             elif method == "Target.attachToTarget":
                 tid = params["targetId"]
                 sid = f"session-{tid}"
