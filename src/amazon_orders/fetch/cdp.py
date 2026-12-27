@@ -69,6 +69,7 @@ DEFAULT_CONNECT_TIMEOUT_SECONDS = 5.0
 DEFAULT_NAVIGATION_TIMEOUT_SECONDS = 30.0
 _CLOSE_TARGET_TIMEOUT_SECONDS = 5.0
 _TIMEOUT_DOM_PROBE_SECONDS = 1.0
+_QUIT_POLL_SECONDS = 0.1
 _MAX_VERSION_BODY_BYTES = 1_048_576  # 1 MiB cap for /json/version
 _VERSION_READ_CHUNK_BYTES = 16_384
 _MAX_WS_HEADER_BYTES = 65_536  # 64 KiB cap for HTTP 101 handshake headers
@@ -1314,8 +1315,16 @@ class CdpBrowserTransport:
         connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         navigation_timeout_seconds: float = DEFAULT_NAVIGATION_TIMEOUT_SECONDS,
         max_html_bytes: int = DEFAULT_MAX_HTML_BYTES,
+        browser_path: str | None = None,
+        scroll_in_window: bool = False,
     ) -> None:
+        """`browser_path` is the only browser to accept at `cdp_url` (any by default).
+
+        `scroll_in_window` makes `fetch_and_scroll` use a visible window instead of a background tab.
+        """
         self._cdp_endpoint = validate_cdp_url(cdp_url)
+        self._browser_path = browser_path
+        self._scroll_in_window = scroll_in_window
         self._connect_timeout = _validate_positive_timeout(
             connect_timeout_seconds, name="connect_timeout_seconds"
         )
@@ -1374,12 +1383,55 @@ class CdpBrowserTransport:
             self._cdp_endpoint,
             timeout=timeout,
         )
+        if self._browser_path is not None and ws_endpoint.path != self._browser_path:
+            raise BrowserFetchError(
+                "browser_unreachable",
+                "The expected browser is no longer running at the local browser CDP endpoint.",
+            ) from None
         self._ws = _LoopbackWebSocket(
             ws_endpoint,
             connect_timeout=timeout,
             max_message_bytes=self._max_ws_message_bytes,
         )
         return self._ws
+
+    def connect(self) -> None:
+        """Connect to the browser now instead of at the first page load."""
+        self._ensure_connected()
+
+    def open_window(self, url: str) -> None:
+        """Open `url` in a new visible window, without focus, and leave it open."""
+        safe_url = _validate_navigation_target_url(url)
+        ws = self._ensure_connected()
+        self._create_target(ws, safe_url, window=True, deadline=time.monotonic() + self._navigation_timeout)
+
+    def quit_browser(self, *, timeout: float) -> bool:
+        """Ask the browser to quit, and return whether it stopped answering within `timeout` seconds."""
+        deadline = time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                ws = self._ensure_connected(timeout_override=remaining)
+                self._send_command(ws, "Browser.close", deadline=deadline)
+                while True:  # until the browser drops the connection
+                    self._recv_json_message(ws, deadline=deadline)
+            except BrowserFetchError as exc:
+                if exc.code == "browser_unreachable":
+                    return True
+            time.sleep(min(_QUIT_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+        return False
+
+    def _create_target(self, ws: _LoopbackWebSocket, url: str, *, window: bool, deadline: float) -> str:
+        """Open a background tab, or a window that is visible but does not take the focus."""
+        params: dict[str, Any] = {"url": url, "background": True}
+        if window:
+            params["newWindow"] = True
+        target_id = self._send_command(ws, "Target.createTarget", params, deadline=deadline).get("targetId")
+        if not isinstance(target_id, str) or not target_id:
+            raise BrowserFetchError(
+                "cdp_protocol_error",
+                "Local browser failed to create an ephemeral tab.",
+            ) from None
+        return target_id
 
     def _recv_json_message(self, ws: _LoopbackWebSocket, *, deadline: float) -> dict[str, Any]:
         """Read one CDP message, reducing every event on arrival so headers are never buffered.
@@ -1661,18 +1713,12 @@ class CdpBrowserTransport:
         ws = self._ensure_connected()
         deadline = time.monotonic() + self._navigation_timeout
 
-        create_res = self._send_command(
+        target_id = self._create_target(
             ws,
-            "Target.createTarget",
-            {"url": "about:blank", "background": True},
+            "about:blank",
+            window=self._scroll_in_window and should_scroll is not None,
             deadline=deadline,
         )
-        target_id = create_res.get("targetId")
-        if not isinstance(target_id, str) or not target_id:
-            raise BrowserFetchError(
-                "cdp_protocol_error",
-                "Local browser failed to create an ephemeral tab.",
-            ) from None
 
         primary_error: BaseException | None = None
         try:

@@ -26,13 +26,13 @@ from amazon_orders.contract import SnapshotRecord, serialize_jsonl
 from amazon_orders.fetch import (
     BrowserFetchError,
     BrowserPageFetcher,
-    DEFAULT_CDP_URL,
     DEFAULT_MARKETPLACE,
     DEFAULT_MAX_PAGES,
     DEFAULT_PAGE_DELAY_SECONDS,
     MAX_PAGES_CEILING,
     MAX_PAGE_DELAY_SECONDS,
     MIN_PAGE_DELAY_SECONDS,
+    OwnBrowserTransport,
     validate_amazon_order_id,
     validate_cdp_url,
     validate_marketplace,
@@ -141,8 +141,8 @@ app = cyclopts.App(
     help=(
         "Stateless Amazon order history CLI emitting v1 UTF-8 JSON Lines snapshots "
         "exclusively on stdout. Reads local HTML captures (--from, --html-dir, "
-        "AMAZON_ORDERS_HTML_DIR) or live pages from an owner-signed-in local browser "
-        "over loopback CDP (--source browser, --cdp-url, AMAZON_ORDERS_CDP_URL). "
+        "AMAZON_ORDERS_HTML_DIR) or live pages from Chrome Beta, which it opens and "
+        "quits itself (--source browser), or from a browser you started (--cdp-url, AMAZON_ORDERS_CDP_URL). "
         "Exit codes: 0 success, 1 runtime/browser/parse/not-found error, 2 usage/argument "
         "error, 130 interrupted."
     ),
@@ -330,9 +330,8 @@ def _resolve_browser_source(
     max_pages: int | None = None,
     delay: float | None = None,
 ) -> BrowserPageFetcher:
-    if cdp_url is not None:
-        effective_cdp_url = cdp_url
-    else:
+    effective_cdp_url = cdp_url
+    if effective_cdp_url is None:
         env_cdp = os.environ.get(ENV_CDP_URL)
         if env_cdp is not None and "\x00" in env_cdp:
             raise QueryArgumentError(
@@ -341,13 +340,12 @@ def _resolve_browser_source(
             ) from None
         if env_cdp is not None and env_cdp.strip():
             effective_cdp_url = env_cdp
-        else:
-            effective_cdp_url = DEFAULT_CDP_URL
 
-    try:
-        validate_cdp_url(effective_cdp_url)
-    except BrowserFetchError as exc:
-        raise QueryArgumentError("invalid_cdp_url", exc.message) from None
+    if effective_cdp_url is not None:
+        try:
+            validate_cdp_url(effective_cdp_url)
+        except BrowserFetchError as exc:
+            raise QueryArgumentError("invalid_cdp_url", exc.message) from None
 
     effective_marketplace = DEFAULT_MARKETPLACE
     if marketplace is not None:
@@ -362,6 +360,10 @@ def _resolve_browser_source(
     effective_delay = DEFAULT_PAGE_DELAY_SECONDS if parsed_delay is None else parsed_delay
 
     return BrowserPageFetcher(
+        # Without an address, the tool uses a browser of its own, opened at the first page load.
+        transport=(
+            OwnBrowserTransport(warning_callback=_write_stderr_warning) if effective_cdp_url is None else None
+        ),
         cdp_url=effective_cdp_url,
         marketplace=effective_marketplace,
         max_pages=effective_max_pages,
@@ -524,7 +526,7 @@ def get_command(
         str | None,
         cyclopts.Parameter(
             name="--source",
-            help="Page source mode: 'local' (saved HTML) or 'browser' (local loopback CDP).",
+            help="Page source mode: 'local' (saved HTML) or 'browser' (live pages).",
         ),
     ] = None,
     from_paths: Annotated[
@@ -547,7 +549,10 @@ def get_command(
         str | None,
         cyclopts.Parameter(
             name="--cdp-url",
-            help=f"Loopback HTTP Chrome DevTools Protocol URL (overrides {ENV_CDP_URL}, default {DEFAULT_CDP_URL}).",
+            help=(
+                "Loopback HTTP Chrome DevTools Protocol URL of a browser you started "
+                f"(overrides {ENV_CDP_URL}; without either, the tool opens and quits Chrome Beta itself)."
+            ),
         ),
     ] = None,
     marketplace: Annotated[
@@ -628,7 +633,7 @@ def list_command(
         str | None,
         cyclopts.Parameter(
             name="--source",
-            help="Page source mode: 'local' (saved HTML) or 'browser' (local loopback CDP).",
+            help="Page source mode: 'local' (saved HTML) or 'browser' (live pages).",
         ),
     ] = None,
     from_paths: Annotated[
@@ -651,7 +656,10 @@ def list_command(
         str | None,
         cyclopts.Parameter(
             name="--cdp-url",
-            help=f"Loopback HTTP Chrome DevTools Protocol URL (overrides {ENV_CDP_URL}, default {DEFAULT_CDP_URL}).",
+            help=(
+                "Loopback HTTP Chrome DevTools Protocol URL of a browser you started "
+                f"(overrides {ENV_CDP_URL}; without either, the tool opens and quits Chrome Beta itself)."
+            ),
         ),
     ] = None,
     marketplace: Annotated[
