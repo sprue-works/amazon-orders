@@ -126,13 +126,14 @@ class ScrollingBrowserTransport(BrowserTransport, Protocol):
         url: str,
         *,
         check_page: Callable[[FetchedPage], object],
-        should_scroll: Callable[[FetchedPage], bool],
+        should_scroll: Callable[[FetchedPage, bool], bool],
     ) -> FetchedPage:
         """Load `url` like `fetch_url`, then scroll its transactions list to the end while `should_scroll` agrees.
 
-        `should_scroll` gets the page as it is after the load and after each scroll, and it may wait. The page
-        is read again before each scroll. `check_page` gets every page read and raises to end the load.
-        Neither is called for a page without a scrollable transactions list.
+        `should_scroll(page, waited)` is asked twice for each scroll. The first time, `waited` is false, and it
+        waits for the delay if it agrees. Then the page is read again, and it is asked about that one with
+        `waited` true. `check_page` gets every page read and raises to end the load. Neither is called for a
+        page without a scrollable transactions list.
         """
         ...
 
