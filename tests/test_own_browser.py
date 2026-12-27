@@ -583,6 +583,21 @@ def test_only_a_refused_connection_counts_as_quit(
     assert warnings == (["browser_still_open"] if ignores else [])
 
 
+def test_no_free_socket_while_quitting_gives_a_warning(beta: FakeBeta, monkeypatch: pytest.MonkeyPatch) -> None:
+    warnings: list[str] = []
+    transport = own_browser.OwnBrowserTransport(warning_callback=lambda code, _message: warnings.append(code))
+    transport.fetch_url(U_MAIN)
+    assert transport._browser is not None
+    transport._browser._reset_ws()
+
+    def _no_socket(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("no buffer space available")
+
+    monkeypatch.setattr(socket, "socket", _no_socket)
+    transport.close()
+    assert warnings == ["browser_still_open"]
+
+
 def _ctrl_c_during_quit(monkeypatch: pytest.MonkeyPatch) -> None:
     quit_browser = cdp.CdpBrowserTransport.quit_browser
 
@@ -714,6 +729,32 @@ def test_an_unknown_page_in_the_sign_in_window_starts_the_cooldown_and_quits(
     assert "error [unrecognized_redirect]" in err
     assert resolve_default_cooldown_path().exists()
     assert server.has_quit
+
+
+@pytest.mark.parametrize(
+    "page",
+    [("https://other.example/sign-in", SIGN_IN_HTML), (U_MAIN, "")],
+    ids=["another-site", "empty"],
+)
+def test_a_sign_in_window_without_an_amazon_page_quits_the_browser(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], page: tuple[str, str]
+) -> None:
+    beta.pages[U_R1] = SIGN_IN_HTML
+    server = beta.start()
+    server._pages[U_MAIN] = page
+    code, _out, err = _run(capsys, "get", R1, "--source", "browser")
+    assert code == 1
+    assert "error [auth_required]" in err
+    assert "stays open" not in err and "run the command again" in err
+    assert server.has_quit
+    assert not resolve_default_cooldown_path().exists()
+
+
+def test_a_sign_in_window_may_show_the_order_list(beta: FakeBeta, capsys: pytest.CaptureFixture[str]) -> None:
+    beta.pages[U_R1] = SIGN_IN_HTML
+    _code, _out, err = _run(capsys, "get", R1, "--source", "browser")
+    assert "stays open" in err
+    assert beta.servers[0].quit_requests == 0
 
 
 def test_ctrl_c_before_the_sign_in_window_opens_quits_the_browser(
