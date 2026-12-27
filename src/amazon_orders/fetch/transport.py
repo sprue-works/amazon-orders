@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -116,7 +117,21 @@ class BrowserTransport(Protocol):
         ...
 
 
+@runtime_checkable
+class ScrollingBrowserTransport(BrowserTransport, Protocol):
+    """Optional extra: a transport that can scroll the transactions list before the page is read."""
+
+    def fetch_and_scroll(self, url: str, *, should_scroll: Callable[[FetchedPage], bool]) -> FetchedPage:
+        """Load `url` like `fetch_url`, then scroll its transactions list to the end while `should_scroll` agrees.
+
+        `should_scroll` gets the page as it is after the load and after each scroll. It may wait, and it may
+        raise to end the load. It is not called for a page without a scrollable transactions list.
+        """
+        ...
+
+
 __all__ = [
     "BrowserTransport",
     "FetchedPage",
+    "ScrollingBrowserTransport",
 ]

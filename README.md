@@ -87,8 +87,8 @@ AMAZON_ORDERS_CDP_URL=http://127.0.0.1:9222 uv run --frozen amazon-orders list \
 
 **Security & fail-closed guarantees:**
 - **Loopback-only CDP:** `--cdp-url` / `AMAZON_ORDERS_CDP_URL` accept only loopback HTTP endpoints (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), bypass `HTTP_PROXY`/`ALL_PROXY`, reject redirects, and verify resolved IPs are loopback.
-- **No credential or cookie handling:** Sign-in and MFA stay strictly inside your local browser; `amazon-orders` never prompts for passwords/MFA codes, never calls `Network.getCookies`, never retains or logs request headers or cookies (Chrome includes them in its network events, which are reduced to the main document's status and `Retry-After` on arrival), and never writes raw HTML to disk.
-- **Ephemeral tabs & fail-closed gates:** Each page fetch opens a temporary background tab, captures only the top-level document's HTTP status and `Retry-After` alongside rendered DOM HTML, and closes the tab in a `finally` block (including best-effort reconnect if the WebSocket dropped, failing closed if the browser refuses tab cleanup). HTTP `429`/`503`, CAPTCHA/human-verification challenges, sign-in/MFA prompts, off-marketplace redirects, pagination caps/cycles, and unexpected page views immediately fail closed with exit code `1` and a redacted `stderr` message (never attempting to bypass or solve CAPTCHAs).
+- **No credential or cookie handling:** Sign-in and MFA stay strictly inside your local browser; `amazon-orders` never prompts for passwords/MFA codes, never calls `Network.getCookies`, never retains or logs request headers or cookies (Chrome includes them in its network events, which are reduced on arrival to the main document's status and `Retry-After`, plus those of any `429`/`503` answer from Amazon while the transactions list is being scrolled), and never writes raw HTML to disk.
+- **Ephemeral tabs & fail-closed gates:** Each page fetch opens a temporary background tab, captures only the top-level document's HTTP status and `Retry-After` (and a `429`/`503` answer to any request to Amazon while [scrolling](#older-charges-in-the-transactions-list)) alongside rendered DOM HTML, and closes the tab in a `finally` block (including best-effort reconnect if the WebSocket dropped, failing closed if the browser refuses tab cleanup). HTTP `429`/`503`, CAPTCHA/human-verification challenges, sign-in/MFA prompts, off-marketplace redirects, pagination caps/cycles, and unexpected page views immediately fail closed with exit code `1` and a redacted `stderr` message (never attempting to bypass or solve CAPTCHAs).
 
 ### Installed Tool Usage (`uv tool install`) & Unix Pipeline Validation
 
@@ -103,7 +103,7 @@ amazon-orders list --html-dir /path/to/saved-html \
 
 ### CLI Hygiene & Exit Codes
 
-- **Streams:** Validated UTF-8 LF-terminated v1 JSON Lines are written exclusively to `stdout`; strictly redacted diagnostics are written exclusively to `stderr` (never echoing raw HTML, filesystem paths, raw user tokens, or Python tracebacks). A successful run may write `warning [partial_adjustments]` to `stderr` with a count of orders whose order summary had unrecognized rows or did not add up to its grand total; an unfamiliar discount (such as "Prime Savings") or charge is still emitted as an adjustment of type `other`. When `--since` or `--before` leaves out orders whose date could not be read, `warning [undated_orders]` gives their count, for saved pages too. Browser mode can also warn about [digital orders](#digital-orders-and-subscriptions). Warnings never identify an order and never change the exit code.
+- **Streams:** Validated UTF-8 LF-terminated v1 JSON Lines are written exclusively to `stdout`; strictly redacted diagnostics are written exclusively to `stderr` (never echoing raw HTML, filesystem paths, raw user tokens, or Python tracebacks). A successful run may write `warning [partial_adjustments]` to `stderr` with a count of orders whose order summary had unrecognized rows or did not add up to its grand total; an unfamiliar discount (such as "Prime Savings") or charge is still emitted as an adjustment of type `other`. When `--since` or `--before` leaves out orders whose date could not be read, `warning [undated_orders]` gives their count, for saved pages too. Browser mode can also warn about [digital orders](#digital-orders-and-subscriptions) and [older charges](#older-charges-in-the-transactions-list). Warnings never identify an order and never change the exit code.
 - **Upfront validation:** Invalid RFC 3339 calendar dates, reversed/empty ranges (`--since >= --before`), missing input sources, unreadable paths, and layout drift fail before writing any bytes to `stdout`.
 - **Exit codes:**
   - `0` — success
@@ -126,6 +126,16 @@ Amazon keeps digital purchases and subscriptions in a separate Digital Orders li
 - **Dates:** a subscription's `placed` date is the "Subscription charged on" date.
 - **`digital_orders_skipped` warning:** a digital order is opened only through the link on its own card, never at a guessed address. If the card has no usable link, or the order's page cannot be read, the order is left out and counted.
 - **`digital_orders_incomplete` warning:** if the Digital Orders list cannot be read, or Amazon does not show the requested year, the run continues with the main list's orders and any digital orders already found. Sign-in pages, human checks, HTTP `429`/`503`, unrecognized redirects and the page budget still end the run.
+
+### Older Charges in the Transactions List
+
+Amazon's general transactions page first shows only the latest charges and loads older ones as its list is scrolled. In browser mode, `list` with `--since` scrolls that list to its end, again and again, until the last row is dated before `--since`. The page is read once, after the last scroll.
+
+- **Cost:** each scroll waits for the usual delay, counts as one page toward `--max-pages`, and prints a progress line. The general transactions page is loaded last, so scrolling never uses up pages that an order needs.
+- **`transactions_incomplete` warning:** scrolling also stops when no new rows appear within 10 seconds, when the last row has no date, or when the page limit is reached. The run still succeeds with the charges it has, and warns that older ones may be missing. An account with no charges before `--since` gets this warning too.
+- **Background tab:** pages are loaded in a background tab, where Amazon may not load older charges at all. The warning then appears.
+- **Objections:** after each scroll the page is checked like a newly loaded one. While scrolling, an HTTP `429` or `503` answer to any request the tab makes to Amazon ends the run and starts the cooldown.
+- **What is not scrolled:** `list` without `--since`, `get`, transactions pages for one order, and pages without this scrolling list.
 
 ### Amazon Fresh Orders
 
@@ -262,4 +272,5 @@ result = sanitize_files(
 - [`tests/test_html.py`](tests/test_html.py) — Executable offline pytest suite covering `PageFetcher`/`LocalHtmlSource`, HTML view detection/parsing, multi-view combining, transaction deduplication, layout drift, and privacy canary redaction.
 - [`tests/test_cli.py`](tests/test_cli.py) — Executable unit and subprocess pytest suite covering `query.py`, `amazon-orders get`/`list`, `[since, before)` boundary semantics, shared-payment deduplication, Unix piping into `amazon-orders-validate`, exit codes `0`/`1`/`2`, and privacy canary redaction on `stderr`.
 - [`tests/test_fetch.py`](tests/test_fetch.py) — Strictly offline unit and localhost loopback fake-CDP HTTP/WebSocket integration tests covering `CdpBrowserTransport`, `BrowserPageFetcher`, pagination, date-window early stopping, link allowlisting, sign-in/CAPTCHA fail-closed guards, tab cleanup, and end-to-end CLI piping.
+- [`tests/test_scroll.py`](tests/test_scroll.py) — Offline tests for scrolling the transactions list, against the fake CDP server.
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Minimal GitHub Actions CI running `uv run --frozen pytest` on pull requests and pushes to `main`.

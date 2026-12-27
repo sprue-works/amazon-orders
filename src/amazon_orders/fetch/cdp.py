@@ -8,12 +8,14 @@ in `finally` (including best-effort reconnect if the WebSocket dropped).
 
 Never calls `Network.getCookies`, never retains/exports/logs cookies, request headers, credentials,
 MFA codes, or session tokens, and never writes fetched HTML to disk. Chrome includes headers in its
-network events; each event is reduced to the main document's status and `Retry-After` on arrival.
+network events; each event is reduced to the main document's status and `Retry-After` on arrival
+(while the transactions list is scrolled, also those of HTTP 429/503 answers from the marketplace).
 """
 
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 import datetime as _dt
 import hashlib
 import hmac
@@ -83,6 +85,31 @@ _EXTRACT_DOM_JS = (
     "html: document.documentElement ? String(document.documentElement.outerHTML) : ''"
     "}))()"
 )
+
+# How long one scroll of the transactions list may take to bring new rows.
+_SCROLL_ROWS_WAIT_SECONDS = 10.0
+# Finds the box that scrolls the transaction rows (links with an amount) and, if asked, scrolls it to its end.
+# `rows` is null without such a box. A box may have nothing to scroll yet, so an overflowing one is preferred.
+_TRANSACTION_LIST_JS = r"""(() => {
+  const widget = document.querySelector('#cpefront-mpo-widget');
+  const rowsIn = (el) => Array.from(el.querySelectorAll('a')).filter(
+    (a) => /[$\u00a3\u20ac\u00a5]\s*\d|\d[.,]\d\d(?!\d)/.test(a.textContent));
+  let list = null;
+  for (const row of widget ? rowsIn(widget).reverse() : []) {
+    const boxes = [];
+    for (let el = row.parentElement; el && el !== widget; el = el.parentElement) {
+      if (/^(auto|scroll)$/.test(getComputedStyle(el).overflowY)) boxes.push(el);
+    }
+    list = boxes.find((el) => el.scrollHeight > el.clientHeight + 1) || boxes[0] || null;
+    if (list) break;
+  }
+  if (list && %s) list.scrollTo({top: list.scrollHeight, behavior: 'instant'});
+  return {
+    url: String(window.location.href).split('#')[0],
+    ready: document.readyState === 'complete',
+    rows: list ? rowsIn(list).length : null,
+  };
+})()"""
 
 
 def _utc_now_rfc3339() -> str:
@@ -1069,6 +1096,9 @@ class _MainDocumentHttpTracker:
     so nothing that happens later in the load can hide it. A response is attributed to the main
     document only once its frame ID is known. Raw URLs, request headers, and cookies are never stored.
 
+    While `scrolling` is set, an HTTP 429/503 answer from the marketplace to any request of the tab counts
+    like one for the main document.
+
     `unrecognized_redirect` says whether the tab's latest known page is an unrecognized marketplace page.
     """
 
@@ -1079,6 +1109,7 @@ class _MainDocumentHttpTracker:
         self.retry_after: str | None = None
         self.marketplace: str | None = None
         self.unrecognized_redirect = False
+        self.scrolling = False
         self._objection_code: str | None = None
         self._known_main_request_ids: set[str] = set()
         self._main_request_ids: set[str] = set()
@@ -1159,21 +1190,34 @@ class _MainDocumentHttpTracker:
         if req_id is not None:
             self._main_request_ids.add(req_id)
 
+    def _is_marketplace_url(self, url: Any) -> bool:
+        if self.marketplace is None or not isinstance(url, str):
+            return False
+        try:
+            return (urlsplit(url).hostname or "").lower() == self.marketplace
+        except ValueError:
+            return False
+
     def _observe_response(self, params: dict[str, Any], req_id: str | None) -> None:
-        if params.get("type") != "Document":
-            return
-        if self.main_frame_id is None or params.get("frameId") != self.main_frame_id:
-            return
         resp = params.get("response")
         if not isinstance(resp, dict):
             return
         resp_url = resp.get("url")
+        is_main = (
+            params.get("type") == "Document"
+            and self.main_frame_id is not None
+            and params.get("frameId") == self.main_frame_id
+        )
+        if not is_main and not (self.scrolling and self._is_marketplace_url(resp_url)):
+            return
         if isinstance(resp_url, str) and resp_url.strip().lower() == "about:blank":
             return
         status = resp.get("status")
         if isinstance(status, bool) or not isinstance(status, int) or not (100 <= status <= 599):
             return
-        if isinstance(resp_url, str):
+        if not is_main and http_objection(status, None) is None:
+            return
+        if is_main and isinstance(resp_url, str):
             self.note_page(resp_url)
 
         retry_after = _extract_retry_after_header(resp.get("headers"))
@@ -1354,7 +1398,7 @@ class CdpBrowserTransport:
         return _reduce_lifecycle_event(msg)
 
     def _raise_if_objected(self, ws: _LoopbackWebSocket) -> None:
-        """Stop the page load as soon as its main document answered HTTP 429 or 503."""
+        """Stop the page load as soon as the tracker has seen an HTTP 429 or 503 answer that counts."""
         tracker = self._tracker
         if tracker is None or tracker.objection is None:
             return
@@ -1489,19 +1533,20 @@ class CdpBrowserTransport:
                 "Local browser did not confirm closing the ephemeral tab.",
             ) from None
 
-    def _extract_dom(
+    def _evaluate(
         self,
         ws: _LoopbackWebSocket,
+        expression: str,
         *,
         session_id: str,
         deadline: float,
         event_sink: list[dict[str, Any]],
-    ) -> tuple[str, str]:
+    ) -> Any:
         eval_res = self._send_command(
             ws,
             "Runtime.evaluate",
             {
-                "expression": _EXTRACT_DOM_JS,
+                "expression": expression,
                 "returnByValue": True,
                 "awaitPromise": False,
             },
@@ -1516,7 +1561,19 @@ class CdpBrowserTransport:
             ) from None
 
         remote_obj = eval_res.get("result")
-        value = remote_obj.get("value") if isinstance(remote_obj, dict) else None
+        return remote_obj.get("value") if isinstance(remote_obj, dict) else None
+
+    def _extract_dom(
+        self,
+        ws: _LoopbackWebSocket,
+        *,
+        session_id: str,
+        deadline: float,
+        event_sink: list[dict[str, Any]],
+    ) -> tuple[str, str]:
+        value = self._evaluate(
+            ws, _EXTRACT_DOM_JS, session_id=session_id, deadline=deadline, event_sink=event_sink
+        )
         if (
             not isinstance(value, dict)
             or not isinstance(value.get("url"), str)
@@ -1530,13 +1587,23 @@ class CdpBrowserTransport:
 
     def fetch_url(self, url: str) -> FetchedPage:
         """Open an ephemeral background tab, navigate to `url`, extract DOM HTML, and close the tab."""
+        return self._fetch(url, should_scroll=None)
+
+    def fetch_and_scroll(self, url: str, *, should_scroll: Callable[[FetchedPage], bool]) -> FetchedPage:
+        """Like `fetch_url`, but scroll the transactions list to its end while `should_scroll(page)` agrees.
+
+        Each scroll is one plain scroll of the list's own box, followed by a bounded wait for new rows.
+        """
+        return self._fetch(url, should_scroll=should_scroll)
+
+    def _fetch(self, url: str, *, should_scroll: Callable[[FetchedPage], bool] | None) -> FetchedPage:
         safe_url = _validate_navigation_target_url(url)
         tracker = _MainDocumentHttpTracker()
         host = (urlsplit(safe_url).hostname or "").lower()
         tracker.marketplace = host if host in KNOWN_MARKETPLACE_HOSTS else None
         self._tracker = tracker
         try:
-            page = self._fetch_in_ephemeral_tab(safe_url, tracker)
+            page = self._fetch_in_ephemeral_tab(safe_url, tracker, should_scroll)
         except BaseException as exc:
             # Single exit for failures: an HTTP 429/503 seen at any point outranks whatever ended
             # the load (navigation error, timeout, crash, oversized page, tab cleanup, Ctrl-C).
@@ -1557,7 +1624,12 @@ class CdpBrowserTransport:
             raise tracker.objection
         return page
 
-    def _fetch_in_ephemeral_tab(self, safe_url: str, tracker: _MainDocumentHttpTracker) -> FetchedPage:
+    def _fetch_in_ephemeral_tab(
+        self,
+        safe_url: str,
+        tracker: _MainDocumentHttpTracker,
+        should_scroll: Callable[[FetchedPage], bool] | None,
+    ) -> FetchedPage:
         ws = self._ensure_connected()
         deadline = time.monotonic() + self._navigation_timeout
 
@@ -1773,63 +1845,119 @@ class CdpBrowserTransport:
                         f"Fetched HTML page exceeds maximum supported size of {self._max_html_bytes} bytes.",
                     ) from None
 
-            _check_extracted_page(final_url, html_text)
-            if _needs_hydration_wait(html_text) and not _is_gate_or_redirect(final_url, html_text):
-                hydration_deadline = min(
-                    deadline,
-                    time.monotonic() + _DEFAULT_HYDRATION_WAIT_SECONDS,
-                )
-                while _needs_hydration_wait(html_text):
-                    _check_pending_terminal_events()
-                    now = time.monotonic()
-                    if now >= deadline:
-                        raise BrowserFetchError(
-                            "browser_timeout",
-                            "Timed out waiting for local browser page hydration within navigation deadline.",
-                        ) from None
-                    remaining_hydration = hydration_deadline - now
-                    if remaining_hydration <= 0:
-                        break
-                    time.sleep(min(_HYDRATION_POLL_INTERVAL_SECONDS, remaining_hydration))
-                    now_after_sleep = time.monotonic()
-                    if now_after_sleep >= deadline:
-                        raise BrowserFetchError(
-                            "browser_timeout",
-                            "Timed out waiting for local browser page hydration within navigation deadline.",
-                        ) from None
-                    step_deadline = min(deadline, hydration_deadline)
-                    if step_deadline <= now_after_sleep:
-                        break
-                    try:
-                        final_url, html_text = self._extract_dom(
-                            ws,
-                            session_id=session_id,
-                            deadline=step_deadline,
-                            event_sink=pending_events,
-                        )
-                    except BrowserFetchError as poll_exc:
+            def _finish_page(final_url: str, html_text: str, *, deadline: float) -> FetchedPage:
+                """Check the extracted page, wait for its widgets to fill in, and return it."""
+                _check_extracted_page(final_url, html_text)
+                if _needs_hydration_wait(html_text) and not _is_gate_or_redirect(final_url, html_text):
+                    hydration_deadline = min(
+                        deadline,
+                        time.monotonic() + _DEFAULT_HYDRATION_WAIT_SECONDS,
+                    )
+                    while _needs_hydration_wait(html_text):
                         _check_pending_terminal_events()
-                        if (
-                            poll_exc.code == "browser_timeout"
-                            and hydration_deadline < deadline
-                            and time.monotonic() < deadline
-                        ):
+                        now = time.monotonic()
+                        if now >= deadline:
+                            raise BrowserFetchError(
+                                "browser_timeout",
+                                "Timed out waiting for local browser page hydration within navigation deadline.",
+                            ) from None
+                        remaining_hydration = hydration_deadline - now
+                        if remaining_hydration <= 0:
                             break
-                        raise
-                    _check_extracted_page(final_url, html_text)
-                    if _is_gate_or_redirect(final_url, html_text):
-                        break
+                        time.sleep(min(_HYDRATION_POLL_INTERVAL_SECONDS, remaining_hydration))
+                        now_after_sleep = time.monotonic()
+                        if now_after_sleep >= deadline:
+                            raise BrowserFetchError(
+                                "browser_timeout",
+                                "Timed out waiting for local browser page hydration within navigation deadline.",
+                            ) from None
+                        step_deadline = min(deadline, hydration_deadline)
+                        if step_deadline <= now_after_sleep:
+                            break
+                        try:
+                            final_url, html_text = self._extract_dom(
+                                ws,
+                                session_id=session_id,
+                                deadline=step_deadline,
+                                event_sink=pending_events,
+                            )
+                        except BrowserFetchError as poll_exc:
+                            _check_pending_terminal_events()
+                            if (
+                                poll_exc.code == "browser_timeout"
+                                and hydration_deadline < deadline
+                                and time.monotonic() < deadline
+                            ):
+                                break
+                            raise
+                        _check_extracted_page(final_url, html_text)
+                        if _is_gate_or_redirect(final_url, html_text):
+                            break
 
-            _check_pending_terminal_events()
-            _validate_html_utf8_and_size(html_text)
+                _check_pending_terminal_events()
+                _validate_html_utf8_and_size(html_text)
 
-            return FetchedPage(
-                url=final_url,
-                html=html_text,
-                observed_at=_utc_now_rfc3339(),
-                http_status=tracker.http_status,
-                retry_after=tracker.retry_after,
-            )
+                return FetchedPage(
+                    url=final_url,
+                    html=html_text,
+                    observed_at=_utc_now_rfc3339(),
+                    http_status=tracker.http_status,
+                    retry_after=tracker.retry_after,
+                )
+
+            def _list_state(*, scroll: bool = False) -> dict[str, Any]:
+                state = self._evaluate(
+                    ws,
+                    _TRANSACTION_LIST_JS % ("true" if scroll else "false"),
+                    session_id=session_id,
+                    deadline=time.monotonic() + self._navigation_timeout,
+                    event_sink=pending_events,
+                )
+                _check_pending_terminal_events()
+                return state if isinstance(state, dict) else {}
+
+            def _scroll_list() -> FetchedPage:
+                """Scroll the list to its end once, wait a bounded time for new rows, and read the page."""
+                rows_deadline = time.monotonic() + _SCROLL_ROWS_WAIT_SECONDS
+                scroll_deadline = rows_deadline + self._navigation_timeout
+                # This also handles everything the tab reported since the last read, before scrolling again.
+                before = _list_state()
+                tracker.scrolling = True
+                ready = True
+                if before.get("rows") is not None:
+                    _list_state(scroll=True)
+                    while True:
+                        time.sleep(_HYDRATION_POLL_INTERVAL_SECONDS)
+                        try:
+                            state = _list_state()
+                        except BrowserFetchError as exc:
+                            if exc.code != "cdp_command_failed":
+                                raise
+                            state = {}  # the tab is moving to another page
+                        ready = state.get("ready") is True
+                        now = time.monotonic()
+                        changed = any(state.get(key) != before.get(key) for key in ("rows", "url"))
+                        if (ready and (changed or now >= rows_deadline)) or now >= scroll_deadline:
+                            break
+                url_val, html_val = self._extract_dom(
+                    ws,
+                    session_id=session_id,
+                    deadline=time.monotonic() + self._navigation_timeout,
+                    event_sink=pending_events,
+                )
+                if not ready:
+                    _check_extracted_page(url_val, html_val)
+                    raise BrowserFetchError(
+                        "browser_timeout",
+                        "Timed out waiting for the page to load after scrolling the transactions list.",
+                    ) from None
+                return _finish_page(url_val, html_val, deadline=time.monotonic() + self._navigation_timeout)
+
+            page = _finish_page(final_url, html_text, deadline=deadline)
+            if should_scroll is not None:
+                while _list_state().get("rows") is not None and should_scroll(page):
+                    page = _scroll_list()
+            return page
         except BaseException as exc:
             primary_error = exc
             raise
