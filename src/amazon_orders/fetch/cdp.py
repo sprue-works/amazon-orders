@@ -1442,6 +1442,30 @@ class CdpBrowserTransport:
                 return False
             time.sleep(min(_QUIT_POLL_SECONDS, _time_left(deadline)))
 
+    def _close_other_pages(self) -> None:
+        """Close every open page, such as a sign-in window, because a page behind another window is hidden.
+
+        Amazon loads no older charges in a hidden page. The run goes on if a page cannot be closed.
+        """
+        deadline = time.monotonic() + _CLOSE_TARGET_TIMEOUT_SECONDS
+        try:
+            targets = self._send_command(
+                self._ensure_connected(deadline=deadline), "Target.getTargets", deadline=deadline
+            ).get("targetInfos")
+        except BrowserFetchError:
+            return
+        for target in targets if isinstance(targets, list) else []:
+            if isinstance(target, dict) and target.get("type") == "page":
+                try:
+                    self._send_command(
+                        self._ensure_connected(deadline=deadline),
+                        "Target.closeTarget",
+                        {"targetId": target.get("targetId")},
+                        deadline=deadline,
+                    )
+                except BrowserFetchError:
+                    continue
+
     def _create_target(self, ws: _LoopbackWebSocket, url: str, *, window: bool, deadline: float) -> str:
         """Open a background tab, or a window that is visible but does not take the focus."""
         params: dict[str, Any] = {"url": url, "background": True}
@@ -1734,14 +1758,14 @@ class CdpBrowserTransport:
         should_scroll: Callable[[FetchedPage, bool], bool] | None,
         keep_open: bool,
     ) -> FetchedPage:
+        scroll_window = self._scroll_in_window and should_scroll is not None
+        if scroll_window:
+            self._close_other_pages()
         ws = self._ensure_connected()
         deadline = time.monotonic() + self._navigation_timeout
 
         target_id = self._create_target(
-            ws,
-            "about:blank",
-            window=keep_open or (self._scroll_in_window and should_scroll is not None),
-            deadline=deadline,
+            ws, "about:blank", window=keep_open or scroll_window, deadline=deadline
         )
 
         primary_error: BaseException | None = None

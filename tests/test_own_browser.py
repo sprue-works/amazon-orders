@@ -800,6 +800,63 @@ def test_only_the_scrolled_transactions_list_gets_a_window(
     assert server.created_params == [BACKGROUND_TAB] * 3 + [WINDOW]
 
 
+def _leave_two_pages_open(beta: FakeBeta) -> FakeLoopbackCdpServer:
+    """A running browser with a sign-in window and a page that the user opened."""
+    server = beta.start()
+    server.created_targets += ["sign-in", "other"]
+    return server
+
+
+def test_nothing_covers_the_transactions_window_after_a_sign_in(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = _leave_two_pages_open(beta)
+    code, _out, err = _run(capsys, *LIST)
+    assert code == 0, err
+    assert len(server.scrolls) == 2
+    # The other pages are closed just before the window opens, after the three pages in background tabs.
+    assert server.closed_targets == ["target-1", "target-2", "target-3", "sign-in", "other", "target-4"]
+    before_window = server.methods_seen[: len(server.methods_seen) - server.methods_seen[::-1].index("Target.createTarget")]
+    assert before_window[-4:] == ["Target.getTargets", "Target.closeTarget", "Target.closeTarget", "Target.createTarget"]
+
+
+def test_without_the_transactions_window_other_pages_stay_open(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = _leave_two_pages_open(beta)
+    assert _run(capsys, "list", "--source", "browser")[0] == 0
+    assert "Target.getTargets" not in server.methods_seen
+    assert not {"sign-in", "other"} & set(server.closed_targets)
+
+
+def test_with_a_cdp_url_other_pages_stay_open(beta: FakeBeta, capsys: pytest.CaptureFixture[str]) -> None:
+    server = _leave_two_pages_open(beta)
+    code, _out, err = _run(capsys, *LIST, "--cdp-url", server.cdp_url)
+    assert code == 0, err
+    assert len(server.scrolls) == 2
+    assert "Target.getTargets" not in server.methods_seen
+    assert not {"sign-in", "other"} & set(server.closed_targets)
+
+
+@pytest.mark.parametrize("failing", ["Target.getTargets", "sign-in"])
+def test_a_page_that_cannot_be_closed_does_not_stop_the_run(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    send = cdp.CdpBrowserTransport._send_command
+
+    def _send(self: Any, ws: Any, method: str, params: Any = None, **kwargs: Any) -> dict[str, Any]:
+        if failing in (method, (params or {}).get("targetId")):
+            raise BrowserFetchError("cdp_command_failed", "refused")
+        return send(self, ws, method, params, **kwargs)
+
+    monkeypatch.setattr(cdp.CdpBrowserTransport, "_send_command", _send)
+    server = _leave_two_pages_open(beta)
+    code, _out, err = _run(capsys, *LIST)
+    assert code == 0, err
+    assert len(server.scrolls) == 2
+    assert ("other" in server.closed_targets) is (failing == "sign-in")
+
+
 @pytest.mark.parametrize("argv", [("list", "--source", "browser"), ("get", R1, "--source", "browser")])
 def test_a_transactions_list_that_is_not_scrolled_stays_in_a_background_tab(
     beta: FakeBeta, capsys: pytest.CaptureFixture[str], argv: tuple[str, ...]
