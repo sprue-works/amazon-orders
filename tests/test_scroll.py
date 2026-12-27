@@ -12,6 +12,7 @@ import pytest
 import amazon_orders.fetch.cdp as cdp
 from amazon_orders.contract import SnapshotRecord
 from amazon_orders.fetch import BrowserFetchError, BrowserPageFetcher
+from amazon_orders.html.errors import HtmlParseError
 from amazon_orders.query import get_order_snapshots, list_snapshots
 
 from test_fetch import FakeClock, FakeLoopbackCdpServer, _fixture_html
@@ -361,30 +362,76 @@ def test_a_page_that_changes_during_the_delay_is_read_once_loaded(tmp_path: Path
     assert run.cooldown is not None
 
 
-def test_rows_that_disappear_for_a_moment_or_for_good_are_not_lost(tmp_path: Path) -> None:
-    first = {**STEPS[1], "rows": 3}
-    redrawn = Run(tmp_path, [first, {**STEPS[0], "next_after": "state"}, STEPS[2]])
+def test_a_check_shown_with_the_list_during_the_delay_ends_the_run_before_the_next_scroll(tmp_path: Path) -> None:
+    check = {**STEPS[1], "html": _tx_html(ROWS_2, HUMAN_CHECK)}
+    run = Run(tmp_path, [STEPS[0], {**STEPS[1], "next_after": "html"}, check, STEPS[2]])
+    assert run.error is not None and run.error.code == "captcha_detected"
+    assert run.scrolls == 1
+    assert run.cooldown is not None
+
+
+@pytest.mark.parametrize("rows", [ROWS_1, []])
+def test_rows_that_disappear_are_not_lost(tmp_path: Path, rows: list[str]) -> None:
+    fewer = {"html": _tx_html(rows), "rows": len(rows) or None}
+    redrawn = Run(tmp_path, [STEPS[1], {**fewer, "next_after": "state"}, STEPS[2]])
     assert (redrawn.error, redrawn.scrolls, redrawn.charges, redrawn.warnings) == (None, 1, ["-43.20"], [])
-    gone = Run(tmp_path, [first, STEPS[0]])
-    assert (gone.error, gone.scrolls, gone.charges, gone.warnings) == (None, 1, ["-43.20"], [WARNING])
+    # Gone after a scroll, and gone during the delay before it.
+    for steps in ([STEPS[1], fewer], [STEPS[0], {**STEPS[1], "next_after": "html"}, fewer]):
+        gone = Run(tmp_path, steps)
+        assert (gone.error, gone.charges, gone.warnings) == (None, ["-43.20"], [WARNING])
 
 
-@pytest.mark.parametrize("max_pages", [6, 60])
-def test_the_list_is_scrolled_even_if_another_address_led_to_it(tmp_path: Path, max_pages: int) -> None:
+def test_a_sign_in_page_is_seen_even_if_rows_disappear(tmp_path: Path) -> None:
+    run = Run(tmp_path, [STEPS[1], {"html": _tx_html(ROWS_1, SIGN_IN), "rows": 2}])
+    assert run.error is not None and run.error.code == "auth_required"
+    assert run.records == ()
+
+
+def test_an_unreadable_older_row_fails_the_run(tmp_path: Path) -> None:
+    with pytest.raises(HtmlParseError):
+        Run(tmp_path, [STEPS[0], _step([*ROWS_1, _row("January 11, 2026", "$0.00")])])
+
+
+def _request(req_id: str, url: str = f"{BASE}/data") -> dict[str, Any]:
+    params = {"requestId": req_id, "frameId": "F1", "type": "Fetch", "request": {"url": url}}
+    return {"method": "Network.requestWillBeSent", "params": params}
+
+
+def _extra_info(req_id: str, status: int) -> dict[str, Any]:
+    params = {"requestId": req_id, "statusCode": status, "headers": {"Retry-After": "172800"}}
+    return {"method": "Network.responseReceivedExtraInfo", "params": params}
+
+
+def test_an_objection_is_seen_after_many_requests(tmp_path: Path) -> None:
+    events = []
+    for i in range(1100):
+        events += [_request(f"r{i}"), {"method": "Network.loadingFinished", "params": {"requestId": f"r{i}"}}]
+    events += [_request("last"), _extra_info("last", 429)]
+    run = Run(tmp_path, [STEPS[0], {**STEPS[1], "events": events}, STEPS[2]])
+    assert run.error is not None and run.error.code == "http_429"
+
+
+def test_an_objection_from_another_site_after_a_redirect_does_not_end_the_run(tmp_path: Path) -> None:
+    events = [_request("r1"), _request("r1", "https://tracker.example.com/x"), _extra_info("r1", 503)]
+    run = Run(tmp_path, [STEPS[0], {**STEPS[1], "events": events}, STEPS[2]])
+    assert (run.error, run.scrolls, run.cooldown) == (None, 2, None)
+
+
+def test_a_list_that_another_address_led_to_is_not_loaded_again(tmp_path: Path) -> None:
+    pages = {
+        U_MAIN: _history(R1, R2),
+        U_R1: _details(tx_href=f"/cpe/yourpayments/transactions?orderId={R1}"),
+        U_R2: _details(R2),
+        U_TX_R1: _tx_html([_row(None, order_id=R1), _row("January 20, 2026", "-$7.00")]),
+    }
+    run = Run(tmp_path, STEPS, pages=pages, redirects={U_TX_R1: U_TX})
+    assert (run.error, run.scrolls, run.urls[-1], run.warnings) == (None, 0, U_TX_R1, [WARNING])
+    assert run.charges == ["-43.20"]  # pending here, and dated on the page that is not loaded again
+    pages[U_TX_R1] = STEPS[2]["html"]
+    assert Run(tmp_path, STEPS, pages=pages, redirects={U_TX_R1: U_TX}).warnings == []
+
+    # The other way around, the default address leads to a list that was already loaded.
     u_ref = f"{U_TX}?ref_=od"
-    for linked, redirects in (
-        (u_ref, {U_TX: u_ref}),
-        (u_ref, {u_ref: U_TX}),
-        (U_TX_R1, {U_TX_R1: U_TX}),
-    ):
-        pages = {
-            U_MAIN: _history(R1, R2),
-            U_R1: _details(tx_href=linked.removeprefix(BASE)),
-            U_R2: _details(R2),
-            linked: STEPS[0]["html"],
-        }
-        run = Run(tmp_path, STEPS, pages=pages, redirects=redirects, max_pages=max_pages)
-        assert run.error is None
-        assert run.scrolls == (2 if max_pages == 60 else 0)
-        assert run.charges == (["-43.20"] if max_pages == 60 else [])
-        assert run.warnings == ([] if max_pages == 60 else [WARNING])
+    pages = {**pages, U_R1: _details(tx_href="/cpe/yourpayments/transactions?ref_=od"), u_ref: STEPS[0]["html"]}
+    run = Run(tmp_path, STEPS, pages=pages, redirects={U_TX: u_ref})
+    assert (run.error, run.charges, run.warnings) == (None, [], [WARNING])

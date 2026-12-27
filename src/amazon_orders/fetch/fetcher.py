@@ -525,6 +525,12 @@ def _reaches_back(parsed: ParsedPage, since: _dt.date) -> bool:
     return last_date is not None and last_date < since
 
 
+def _count_list_rows(html: str) -> int:
+    """Count the links with an amount in the transactions widget, readable or not."""
+    links = _parse_link_soup(html).select("#cpefront-mpo-widget a")
+    return sum(1 for link in links if re.search(r"[$£€¥]\s*\d|\d[.,]\d\d(?!\d)", link.get_text()))
+
+
 class _FetchSession:
     """Per-invocation in-memory fetch buffer with pacing, shared page budget, caching, and bounds."""
 
@@ -612,11 +618,15 @@ class _FetchSession:
         self, canonical: str, *, scroll_since: _dt.date | None = None
     ) -> tuple[FetchedPage, int]:
         """Load one page and check it, first scrolling its transactions list back to `scroll_since`."""
+        kept: list[FetchedPage] = []
         try:
             if scroll_since is not None and isinstance(self._transport, ScrollingBrowserTransport):
                 raw_page = self._transport.fetch_and_scroll(
-                    canonical, should_scroll=self._scroll_decider(scroll_since)
+                    canonical,
+                    check_page=self._check_loaded_page,
+                    should_scroll=self._scroll_decider(scroll_since, kept),
                 )
+                raw_page = kept[-1] if kept else raw_page
             else:
                 raw_page = self._transport.fetch_url(canonical)
         finally:
@@ -624,18 +634,22 @@ class _FetchSession:
         self._pages_loaded += 1
         return raw_page, self._check_loaded_page(raw_page)
 
-    def _scroll_decider(self, since: _dt.date) -> Callable[[FetchedPage], bool]:
-        """Return the check that runs after the load and after each scroll of the general transactions list.
+    def _scroll_decider(self, since: _dt.date, kept: list[FetchedPage]) -> Callable[[FetchedPage], bool]:
+        """Return the decision that runs after the load and after each scroll of the general transactions list.
 
-        It treats what it is given like any loaded page. Before it agrees to another scroll, it counts the
-        page, reports progress and waits for the usual delay. The last page is left to the caller to count.
+        Before it agrees to another scroll, it counts the page, reports progress and waits for the usual delay.
+        The last page is left to the caller to count. The page to use is the last one in `kept`: a page is left
+        out if the list lost rows at the same address.
         """
         previous_rows = 0
 
         def _should_scroll(page: FetchedPage) -> bool:
             nonlocal previous_rows
             self._mark_load_ended()
-            self._check_loaded_page(page)
+            row_count = _count_list_rows(page.html)
+            if kept and row_count < previous_rows and page.url.split("#")[0] == kept[-1].url.split("#")[0]:
+                return False
+            kept.append(page)
             try:
                 final_url = validate_amazon_url(
                     page.url, marketplace=self._marketplace, allowed_kinds=("related_transactions",)
@@ -657,7 +671,6 @@ class _FetchSession:
                 or next_page.unsupported
             ):
                 return False  # not the general list, or one with ordinary pages
-            row_count = len(parsed.transactions)
             self.transactions_incomplete = not _reaches_back(parsed, since)
             if (
                 not self.transactions_incomplete
@@ -734,14 +747,10 @@ class _FetchSession:
             expected_views.update(_EXPECTED_VIEWS_BY_KIND[kind])
 
         cached = self._cache.get(canonical)
-        if cached is not None and scroll_since is not None and not _reaches_back(cached[2], scroll_since):
-            # Another address led to this list earlier, without scrolling it. Load it again if a page is left.
-            if self._pages_loaded < self._max_pages:
-                cached = None
-            else:
-                self.transactions_incomplete = True
         if cached is not None:
             doc, final_url, parsed = cached
+            if scroll_since is not None:  # another address led to this list earlier, without scrolling it
+                self.transactions_incomplete = not _reaches_back(parsed, scroll_since)
             self._validate_parsed_match(
                 parsed,
                 final_url=final_url,
@@ -782,10 +791,11 @@ class _FetchSession:
                 "Browser redirected to an unexpected Amazon page path.",
             ) from None
 
-        # A scrolled list has more rows than the same page loaded earlier, so it is kept as well.
-        existing_final = self._cache.get(final_canonical) if scroll_since is None else None
+        existing_final = self._cache.get(final_canonical)
         if existing_final is not None:
             doc, _, parsed = existing_final
+            if scroll_since is not None:
+                self.transactions_incomplete = not _reaches_back(parsed, scroll_since)
             self._validate_parsed_match(
                 parsed,
                 final_url=final_canonical,

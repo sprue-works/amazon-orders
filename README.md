@@ -135,7 +135,7 @@ Amazon's general transactions page first shows only the latest charges and loads
 - **`transactions_incomplete` warning:** scrolling also stops when no new rows appear within 10 seconds, when the last row has no date, or when the page limit is reached. The run still succeeds with the charges it has, and warns that older ones may be missing. An account with no charges before `--since` gets this warning too.
 - **Background tab:** pages are loaded in a background tab, where Amazon may not load older charges at all. The warning then appears.
 - **Objections:** after each scroll the page is checked like a newly loaded one. While scrolling, an HTTP `429` or `503` answer to any request the tab makes to Amazon ends the run and starts the cooldown.
-- **What is not scrolled:** `list` without `--since`, `get`, transactions pages for one order, and pages without this scrolling list.
+- **What is not scrolled:** `list` without `--since`, `get`, transactions pages for one order, and pages without this scrolling list. If another link already led to the general list, that copy is used as it is, and the warning appears if it does not go back far enough.
 
 ### Amazon Fresh Orders
 
