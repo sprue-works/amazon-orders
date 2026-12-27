@@ -4,7 +4,7 @@ Stateless, retailer-neutral order history snapshot producer and public `v1` JSON
 
 ## Stateless CLI (`amazon-orders`)
 
-Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/) (zero Node/npm dependencies, zero local database or order cache; live browser mode stores only a small cooldown marker under the user state directory if Amazon objects).
+Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/) (zero Node/npm dependencies, zero local database or order cache; live browser mode keeps only its Chrome Beta profile under the user state directory, and a small cooldown marker if Amazon objects).
 
 ### Development Usage (`uv run`)
 
@@ -30,46 +30,64 @@ uv run --frozen amazon-orders get 111-0000001-0000001 \
 AMAZON_ORDERS_HTML_DIR=/path/to/saved-html uv run --frozen amazon-orders list
 ```
 
-### Live Local Browser Fetching (macOS Loopback CDP)
+### Live Runs in Chrome Beta (macOS)
 
-`amazon-orders` can fetch live Amazon order history directly from an **owner-signed-in local browser** over a loopback-only Chrome DevTools Protocol (CDP) port — with **zero** Node/npm dependencies, zero Playwright downloads, zero stored credentials, zero cookie export, and zero raw HTML written to disk.
+For a live run, `amazon-orders` opens **Chrome Beta** with a profile of its own, reads your order pages there, and quits it. Chrome Beta is a separate app from Google Chrome, with its own Dock icon, so your normal browsing is not affected. The tool stores no passwords or cookies itself and writes no page content to disk.
 
-1. Launch a local Chromium-based browser on macOS with a **dedicated** `--user-data-dir` (required by Chrome 136+ to enable `--remote-debugging-port`) and remote debugging on `127.0.0.1:9222`, then sign in to Amazon manually in that profile:
+1. Install Chrome Beta once:
 
 ```sh
-# Google Chrome (dedicated profile directory — quit the browser when done)
-/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome \
-  --remote-debugging-port=9222 \
-  --user-data-dir="$HOME/.cache/amazon-orders-chrome-profile"
-
-# Chromium
-/Applications/Chromium.app/Contents/MacOS/Chromium \
-  --remote-debugging-port=9222 \
-  --user-data-dir="$HOME/.cache/amazon-orders-chromium-profile"
-
-# Arc
-/Applications/Arc.app/Contents/MacOS/Arc \
-  --remote-debugging-port=9222 \
-  --user-data-dir="$HOME/.cache/amazon-orders-arc-profile"
+brew install --cask google-chrome@beta
 ```
 
-> **Security note:** While `--remote-debugging-port=9222` is open, any local process running as your macOS user can control that browser profile and read its cookies. Always use a dedicated `--user-data-dir` solely for order fetching and quit that browser instance when finished.
-
-2. Run `amazon-orders list` or `amazon-orders get` against the local browser:
+2. Run `list` or `get` with `--source browser`:
 
 ```sh
-# Fetch orders placed in [2026-02-01, 2026-03-01) plus connected transactions (defaults to http://127.0.0.1:9222)
+# Fetch orders placed in [2026-02-01, 2026-03-01) plus connected transactions
 uv run --frozen amazon-orders list \
   --source browser \
   --since 2026-02-01 \
   --before 2026-03-01
 
-# Specify a custom loopback CDP URL, marketplace, shared page budget, or inter-page delay
+# Specify a marketplace, shared page budget, or inter-page delay
 uv run --frozen amazon-orders get 111-0000001-0000001 \
-  --cdp-url http://127.0.0.1:9222 \
+  --source browser \
   --marketplace www.amazon.co.uk \
   --max-pages 60 \
   --delay 5
+```
+
+3. **Sign in once.** On the first run Amazon asks for a sign-in. The run ends with `error [auth_required]`, and Chrome Beta stays open with your orders page in a window. Sign in there, then run the command again. That run uses the open browser and quits it. The profile keeps the sign-in, so you only repeat this when Amazon asks again.
+
+**How the browser is used:**
+- **Opening and quitting:** Chrome Beta opens in the background, and only after your arguments and the [cooldown](#pacing-limits-and-cooldown) have been checked. It is asked to quit after success, an error, a human check, or `Ctrl-C`. If it does not quit within 10 seconds, the run keeps its result and writes `warning [browser_still_open]`. The next run then uses that browser and quits it.
+- **One run at a time:** a second run exits `1` with `error [browser_busy]` and leaves the browser alone.
+- **Windows:** pages load in background tabs, except the general transactions list when it is scrolled for [older charges](#older-charges-in-the-transactions-list). Amazon only loads those in a visible page, so that list gets a window, which should not take the focus. If the window is minimized or fully covered by others, older charges may not load.
+- **Profile:** it is in `~/.local/state/amazon-orders/chrome-beta-profile` (or `$XDG_STATE_HOME/amazon-orders/chrome-beta-profile`), readable only by you. The tool reads nothing in it except the file where Chrome writes its debugging port. To remove the profile and its Amazon sign-in, quit that Chrome Beta and delete the folder.
+- **Automation is visible:** the tool lets Chrome pick its debugging port, and Chrome then tells web pages that it is automated (`navigator.webdriver`). The tool does not hide this, so Amazon may show a human check more often. A run then stops and starts the cooldown as usual.
+
+> **Security note:** While this browser is open, any process running as your macOS user can control it through its debugging port. That includes the time it stays open for a sign-in.
+
+#### Using a Browser You Started
+
+With `--cdp-url` or `AMAZON_ORDERS_CDP_URL`, the tool connects to a browser you started, and opens and quits nothing. All pages load in background tabs, so older charges may not load.
+
+Use an app other than your everyday browser, because macOS treats a second copy of the same app as one app, and clicking its Dock icon may switch to the wrong copy. Give it a dedicated `--user-data-dir`, which Chrome 136+ requires for `--remote-debugging-port`, and sign in to Amazon there:
+
+```sh
+# Chrome Beta
+/Applications/Google\ Chrome\ Beta.app/Contents/MacOS/Google\ Chrome\ Beta \
+  --remote-debugging-port=9222 \
+  --user-data-dir="$HOME/.cache/amazon-orders-chrome-beta-profile"
+
+# Chromium
+/Applications/Chromium.app/Contents/MacOS/Chromium \
+  --remote-debugging-port=9222 \
+  --user-data-dir="$HOME/.cache/amazon-orders-chromium-profile"
+```
+
+```sh
+uv run --frozen amazon-orders list --cdp-url http://127.0.0.1:9222 --since 2026-02-01
 
 # Or set AMAZON_ORDERS_CDP_URL when --from / --html-dir are omitted
 AMAZON_ORDERS_CDP_URL=http://127.0.0.1:9222 uv run --frozen amazon-orders list \
@@ -77,18 +95,23 @@ AMAZON_ORDERS_CDP_URL=http://127.0.0.1:9222 uv run --frozen amazon-orders list \
   | uv run --frozen amazon-orders-validate --stream - --expect-source amazon
 ```
 
-**Pacing, run limits, and cooldown (browser mode only):**
+Quit that browser when you are done, since its port stays open as long as it runs.
+
+#### Pacing, Limits, and Cooldown
+
+These apply to every live run:
+
 - **Fixed sequential pacing (`--delay`):** Pages are loaded strictly one at a time with at least `5` seconds between the end of one page load and the start of the next across every page kind (history, details, invoices, and transactions). In-memory cached pages within a run cost no delay. You can raise the delay with `--delay SECONDS` (up to `3600`), but cannot go below `5` seconds. Timing is fixed (no random jitter, fingerprint modification, or proxy rotation).
-- **Shared page budget (`--max-pages`):** One shared budget covers every page loaded in a run (default `60`, hard ceiling `200`). A run that completes using exactly that many pages succeeds. A run that needs one more page exits `1` with empty `stdout` and a diagnostic: `list` suggests a narrower `--since` / `--before` window, and `get` suggests a higher `--max-pages` or saved pages.
+- **Shared page budget (`--max-pages`):** One shared budget covers every page loaded in a run (default `60`, hard ceiling `200`). The window opened for a sign-in waits for the usual delay but does not count. A run that completes using exactly that many pages succeeds. A run that needs one more page exits `1` with empty `stdout` and a diagnostic: `list` suggests a narrower `--since` / `--before` window, and `get` suggests a higher `--max-pages` or saved pages.
 - **Progress on `stderr`:** Because paced runs can take minutes, browser mode writes page-count-only progress lines (`fetched page N/M`) to `stderr` while keeping `stdout` strictly UTF-8 JSON Lines.
-- **Stop on objection & 24-hour cooldown:** The first HTTP `429`, HTTP `503`, CAPTCHA, or other human-verification page (including Amazon's "Check the box to continue" checkpoint page) stops the run immediately with no retry and starts a 24-hour cooldown (or until `Retry-After` if later, capped at one year from now). This holds however the page load ends, including on a failed or timed-out load or a sign-in (`/ap/`) address. A later objection can only extend a cooldown, never shorten it. Challenge wording inside order content, such as a product title, does not count. An "I am human" checkbox label counts only on a page with no order content, and pages over the size limit are checked only for a few fixed markers. The cooldown is checked before connecting to the browser, has no bypass flag, and reports when it ends. A redirect to a marketplace page that is not a recognized order, invoice, or transactions page may also be a human check, so it stops the run and starts the same cooldown with the reason `unrecognized_redirect`; a harmless redirect can trigger this too. Ordinary sign-in/MFA redirects, redirects off the marketplace, and redirects to a different kind of order page than requested fail closed with exit `1` but do **not** start a cooldown. A redirect to another address for the same kind of order page is followed normally. Cooldown state stores only the UTC expiry timestamp and reason code in an owner-only (`0600`) file at `$XDG_STATE_HOME/amazon-orders/cooldown.json` (default `~/.local/state/amazon-orders/cooldown.json`), written atomically; a corrupt or unreadable file fails closed.
+- **Stop on objection & 24-hour cooldown:** The first HTTP `429`, HTTP `503`, CAPTCHA, or other human-verification page (including Amazon's "Check the box to continue" checkpoint page) stops the run immediately with no retry and starts a 24-hour cooldown (or until `Retry-After` if later, capped at one year from now). This holds however the page load ends, including on a failed or timed-out load or a sign-in (`/ap/`) address. A later objection can only extend a cooldown, never shorten it. Challenge wording inside order content, such as a product title, does not count. An "I am human" checkbox label counts only on a page with no order content, and pages over the size limit are checked only for a few fixed markers. The cooldown is checked before opening or connecting to the browser, has no bypass flag, and reports when it ends. A redirect to a marketplace page that is not a recognized order, invoice, or transactions page may also be a human check, so it stops the run and starts the same cooldown with the reason `unrecognized_redirect`; a harmless redirect can trigger this too. Ordinary sign-in/MFA redirects, redirects off the marketplace, and redirects to a different kind of order page than requested fail closed with exit `1` but do **not** start a cooldown. A redirect to another address for the same kind of order page is followed normally. Cooldown state stores only the UTC expiry timestamp and reason code in an owner-only (`0600`) file at `$XDG_STATE_HOME/amazon-orders/cooldown.json` (default `~/.local/state/amazon-orders/cooldown.json`), written atomically; a corrupt or unreadable file fails closed.
 - **Local mode unaffected:** `--from` and `--html-dir` never apply pacing delays, page budgets, progress lines, or cooldown checks.
 - **Older history & terms note:** For older or bulk order history, prefer saved HTML pages (`--from` / `--html-dir`) or Amazon's own data export (*Request Your Data*) rather than large live browser crawls. Slower fetching is intended to keep load light and stop promptly when Amazon objects; it does not by itself make automated access permitted under Amazon's terms of use.
 
 **Security & fail-closed guarantees:**
 - **Loopback-only CDP:** `--cdp-url` / `AMAZON_ORDERS_CDP_URL` accept only loopback HTTP endpoints (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), bypass `HTTP_PROXY`/`ALL_PROXY`, reject redirects, and verify resolved IPs are loopback.
 - **No credential or cookie handling:** Sign-in and MFA stay strictly inside your local browser; `amazon-orders` never prompts for passwords/MFA codes, never calls `Network.getCookies`, never retains or logs request headers or cookies (Chrome includes them in its network events, which are reduced on arrival to the main document's status and `Retry-After`, plus those of any `429`/`503` answer from Amazon while the transactions list is being scrolled), and never writes raw HTML to disk.
-- **Ephemeral tabs & fail-closed gates:** Each page fetch opens a temporary background tab, captures only the top-level document's HTTP status and `Retry-After` (and a `429`/`503` answer to any request to Amazon while [scrolling](#older-charges-in-the-transactions-list)) alongside rendered DOM HTML, and closes the tab in a `finally` block (including best-effort reconnect if the WebSocket dropped, failing closed if the browser refuses tab cleanup). HTTP `429`/`503`, CAPTCHA/human-verification challenges, sign-in/MFA prompts, off-marketplace redirects, pagination caps/cycles, and unexpected page views immediately fail closed with exit code `1` and a redacted `stderr` message (never attempting to bypass or solve CAPTCHAs).
+- **Ephemeral tabs & fail-closed gates:** Each page fetch opens a temporary background tab (or a window for the scrolled transactions list in the tool's own browser), captures only the top-level document's HTTP status and `Retry-After` (and a `429`/`503` answer to any request to Amazon while [scrolling](#older-charges-in-the-transactions-list)) alongside rendered DOM HTML, and closes the tab in a `finally` block (including best-effort reconnect if the WebSocket dropped, failing closed if the browser refuses tab cleanup). HTTP `429`/`503`, CAPTCHA/human-verification challenges, sign-in/MFA prompts, off-marketplace redirects, pagination caps/cycles, and unexpected page views immediately fail closed with exit code `1` and a redacted `stderr` message (never attempting to bypass or solve CAPTCHAs).
 
 ### Installed Tool Usage (`uv tool install`) & Unix Pipeline Validation
 
@@ -133,7 +156,7 @@ Amazon's general transactions page first shows only the latest charges and loads
 
 - **Cost:** each scroll waits for the usual delay, counts as one page toward `--max-pages`, and prints a progress line. The general transactions page is loaded last, so scrolling never uses up pages that an order needs.
 - **`transactions_incomplete` warning:** scrolling also stops when no new rows appear within 10 seconds, when the last row has no date, or when the page limit is reached. The run still succeeds with the charges it has, and warns that older ones may be missing. An account with no charges before `--since` gets this warning too.
-- **Background tab:** pages are loaded in a background tab, where Amazon may not load older charges at all. The warning then appears.
+- **Visible window:** Amazon loads older charges only in a visible page. The tool's own Chrome Beta therefore shows this list in a window. With `--cdp-url` it stays in a background tab, where older charges may not load at all. The warning then appears.
 - **Objections:** after each scroll the page is checked like a newly loaded one. While scrolling, an HTTP `429` or `503` answer to any request the tab makes to Amazon ends the run and starts the cooldown.
 - **What is not scrolled:** `list` without `--since`, `get`, transactions pages for one order, and pages without this scrolling list. If another link already led to the general list, that copy is used as it is, and the warning appears if it does not go back far enough.
 
@@ -162,7 +185,7 @@ from amazon_orders.sources import LocalHtmlSource
 source = LocalHtmlSource("/path/to/saved-html")
 records = list_snapshots(source, since="2026-01-01", before="2026-02-01")
 
-# Live owner-signed-in local browser over loopback CDP
+# A signed-in browser that you started (pass transport=OwnBrowserTransport() to use Chrome Beta instead)
 with BrowserPageFetcher(cdp_url="http://127.0.0.1:9222") as browser:
     one_order = get_order_snapshots(browser, "111-0000001-0000001")
 ```
@@ -260,7 +283,7 @@ result = sanitize_files(
 - [`docs/fixtures-v1.md`](docs/fixtures-v1.md) — Offline synthetic snapshot fixture suite layout, evidence classification, and per-case assertions.
 - [`src/amazon_orders/contract/`](src/amazon_orders/contract/) — Reusable Python contract library (`models.py`, `validator.py`, `currencies.py`) and Cyclopts offline validation CLI (`cli.py`).
 - [`src/amazon_orders/sources.py`](src/amazon_orders/sources.py) — Pluggable `PageFetcher` protocol, `PageDocument`, and offline `LocalHtmlSource`.
-- [`src/amazon_orders/fetch/`](src/amazon_orders/fetch/) — Zero-dependency stdlib loopback CDP transport (`CdpBrowserTransport`), `BrowserTransport` protocol, fail-closed auth/CAPTCHA guards, and `BrowserPageFetcher`.
+- [`src/amazon_orders/fetch/`](src/amazon_orders/fetch/) — Zero-dependency stdlib loopback CDP transport (`CdpBrowserTransport`), `BrowserTransport` protocol, the tool's own Chrome Beta (`OwnBrowserTransport`), fail-closed auth/CAPTCHA guards, and `BrowserPageFetcher`.
 - [`src/amazon_orders/html/`](src/amazon_orders/html/) — Stateless offline Amazon HTML view detectors, parsers, and single-invocation view combiner (`combiner.py`, `parsers.py`, `detectors.py`, `errors.py`, `types.py`).
 - [`src/amazon_orders/query.py`](src/amazon_orders/query.py) — Pure Python stateless snapshot query layer (`get_order_snapshots`, `list_snapshots`) over any `PageFetcher`.
 - [`src/amazon_orders/cli.py`](src/amazon_orders/cli.py) — Stateless Cyclopts `amazon-orders` CLI (`get`, `list`).
@@ -273,4 +296,5 @@ result = sanitize_files(
 - [`tests/test_cli.py`](tests/test_cli.py) — Executable unit and subprocess pytest suite covering `query.py`, `amazon-orders get`/`list`, `[since, before)` boundary semantics, shared-payment deduplication, Unix piping into `amazon-orders-validate`, exit codes `0`/`1`/`2`, and privacy canary redaction on `stderr`.
 - [`tests/test_fetch.py`](tests/test_fetch.py) — Strictly offline unit and localhost loopback fake-CDP HTTP/WebSocket integration tests covering `CdpBrowserTransport`, `BrowserPageFetcher`, pagination, date-window early stopping, link allowlisting, sign-in/CAPTCHA fail-closed guards, tab cleanup, and end-to-end CLI piping.
 - [`tests/test_scroll.py`](tests/test_scroll.py) — Offline tests for scrolling the transactions list, against the fake CDP server.
+- [`tests/test_own_browser.py`](tests/test_own_browser.py) — Offline tests for opening and quitting Chrome Beta, with a stand-in launcher and the fake CDP server.
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Minimal GitHub Actions CI running `uv run --frozen pytest` on pull requests and pushes to `main`.

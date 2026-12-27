@@ -25,6 +25,7 @@ from .fetcher import (
     BrowserPageFetcher,
 )
 from .guards import check_fetched_page
+from .own_browser import OwnBrowserTransport
 from .transport import BrowserTransport, FetchedPage
 from .urls import (
     DEFAULT_CDP_URL,
@@ -61,6 +62,7 @@ __all__ = [
     "MAX_PAGE_DELAY_SECONDS",
     "MIN_PAGE_DELAY_SECONDS",
     "OBJECTION_ERROR_CODES",
+    "OwnBrowserTransport",
     "check_cooldown",
     "check_fetched_page",
     "compute_cooldown_expiry",

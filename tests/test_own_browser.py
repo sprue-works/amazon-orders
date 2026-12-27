@@ -1,0 +1,539 @@
+"""Issue #43: opening and closing the tool's own Chrome Beta (stand-in launcher, synthetic data only)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import stat
+import subprocess
+import sys
+from typing import Any
+
+import pytest
+
+import amazon_orders.cli as cli_mod
+import amazon_orders.fetch.cdp as cdp
+import amazon_orders.fetch.own_browser as own_browser
+from amazon_orders.fetch import BrowserFetchError, BrowserPageFetcher, resolve_default_cooldown_path, write_cooldown
+
+from test_fetch import FakeClock, FakeLoopbackCdpServer
+from test_scroll import R1, STEPS, U_MAIN, U_R1, U_TX, _details, _history
+
+SIGN_IN_HTML = (
+    '<html><head><title>Amazon Sign-In</title></head><body><form name="signIn">'
+    '<input type="password" id="ap_password"></form></body></html>'
+)
+CAPTCHA_HTML = (
+    "<html><head><title>Robot Check</title></head><body>"
+    "<h4>Enter the characters you see below</h4></body></html>"
+)
+PAGES = {U_MAIN: _history(R1), U_R1: _details(), U_TX: STEPS[0]["html"]}
+BACKGROUND_TAB = {"url": "about:blank", "background": True}
+WINDOW = {"url": "about:blank", "background": True, "newWindow": True}
+SIGN_IN_WINDOW = {"url": U_MAIN, "background": True, "newWindow": True}
+
+
+def _profile() -> Path:
+    return resolve_default_cooldown_path().parent / "chrome-beta-profile"
+
+
+class FakeBeta:
+    """Stands in for `open`: each launch starts a fake browser that writes the port file, as Chrome does."""
+
+    def __init__(self) -> None:
+        self.pages = dict(PAGES)
+        self.server_args: dict[str, Any] = {"scroll_steps": {U_TX: STEPS}}
+        self.launches: list[list[str]] = []
+        self.servers: list[FakeLoopbackCdpServer] = []
+        self.error: BaseException | None = None
+        self.writes_port_file = True
+
+    def __call__(self, chrome_args: list[str]) -> None:
+        self.launches.append(chrome_args)
+        if self.error is not None:
+            raise self.error
+        self.start()
+
+    def start(self) -> FakeLoopbackCdpServer:
+        server = FakeLoopbackCdpServer(
+            {url: (url, html) for url, html in self.pages.items()},
+            browser_id=f"id-{len(self.servers) + 1}",
+            **self.server_args,
+        )
+        self.servers.append(server)
+        if self.writes_port_file:
+            self.write_port_file(server.port, server.browser_path)
+        return server
+
+    @staticmethod
+    def write_port_file(port: int, path: str) -> None:
+        _profile().mkdir(parents=True, exist_ok=True)
+        (_profile() / "DevToolsActivePort").write_text(f"{port}\n{path}")
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture
+def beta(monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> Iterator[FakeBeta]:
+    class _FakeClockFetcher(BrowserPageFetcher):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(monotonic_clock=clock.monotonic, wall_clock=clock.wall, sleeper=clock.sleep, **kwargs)
+
+    fake = FakeBeta()
+    monkeypatch.setattr(cli_mod, "BrowserPageFetcher", _FakeClockFetcher)
+    monkeypatch.setattr(own_browser, "open_chrome_beta", fake)
+    monkeypatch.setattr(own_browser, "_START_WAIT_SECONDS", 0.5)
+    monkeypatch.setattr(own_browser, "_QUIT_WAIT_SECONDS", 1.0)
+    monkeypatch.setattr(cdp, "_SCROLL_ROWS_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(cdp, "_HYDRATION_POLL_INTERVAL_SECONDS", 0.01)
+    monkeypatch.delenv("AMAZON_ORDERS_HTML_DIR", raising=False)
+    monkeypatch.delenv("AMAZON_ORDERS_CDP_URL", raising=False)
+    yield fake
+    for server in fake.servers:
+        server.close()
+        assert server.server_errors == []
+
+
+def _run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exit_info:
+        cli_mod.main(argv)
+    captured = capsys.readouterr()
+    return int(exit_info.value.code or 0), captured.out, captured.err
+
+
+LIST = ("list", "--source", "browser", "--since", "2026-01-05")
+
+
+# ---------------------------------------------------------------------------
+# Opening
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("argv", [LIST, ("get", R1, "--source", "browser")])
+def test_a_run_opens_the_browser_and_quits_it(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], argv: tuple[str, ...]
+) -> None:
+    code, out, err = _run(capsys, *argv)
+    assert code == 0, err
+    assert '"kind":"order"' in out
+    assert "warning" not in err and "error" not in err
+    assert len(beta.launches) == 1
+    [server] = beta.servers
+    assert server.has_quit
+    assert server.quit_requests == 1
+    assert server.closed_targets == server.created_targets
+
+
+def test_the_browser_gets_only_the_expected_flags_and_a_private_profile(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old_umask = os.umask(0)
+    try:
+        assert _run(capsys, *LIST)[0] == 0
+    finally:
+        os.umask(old_umask)
+    assert beta.launches == [
+        [
+            "--remote-debugging-port=0",
+            f"--user-data-dir={_profile()}",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+    ]
+    assert stat.S_IMODE(_profile().stat().st_mode) == 0o700
+
+
+def test_an_existing_profile_is_made_private_and_a_symlink_is_refused(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _profile().mkdir(parents=True)
+    _profile().chmod(0o755)
+    assert _run(capsys, *LIST)[0] == 0
+    assert stat.S_IMODE(_profile().stat().st_mode) == 0o700
+
+    beta.launches.clear()
+    elsewhere = tmp_path / "elsewhere"
+    _profile().rename(elsewhere)
+    _profile().symlink_to(elsewhere)
+    code, out, err = _run(capsys, *LIST)
+    assert (code, out) == (1, "")
+    assert "error [browser_profile_unusable]" in err
+    assert beta.launches == []
+
+
+def test_bad_arguments_and_a_cooldown_come_before_the_browser(
+    beta: FakeBeta, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for argv in (
+        [*LIST, "--max-pages", "0"],
+        [*LIST, "--marketplace", "evil.example"],
+        ["list", "--source", "browser", "--since", "2026-02-01", "--before", "2026-01-01"],
+        ["get", "not-an-amazon-order", "--source", "browser"],
+    ):
+        assert _run(capsys, *argv)[0] == 2
+    write_cooldown("http_503", wall_clock=clock.wall)
+    code, _out, err = _run(capsys, *LIST)
+    assert code == 1
+    assert "error [cooldown_active]" in err
+    assert beta.launches == []
+    assert not _profile().exists()
+
+
+@pytest.mark.parametrize("by_env", [False, True])
+def test_with_a_cdp_url_no_browser_is_opened_or_quit(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, by_env: bool
+) -> None:
+    beta.writes_port_file = False
+    server = beta.start()
+    if by_env:
+        monkeypatch.setenv("AMAZON_ORDERS_CDP_URL", server.cdp_url)
+        argv = LIST
+    else:
+        argv = (*LIST, "--cdp-url", server.cdp_url)
+    code, _out, err = _run(capsys, *argv)
+    assert code == 0, err
+    assert server.scrolls  # the list was scrolled, still in a background tab
+    assert server.created_params == [BACKGROUND_TAB] * len(server.created_params)
+    assert server.quit_requests == 0
+    assert beta.launches == []
+    assert not _profile().exists()
+
+
+def test_with_a_cdp_url_a_sign_in_page_opens_nothing_more(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str]
+) -> None:
+    beta.writes_port_file = False
+    beta.pages[U_MAIN] = SIGN_IN_HTML
+    server = beta.start()
+    code, _out, err = _run(capsys, *LIST, "--cdp-url", server.cdp_url)
+    assert code == 1
+    assert "sign in manually in your local browser and retry" in err
+    assert server.created_params == [BACKGROUND_TAB]
+    assert server.quit_requests == 0
+
+
+def test_a_browser_still_running_on_the_profile_is_used_and_then_quit(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = beta.start()
+    assert _run(capsys, *LIST)[0] == 0
+    assert beta.launches == []
+    assert server.has_quit
+
+
+@pytest.mark.parametrize("answer", ["nothing", "other_browser", "not_a_browser"])
+def test_a_leftover_port_file_never_leads_to_another_program(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], answer: str
+) -> None:
+    with FakeLoopbackCdpServer({}, browser_id="other") as other, socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = {"nothing": listener.getsockname()[1], "other_browser": other.port}.get(answer)
+        if answer == "not_a_browser":
+            other._version_redirect_to = "http://127.0.0.1:1/"
+            port = other.port
+        beta.write_port_file(port, "/devtools/browser/gone")
+        assert _run(capsys, *LIST)[0] == 0
+        assert other.methods_seen == []
+    assert len(beta.launches) == 1
+    assert beta.servers[0].has_quit
+
+
+@pytest.mark.parametrize(
+    "content", ["", "123", "0\n/devtools/browser/x", "99999\n/devtools/browser/x", "80\n/other", "x\ny\nz", "\xff" * 9000]
+)
+def test_an_unreadable_port_file_counts_as_no_browser(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], content: str
+) -> None:
+    _profile().mkdir(parents=True)
+    (_profile() / "DevToolsActivePort").write_text(content, encoding="latin-1")
+    assert _run(capsys, *LIST)[0] == 0
+    assert len(beta.launches) == 1
+
+
+def test_a_reconnect_goes_only_to_the_same_browser(beta: FakeBeta) -> None:
+    server = beta.start()
+    transport = cdp.CdpBrowserTransport(server.cdp_url, browser_path="/devtools/browser/another")
+    with pytest.raises(BrowserFetchError) as exc_info:
+        transport.fetch_url(U_MAIN)
+    assert exc_info.value.code == "browser_unreachable"
+    assert server.methods_seen == []
+
+
+def test_a_second_run_stops_and_leaves_the_browser_alone(beta: FakeBeta, capsys: pytest.CaptureFixture[str]) -> None:
+    first = own_browser.OwnBrowserTransport()
+    first.fetch_url(U_MAIN)
+    code, out, err = _run(capsys, *LIST)
+    assert (code, out) == (1, "")
+    assert "error [browser_busy]" in err
+    assert "another run" in err.lower()
+    assert beta.servers[0].quit_requests == 0
+    assert len(beta.launches) == 1
+    first.close()
+    assert beta.servers[0].has_quit
+    assert _run(capsys, *LIST)[0] == 0
+
+
+def test_a_killed_run_does_not_block_the_next(beta: FakeBeta, capsys: pytest.CaptureFixture[str]) -> None:
+    server = beta.start()
+    script = (
+        "import sys, time\n"
+        "from amazon_orders.fetch.own_browser import OwnBrowserTransport\n"
+        "OwnBrowserTransport(launcher=lambda _args: sys.exit('nothing to open')).fetch_url(sys.argv[1])\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", script, U_MAIN], stdout=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline() == "ready\n"
+        assert "browser_busy" in _run(capsys, *LIST)[2]
+    finally:
+        proc.send_signal(signal.SIGKILL)
+        proc.communicate()
+    assert not server.has_quit
+    assert _run(capsys, *LIST)[0] == 0
+    assert beta.launches == []
+    assert server.has_quit
+
+
+def test_a_browser_that_never_answers_ends_the_run(beta: FakeBeta, capsys: pytest.CaptureFixture[str]) -> None:
+    beta.writes_port_file = False
+    code, out, err = _run(capsys, *LIST)
+    assert (code, out) == (1, "")
+    assert "error [browser_timeout]" in err
+    assert "warning [browser_still_open]" in err
+    assert beta.servers[0].methods_seen == []
+
+
+def test_the_launcher_opens_chrome_beta_by_its_bundle_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    commands: list[list[str]] = []
+
+    def _open(command: list[str]) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(own_browser, "_run_open", _open)
+    own_browser.open_chrome_beta(["--flag"])
+    assert commands == [["/usr/bin/open", "-n", "-g", "-b", "com.google.Chrome.beta", "--args", "--flag"]]
+
+
+NO_APP = (
+    "LSCopyApplicationURLsForBundleIdentifier() failed while trying to determine the application with "
+    "bundle identifier com.google.Chrome.beta."
+)
+
+
+@pytest.mark.parametrize(
+    ("platform", "stderr", "code", "mentions"),
+    [
+        ("darwin", NO_APP, "browser_missing", ["brew install --cask google-chrome@beta", "--cdp-url"]),
+        (
+            "darwin",
+            "Unable to find application named 'x'",
+            "browser_missing",
+            ["brew install --cask google-chrome@beta", "--cdp-url"],
+        ),
+        ("darwin", "The application cannot be opened. CANARY", "browser_launch_failed", []),
+        ("linux", None, "browser_unsupported", ["macOS", "--cdp-url"]),
+    ],
+)
+def test_a_browser_that_cannot_be_opened_ends_the_run(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    stderr: str | None,
+    code: str,
+    mentions: list[str],
+) -> None:
+    monkeypatch.delenv("AMAZON_ORDERS_CDP_URL", raising=False)
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(own_browser, "_run_open", lambda cmd: subprocess.CompletedProcess(cmd, 1, "", stderr or ""))
+    exit_code, out, err = _run(capsys, *LIST)
+    assert (exit_code, out) == (1, "")
+    assert f"error [{code}]" in err
+    assert all(text in err for text in mentions)
+    assert "warning" not in err
+    assert "CANARY" not in err
+
+
+# ---------------------------------------------------------------------------
+# Closing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("page", "code"), [(CAPTCHA_HTML, "captcha_detected"), ("<html><body>Unknown</body></html>", None)]
+)
+def test_the_browser_quits_after_a_human_check_or_an_error(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], page: str, code: str | None
+) -> None:
+    beta.pages[U_MAIN] = page
+    exit_code, out, err = _run(capsys, *LIST)
+    assert (exit_code, out) == (1, "")
+    assert code is None or f"error [{code}]" in err
+    assert beta.servers[0].has_quit
+    assert beta.servers[0].created_params == [BACKGROUND_TAB]
+
+
+def test_the_browser_quits_after_ctrl_c(
+    beta: FakeBeta, clock: FakeClock, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _interrupt(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(clock, "sleep", _interrupt)
+    assert _run(capsys, *LIST)[0] == 130
+    assert beta.servers[0].has_quit
+
+
+def test_ctrl_c_while_the_browser_starts_still_quits_it(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _interrupted_launch(_chrome_args: list[str]) -> None:
+        beta.start()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(own_browser, "open_chrome_beta", _interrupted_launch)
+    assert _run(capsys, *LIST)[0] == 130
+    assert beta.servers[0].has_quit
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_browser_that_does_not_quit_leaves_the_result_and_a_warning(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], fails: bool
+) -> None:
+    beta.server_args["ignore_quit"] = True
+    if fails:
+        beta.pages[U_MAIN] = CAPTCHA_HTML
+    code, out, err = _run(capsys, *LIST)
+    assert code == (1 if fails else 0)
+    assert bool(out) is not fails
+    assert ("error [captcha_detected]" in err) is fails
+    assert err.count("warning [browser_still_open]") == 1
+
+
+def test_a_browser_the_user_already_quit_gives_no_warning(beta: FakeBeta) -> None:
+    warnings: list[str] = []
+    transport = own_browser.OwnBrowserTransport(warning_callback=lambda code, _message: warnings.append(code))
+    transport.fetch_url(U_MAIN)
+    beta.servers[0].close()
+    transport.close()
+    transport.close()
+    assert warnings == []
+    with pytest.raises(BrowserFetchError):
+        transport.fetch_url(U_MAIN)
+    assert len(beta.launches) == 1
+
+
+def test_only_a_sign_in_keeps_the_browser_open_and_the_next_run_quits_it(
+    beta: FakeBeta, clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    beta.pages[U_MAIN] = SIGN_IN_HTML
+    code, out, err = _run(capsys, *LIST)
+    assert (code, out) == (1, "")
+    assert "error [auth_required]" in err
+    assert "stays open" in err and "run the command again" in err
+    assert "warning" not in err
+    [server] = beta.servers
+    assert server.created_params == [BACKGROUND_TAB, SIGN_IN_WINDOW]
+    assert server.closed_targets == server.created_targets[:1]
+    assert clock.sleeps == [5.0]  # the usual delay before the window's page load
+    assert server.quit_requests == 0
+    assert not resolve_default_cooldown_path().exists()
+
+    server._pages[U_MAIN] = (U_MAIN, PAGES[U_MAIN])
+    code, _out, err = _run(capsys, *LIST)
+    assert code == 0, err
+    assert len(beta.launches) == 1
+    assert server.has_quit
+
+
+def test_a_sign_in_page_met_later_in_the_run_keeps_the_browser_open(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str]
+) -> None:
+    beta.pages[U_R1] = SIGN_IN_HTML
+    code, _out, err = _run(capsys, *LIST)
+    assert code == 1
+    assert "stays open" in err
+    assert beta.servers[0].created_params[-1] == SIGN_IN_WINDOW
+    assert beta.servers[0].quit_requests == 0
+
+
+def test_ctrl_c_before_the_sign_in_window_opens_quits_the_browser(
+    beta: FakeBeta, clock: FakeClock, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _interrupt(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    beta.pages[U_MAIN] = SIGN_IN_HTML
+    monkeypatch.setattr(clock, "sleep", _interrupt)
+    assert _run(capsys, *LIST)[0] == 130
+    assert beta.servers[0].has_quit
+
+
+def test_a_sign_in_window_that_does_not_open_quits_the_browser(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fail(_self: Any, _url: str) -> None:
+        raise BrowserFetchError("cdp_command_failed", "no window")
+
+    beta.pages[U_MAIN] = SIGN_IN_HTML
+    monkeypatch.setattr(cdp.CdpBrowserTransport, "open_window", _fail)
+    code, _out, err = _run(capsys, *LIST)
+    assert code == 1
+    assert "error [auth_required]" in err
+    assert "stays open" not in err
+    assert beta.servers[0].has_quit
+
+
+# ---------------------------------------------------------------------------
+# Transactions page
+# ---------------------------------------------------------------------------
+
+
+def test_only_the_scrolled_transactions_list_gets_a_window(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _out, err = _run(capsys, *LIST)
+    assert code == 0, err
+    [server] = beta.servers
+    assert len(server.scrolls) == 2
+    # Main list, digital list and details, then the transactions list.
+    assert server.created_params == [BACKGROUND_TAB] * 3 + [WINDOW]
+
+
+@pytest.mark.parametrize("argv", [("list", "--source", "browser"), ("get", R1, "--source", "browser")])
+def test_a_transactions_list_that_is_not_scrolled_stays_in_a_background_tab(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], argv: tuple[str, ...]
+) -> None:
+    assert _run(capsys, *argv)[0] == 0
+    [server] = beta.servers
+    assert server.scrolls == []
+    assert WINDOW not in server.created_params
+
+
+def test_a_list_that_loads_nothing_more_still_ends_with_the_usual_warning(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str]
+) -> None:
+    beta.server_args = {"scroll_steps": {U_TX: STEPS[:1]}}
+    code, out, err = _run(capsys, *LIST)
+    assert code == 0
+    assert out
+    assert "warning [transactions_incomplete]" in err
+    assert beta.servers[0].has_quit
+
+
+def test_the_readme_names_the_real_profile_folder_and_no_second_copy_of_chrome() -> None:
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert f"~/.local/state/amazon-orders/{_profile().name}" in readme
+    assert "brew install --cask google-chrome@beta" in readme
+    assert re.search(r"/Applications/Google\\? Chrome\.app", readme) is None

@@ -40,7 +40,7 @@ from .cooldown import (
 )
 from .errors import BrowserFetchError
 from .guards import check_fetched_page, check_objection, is_unrecognized_redirect, make_objection
-from .transport import BrowserTransport, FetchedPage, ScrollingBrowserTransport
+from .transport import BrowserTransport, FetchedPage, ScrollingBrowserTransport, SignInBrowserTransport
 from .urls import (
     AmazonLinkKind,
     DEFAULT_CDP_URL,
@@ -614,6 +614,20 @@ class _FetchSession:
             )
         raise BrowserFetchError(exc.code, msg, source_label=exc.source_label) from None
 
+    def _open_for_sign_in(self, transport: SignInBrowserTransport) -> NoReturn:
+        """Show the order list in the tool's own browser, so that the user can sign in there."""
+        self._wait_for_pacing()
+        try:
+            transport.open_for_sign_in(build_order_history_url(self._marketplace))
+        except BrowserFetchError:
+            message = "Amazon wants you to sign in, but the window for it could not be opened; run the command again."
+        else:
+            message = (
+                "Amazon wants you to sign in. Chrome Beta stays open with your orders page: "
+                "sign in there, then run the command again."
+            )
+        raise BrowserFetchError("auth_required", message) from None
+
     def _load_checked_page(
         self, canonical: str, *, scroll_since: _dt.date | None = None
     ) -> tuple[FetchedPage, int]:
@@ -780,6 +794,8 @@ class _FetchSession:
         except BrowserFetchError as exc:
             if exc.code in OBJECTION_ERROR_CODES:
                 self._handle_objection(exc)
+            if exc.code == "auth_required" and isinstance(self._transport, SignInBrowserTransport):
+                self._open_for_sign_in(self._transport)
             raise
 
         # Enforce that the post-redirect final URL STILL belongs to `allowed_kinds`. Only another

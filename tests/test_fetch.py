@@ -263,7 +263,14 @@ class FakeLoopbackCdpServer:
         network_noise: list[dict[str, Any]] | None = None,
         omit_frame_id: bool = False,
         scroll_steps: dict[str, list[dict[str, Any]]] | None = None,
+        browser_id: str = "fake-browser-id",
+        ignore_quit: bool = False,
     ) -> None:
+        self.browser_path = f"/devtools/browser/{browser_id}"
+        self._ignore_quit = ignore_quit
+        self.quit_requests: int = 0
+        self.has_quit: bool = False
+        self.created_params: list[dict[str, Any]] = []  # of each `Target.createTarget`
         # What a page with a scrollable list looks like after the load and after each scroll. Each step has
         # `html` and `rows`, and may have `url`, `ready` (false while loading) and `events` that the scroll causes.
         # `next_after` ("html" or "state") moves on to the next step by itself once that has been read.
@@ -415,7 +422,7 @@ class FakeLoopbackCdpServer:
         ws_url = (
             self._override_ws_url
             if self._override_ws_url is not None
-            else f"ws://127.0.0.1:{self.port}/devtools/browser/fake-browser-id"
+            else f"ws://127.0.0.1:{self.port}{self.browser_path}"
         )
         body = json.dumps(
             {"Browser": "FakeChrome/130.0", "webSocketDebuggerUrl": ws_url}
@@ -527,6 +534,7 @@ class FakeLoopbackCdpServer:
                     self._target_counter += 1
                     tid = f"target-{self._target_counter}"
                     self.created_targets.append(tid)
+                    self.created_params.append(params)
                 target_urls[tid] = params.get("url", "about:blank")
                 self._send_json_text(conn, {"id": cmd_id, "result": {"targetId": tid}})
 
@@ -699,6 +707,15 @@ class FakeLoopbackCdpServer:
                     },
                     fragment_size=self._fragment_eval_bytes,
                 )
+
+            elif method == "Browser.close":
+                self._send_json_text(conn, {"id": cmd_id, "result": {}})
+                with self._lock:
+                    self.quit_requests += 1
+                    self.has_quit = not self._ignore_quit
+                if self.has_quit:
+                    self._stop.set()
+                    self._sock.close()
 
             elif method == "Target.closeTarget":
                 tid = params["targetId"]
