@@ -196,7 +196,10 @@ def _connect_loopback(endpoint: LoopbackEndpoint, *, timeout: float) -> socket.s
         if remaining <= 0:
             last_timeout = True
             break
-        sock = socket.socket(family, socktype, proto)
+        try:
+            sock = socket.socket(family, socktype, proto)
+        except OSError:
+            continue
         try:
             sock.settimeout(remaining)
             sock.connect(sockaddr)

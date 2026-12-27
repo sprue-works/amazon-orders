@@ -619,7 +619,7 @@ class _FetchSession:
         self._wait_for_pacing()
         try:
             transport.open_for_sign_in(
-                build_order_history_url(self._marketplace), check_page=self._check_for_objection
+                build_order_history_url(self._marketplace), check_page=self._check_sign_in_window
             )
         except BrowserFetchError as exc:
             if exc.code in OBJECTION_ERROR_CODES:
@@ -632,12 +632,12 @@ class _FetchSession:
             )
         raise BrowserFetchError("auth_required", message) from None
 
-    def _check_for_objection(self, page: FetchedPage) -> None:
-        """Check a page that is only shown to the user, who may see a sign-in or any other normal page there."""
+    def _check_sign_in_window(self, page: FetchedPage) -> None:
+        """Check the page shown to the user like any other, except that it may ask for a sign-in."""
         try:
             self._check_loaded_page(page)
         except BrowserFetchError as exc:
-            if exc.code in OBJECTION_ERROR_CODES:
+            if exc.code != "auth_required":
                 raise
 
     def _load_checked_page(
