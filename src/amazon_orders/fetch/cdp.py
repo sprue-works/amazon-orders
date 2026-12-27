@@ -123,6 +123,11 @@ def _utc_now_rfc3339() -> str:
     )
 
 
+def _time_left(deadline: float) -> float:
+    """Seconds until `deadline`, but never zero or less, which sockets do not take as a timeout."""
+    return max(0.001, deadline - time.monotonic())
+
+
 def _validate_positive_timeout(value: float, *, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BrowserFetchError("invalid_config", f"{name} must be a positive number.") from None
@@ -481,7 +486,7 @@ def _discover_browser_ws_endpoint(
 
     try:
         payload = json.loads(raw.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
         raise BrowserFetchError(
             "invalid_cdp_response",
             "Local browser CDP /json/version returned invalid JSON.",
@@ -1370,7 +1375,9 @@ class CdpBrowserTransport:
         if ws is not None:
             ws.close()
 
-    def _ensure_connected(self, *, timeout_override: float | None = None) -> _LoopbackWebSocket:
+    def _ensure_connected(
+        self, *, timeout_override: float | None = None, deadline: float = math.inf
+    ) -> _LoopbackWebSocket:
         if self._closed:
             raise BrowserFetchError(
                 "transport_closed",
@@ -1381,23 +1388,23 @@ class CdpBrowserTransport:
         timeout = self._connect_timeout if timeout_override is None else timeout_override
         ws_endpoint = _discover_browser_ws_endpoint(
             self._cdp_endpoint,
-            timeout=timeout,
+            timeout=min(timeout, _time_left(deadline)),
         )
         if self._browser_path is not None and ws_endpoint.path != self._browser_path:
             raise BrowserFetchError(
-                "browser_unreachable",
+                "browser_replaced",
                 "The expected browser is no longer running at the local browser CDP endpoint.",
             ) from None
         self._ws = _LoopbackWebSocket(
             ws_endpoint,
-            connect_timeout=timeout,
+            connect_timeout=min(timeout, _time_left(deadline)),
             max_message_bytes=self._max_ws_message_bytes,
         )
         return self._ws
 
-    def connect(self) -> None:
+    def connect(self, *, deadline: float) -> None:
         """Connect to the browser now instead of at the first page load."""
-        self._ensure_connected()
+        self._ensure_connected(deadline=deadline)
 
     def open_window(self, url: str) -> None:
         """Open `url` in a new visible window, without focus, and leave it open."""
@@ -1406,18 +1413,24 @@ class CdpBrowserTransport:
         self._create_target(ws, safe_url, window=True, deadline=time.monotonic() + self._navigation_timeout)
 
     def quit_browser(self, *, timeout: float) -> bool:
-        """Ask the browser to quit, and return whether it stopped answering within `timeout` seconds."""
+        """Ask the browser to quit, and return whether it was gone within `timeout` seconds."""
         deadline = time.monotonic() + timeout
-        while (remaining := deadline - time.monotonic()) > 0:
+        while time.monotonic() < deadline:
             try:
-                ws = self._ensure_connected(timeout_override=remaining)
+                _connect_loopback(self._cdp_endpoint, timeout=_time_left(deadline)).close()
+            except BrowserFetchError as exc:
+                if exc.code == "browser_unreachable":
+                    return True  # nothing listens there any more
+                continue
+            try:
+                ws = self._ensure_connected(deadline=deadline)
                 self._send_command(ws, "Browser.close", deadline=deadline)
                 while True:  # until the browser drops the connection
                     self._recv_json_message(ws, deadline=deadline)
             except BrowserFetchError as exc:
-                if exc.code == "browser_unreachable":
+                if exc.code == "browser_replaced":
                     return True
-            time.sleep(min(_QUIT_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+            time.sleep(min(_QUIT_POLL_SECONDS, _time_left(deadline)))
         return False
 
     def _create_target(self, ws: _LoopbackWebSocket, url: str, *, window: bool, deadline: float) -> str:
@@ -1441,7 +1454,7 @@ class CdpBrowserTransport:
         raw_text = ws.recv_text(deadline=deadline)
         try:
             msg = json.loads(raw_text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             self._reset_ws()
             raise BrowserFetchError(
                 "cdp_protocol_error",

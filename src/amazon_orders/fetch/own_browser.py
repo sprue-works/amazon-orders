@@ -7,16 +7,18 @@ that ID is accepted.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import time
 
 from .cdp import CdpBrowserTransport
-from .cooldown import _ensure_state_parent_dir, fcntl, resolve_default_cooldown_path
+from .cooldown import _ensure_state_parent_dir, check_cooldown, fcntl, resolve_default_cooldown_path
 from .errors import BrowserFetchError
 from .transport import FetchedPage
 
@@ -26,7 +28,9 @@ _PORT_FILE_NAME = "DevToolsActivePort"
 _PORT_FILE_RE = re.compile(rb"([1-9]\d{0,4})\n(/devtools/browser/[A-Za-z0-9-]{1,100})\n?")
 _OPEN_TIMEOUT_SECONDS = 30.0
 _START_WAIT_SECONDS = 30.0
+_UNCLEAR_WAIT_SECONDS = 10.0  # for a running browser that is slow, or a port file still being written
 _QUIT_WAIT_SECONDS = 10.0
+_MIN_QUIT_SECONDS = 1.0  # left for quitting when the browser was found only at the end of that wait
 _POLL_SECONDS = 0.1
 
 _CDP_URL_HINT = "or start a browser yourself and pass --cdp-url"
@@ -46,11 +50,6 @@ def _run_open(command: list[str]) -> subprocess.CompletedProcess[str]:
 
 def open_chrome_beta(chrome_args: list[str]) -> None:
     """Open a new instance of Chrome Beta with `chrome_args`, without bringing it to the front."""
-    if sys.platform != "darwin":
-        raise BrowserFetchError(
-            "browser_unsupported",
-            f"Opening Chrome Beta works only on macOS; use saved HTML pages, {_CDP_URL_HINT}.",
-        ) from None
     try:
         result = _run_open(["/usr/bin/open", "-n", "-g", "-b", _BUNDLE_ID, "--args", *chrome_args])
     except subprocess.TimeoutExpired:
@@ -84,6 +83,20 @@ def _read_port_file(profile_dir: Path) -> tuple[int, str] | None:
     if match is None or int(match[1]) > 65535:
         return None
     return int(match[1]), match[2].decode("ascii")
+
+
+@contextmanager
+def _ignore_ctrl_c() -> Iterator[None]:
+    """Let the bounded wait for the browser to quit finish, so that Ctrl-C does not leave it open."""
+    try:
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except ValueError:  # not the main thread, which gets no Ctrl-C either
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 class OwnBrowserTransport:
@@ -130,8 +143,9 @@ class OwnBrowserTransport:
         """Quit the browser, unless it stays open for a sign-in, and let the next run use the profile."""
         self._closed = True
         try:
-            if self._lock_fd is not None:
-                self._quit()
+            if self._lock_fd is not None and not self._keep_open:
+                with _ignore_ctrl_c():
+                    self._quit()
         finally:
             if self._browser is not None:
                 self._browser.close()
@@ -150,8 +164,13 @@ class OwnBrowserTransport:
         if self._closed:
             raise BrowserFetchError("transport_closed", "Browser transport has already been closed.") from None
         if self._browser is None:
+            if sys.platform != "darwin":
+                raise BrowserFetchError(
+                    "browser_unsupported",
+                    f"Opening Chrome Beta works only on macOS; use saved HTML pages, {_CDP_URL_HINT}.",
+                ) from None
             self._lock_profile()
-            if not self._find_browser(wait=0.0):
+            if not self._find_browser(wait=_UNCLEAR_WAIT_SECONDS, starting=False):
                 self._launch()
         assert self._browser is not None
         return self._browser
@@ -167,8 +186,8 @@ class OwnBrowserTransport:
             fd = os.open(profile_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 os.fchmod(fd, 0o700)
-                if fcntl is not None:  # there is no Chrome Beta to share where this is missing
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                check_cooldown()  # again, because the run that had the lock may have started one
             except BaseException:
                 os.close(fd)
                 raise
@@ -199,18 +218,22 @@ class OwnBrowserTransport:
         except BrowserFetchError:
             self._launched = False
             raise
-        if not self._find_browser(wait=_START_WAIT_SECONDS):
+        if not self._find_browser(wait=_START_WAIT_SECONDS, starting=True):
             raise BrowserFetchError(
                 "browser_timeout",
                 f"Chrome Beta did not answer within {_START_WAIT_SECONDS:g} seconds; "
                 "quit the copy this tool opened, if there is one, and run the command again.",
             ) from None
 
-    def _find_browser(self, *, wait: float) -> bool:
-        """Connect to the browser named in the port file, trying at least once and for up to `wait` seconds."""
+    def _find_browser(self, *, wait: float, starting: bool) -> bool:
+        """Connect to the browser named in the port file, trying for up to `wait` seconds.
+
+        Unless it is `starting`, stop as soon as it is clear that no browser is running there.
+        """
         assert self._profile_dir is not None
         deadline = time.monotonic() + wait
         while True:
+            unclear = (self._profile_dir / _PORT_FILE_NAME).exists()
             found = _read_port_file(self._profile_dir)
             if found is not None:
                 port, browser_path = found
@@ -218,29 +241,37 @@ class OwnBrowserTransport:
                     f"http://127.0.0.1:{port}", browser_path=browser_path, scroll_in_window=True
                 )
                 try:
-                    browser.connect()
-                except BrowserFetchError:
+                    browser.connect(deadline=deadline)
+                except BrowserFetchError as exc:
                     browser.close()
+                    unclear = exc.code == "browser_timeout"
                 else:
                     self._browser = browser
                     return True
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= deadline or not (starting or unclear):
                 return False
             time.sleep(_POLL_SECONDS)
 
     def _quit(self) -> None:
-        if self._keep_open:
+        deadline = time.monotonic() + _QUIT_WAIT_SECONDS
+        if self._browser is None and not self._find_browser(wait=_QUIT_WAIT_SECONDS, starting=self._launched):
+            if self._launched:
+                self._warn(
+                    "browser_maybe_open",
+                    "Chrome Beta was started but did not answer; if it opens, quit it by hand, "
+                    "or the next run will use it.",
+                )
             return
-        if self._browser is None and not self._find_browser(wait=_QUIT_WAIT_SECONDS if self._launched else 0.0):
-            has_quit = not self._launched
-        else:
-            assert self._browser is not None
-            has_quit = self._browser.quit_browser(timeout=_QUIT_WAIT_SECONDS)
-        if not has_quit and self._warning_callback is not None:
-            self._warning_callback(
+        assert self._browser is not None
+        if not self._browser.quit_browser(timeout=max(_MIN_QUIT_SECONDS, deadline - time.monotonic())):
+            self._warn(
                 "browser_still_open",
-                "the Chrome Beta that this tool opened did not quit; quit it by hand, or the next run will use it.",
+                "the Chrome Beta that this tool uses did not quit; quit it by hand, or the next run will use it.",
             )
+
+    def _warn(self, code: str, message: str) -> None:
+        if self._warning_callback is not None:
+            self._warning_callback(code, message)
 
 
 __all__ = ["OwnBrowserTransport", "open_chrome_beta"]

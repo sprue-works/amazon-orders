@@ -11,6 +11,8 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -80,6 +82,14 @@ def clock() -> FakeClock:
     return FakeClock()
 
 
+@pytest.fixture(autouse=True)
+def _normal_ctrl_c() -> Iterator[None]:
+    """A test run started in the background ignores SIGINT, which would hide what Ctrl-C does."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, previous)
+
+
 @pytest.fixture
 def beta(monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> Iterator[FakeBeta]:
     class _FakeClockFetcher(BrowserPageFetcher):
@@ -88,7 +98,9 @@ def beta(monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> Iterator[FakeBeta
 
     fake = FakeBeta()
     monkeypatch.setattr(cli_mod, "BrowserPageFetcher", _FakeClockFetcher)
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(own_browser, "open_chrome_beta", fake)
+    monkeypatch.setattr(own_browser, "_UNCLEAR_WAIT_SECONDS", 0.5)
     monkeypatch.setattr(own_browser, "_START_WAIT_SECONDS", 0.5)
     monkeypatch.setattr(own_browser, "_QUIT_WAIT_SECONDS", 1.0)
     monkeypatch.setattr(cdp, "_SCROLL_ROWS_WAIT_SECONDS", 0.2)
@@ -263,7 +275,7 @@ def test_a_reconnect_goes_only_to_the_same_browser(beta: FakeBeta) -> None:
     transport = cdp.CdpBrowserTransport(server.cdp_url, browser_path="/devtools/browser/another")
     with pytest.raises(BrowserFetchError) as exc_info:
         transport.fetch_url(U_MAIN)
-    assert exc_info.value.code == "browser_unreachable"
+    assert exc_info.value.code == "browser_replaced"
     assert server.methods_seen == []
 
 
@@ -285,6 +297,7 @@ def test_a_killed_run_does_not_block_the_next(beta: FakeBeta, capsys: pytest.Cap
     server = beta.start()
     script = (
         "import sys, time\n"
+        "sys.platform = 'darwin'\n"
         "from amazon_orders.fetch.own_browser import OwnBrowserTransport\n"
         "OwnBrowserTransport(launcher=lambda _args: sys.exit('nothing to open')).fetch_url(sys.argv[1])\n"
         "print('ready', flush=True)\n"
@@ -309,7 +322,7 @@ def test_a_browser_that_never_answers_ends_the_run(beta: FakeBeta, capsys: pytes
     code, out, err = _run(capsys, *LIST)
     assert (code, out) == (1, "")
     assert "error [browser_timeout]" in err
-    assert "warning [browser_still_open]" in err
+    assert "warning [browser_maybe_open]" in err
     assert beta.servers[0].methods_seen == []
 
 
@@ -324,6 +337,86 @@ def test_the_launcher_opens_chrome_beta_by_its_bundle_id(monkeypatch: pytest.Mon
     monkeypatch.setattr(own_browser, "_run_open", _open)
     own_browser.open_chrome_beta(["--flag"])
     assert commands == [["/usr/bin/open", "-n", "-g", "-b", "com.google.Chrome.beta", "--args", "--flag"]]
+
+
+def test_a_cooldown_that_starts_while_a_run_waits_for_the_profile_is_respected(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waiting = beta.start()  # left open for a sign-in
+    flock = own_browser.fcntl.flock
+
+    def _flock(fd: int, operation: int) -> None:
+        flock(fd, operation)
+        monkeypatch.setattr(own_browser.fcntl, "flock", flock)
+        write_cooldown("http_503")  # by the run that had the lock until now
+
+    monkeypatch.setattr(own_browser.fcntl, "flock", _flock)
+    code, _out, err = _run(capsys, *LIST)
+    assert code == 1
+    assert "error [cooldown_active]" in err
+    assert beta.launches == []
+    assert waiting.methods_seen == []
+
+
+def test_another_system_never_touches_a_browser(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = beta.start()
+    monkeypatch.setattr(sys, "platform", "win32")
+    code, _out, err = _run(capsys, *LIST)
+    assert code == 1
+    assert "error [browser_unsupported]" in err
+    assert server.connections_accepted == 0
+
+
+def test_a_port_file_that_is_still_being_written_does_not_cause_a_launch(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str]
+) -> None:
+    beta.writes_port_file = False
+    server = beta.start()
+    beta.write_port_file(server.port, "")
+    timer = threading.Timer(0.2, beta.write_port_file, (server.port, server.browser_path))
+    timer.start()
+    assert _run(capsys, *LIST)[0] == 0
+    timer.join()
+    assert beta.launches == []
+    assert server.has_quit
+
+
+def test_a_running_browser_that_answers_late_is_used(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = beta.start()
+    connect = cdp.CdpBrowserTransport.connect
+    attempts: list[float] = []
+
+    def _slow_first(self: cdp.CdpBrowserTransport, *, deadline: float) -> None:
+        attempts.append(deadline)
+        if len(attempts) == 1:
+            raise BrowserFetchError("browser_timeout", "slow")
+        connect(self, deadline=deadline)
+
+    monkeypatch.setattr(cdp.CdpBrowserTransport, "connect", _slow_first)
+    assert _run(capsys, *LIST)[0] == 0
+    assert beta.launches == []
+    assert server.has_quit
+
+
+def test_malformed_json_at_a_leftover_address_is_not_a_browser(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with FakeLoopbackCdpServer({}, browser_id="gone") as other:
+        beta.write_port_file(other.port, other.browser_path)
+        loads = cdp.json.loads
+        monkeypatch.setattr(other, "_override_ws_url", 0)
+        monkeypatch.setattr(
+            cdp.json,
+            "loads",
+            lambda raw, **kwargs: loads("9" * 5000 if '"webSocketDebuggerUrl": 0' in str(raw) else raw, **kwargs),
+        )
+        code, _out, err = _run(capsys, *LIST)
+    assert code == 0, err
+    assert len(beta.launches) == 1
 
 
 NO_APP = (
@@ -432,6 +525,85 @@ def test_a_browser_the_user_already_quit_gives_no_warning(beta: FakeBeta) -> Non
     with pytest.raises(BrowserFetchError):
         transport.fetch_url(U_MAIN)
     assert len(beta.launches) == 1
+
+
+def test_one_failed_connection_does_not_count_as_quit(beta: FakeBeta, monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = own_browser.OwnBrowserTransport()
+    transport.fetch_url(U_MAIN)
+    assert transport._browser is not None
+    transport._browser._reset_ws()  # so that quitting has to connect again
+    discover = cdp._discover_browser_ws_endpoint
+
+    def _reset_once(*_args: Any, **_kwargs: Any) -> Any:
+        monkeypatch.setattr(cdp, "_discover_browser_ws_endpoint", discover)
+        raise BrowserFetchError("browser_unreachable", "connection reset")
+
+    monkeypatch.setattr(cdp, "_discover_browser_ws_endpoint", _reset_once)
+    transport.close()
+    assert beta.servers[0].has_quit
+
+
+def _ctrl_c_during_quit(monkeypatch: pytest.MonkeyPatch) -> None:
+    quit_browser = cdp.CdpBrowserTransport.quit_browser
+
+    def _interrupted(self: cdp.CdpBrowserTransport, *, timeout: float) -> bool:
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.05)
+        return quit_browser(self, timeout=timeout)
+
+    monkeypatch.setattr(cdp.CdpBrowserTransport, "quit_browser", _interrupted)
+
+
+def test_ctrl_c_while_quitting_does_not_stop_the_quit_or_lose_the_result(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ctrl_c_during_quit(monkeypatch)
+    code, out, _err = _run(capsys, *LIST)
+    assert code == 0
+    assert '"kind":"order"' in out
+    assert beta.servers[0].has_quit
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_a_second_ctrl_c_while_the_browser_starts_still_quits_it(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    timers = [
+        threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGINT)),
+        threading.Timer(0.4, beta.start),
+    ]
+
+    def _interrupted_launch(_chrome_args: list[str]) -> None:
+        for timer in timers:
+            timer.start()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(own_browser, "open_chrome_beta", _interrupted_launch)
+    code, _out, err = _run(capsys, *LIST)
+    for timer in timers:
+        timer.join()
+    assert code == 130
+    assert beta.servers[0].has_quit
+    assert "warning" not in err
+
+
+def test_waiting_for_a_late_browser_and_quitting_it_share_one_limit(beta: FakeBeta) -> None:
+    beta.server_args["ignore_quit"] = True
+    warnings: list[str] = []
+
+    def _interrupted_launch(_chrome_args: list[str]) -> None:
+        threading.Timer(0.6, beta.start).start()
+        raise KeyboardInterrupt
+
+    transport = own_browser.OwnBrowserTransport(
+        launcher=_interrupted_launch, warning_callback=lambda code, _message: warnings.append(code)
+    )
+    with pytest.raises(KeyboardInterrupt):
+        transport.fetch_url(U_MAIN)
+    started = time.monotonic()
+    transport.close()
+    assert time.monotonic() - started < 1.0 + own_browser._MIN_QUIT_SECONDS + 0.4
+    assert warnings == ["browser_still_open"]
 
 
 def test_only_a_sign_in_keeps_the_browser_open_and_the_next_run_quits_it(
