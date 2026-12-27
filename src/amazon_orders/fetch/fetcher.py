@@ -40,7 +40,7 @@ from .cooldown import (
 )
 from .errors import BrowserFetchError
 from .guards import check_fetched_page, check_objection, is_unrecognized_redirect, make_objection
-from .transport import BrowserTransport, FetchedPage
+from .transport import BrowserTransport, FetchedPage, ScrollingBrowserTransport
 from .urls import (
     AmazonLinkKind,
     DEFAULT_CDP_URL,
@@ -555,6 +555,7 @@ class _FetchSession:
         self._tx_stream_counter = 0
         self._cache: dict[str, tuple[PageDocument, str, ParsedPage]] = {}
         self.docs: list[PageDocument] = []
+        self.transactions_incomplete = False  # a scrolled list ended before the start of the date range
 
     def next_tx_stream_id(self) -> int:
         self._tx_stream_counter += 1
@@ -601,14 +602,76 @@ class _FetchSession:
             )
         raise BrowserFetchError(exc.code, msg, source_label=exc.source_label) from None
 
-    def _load_checked_page(self, canonical: str) -> tuple[FetchedPage, int]:
-        """Load one page and check it, reporting objections ahead of size, host, and auth errors."""
+    def _load_checked_page(
+        self, canonical: str, *, scroll_since: _dt.date | None = None
+    ) -> tuple[FetchedPage, int]:
+        """Load one page and check it, first scrolling its transactions list back to `scroll_since`."""
         try:
-            raw_page = self._transport.fetch_url(canonical)
+            if scroll_since is not None and isinstance(self._transport, ScrollingBrowserTransport):
+                raw_page = self._transport.fetch_and_scroll(
+                    canonical, should_scroll=self._scroll_decider(scroll_since)
+                )
+            else:
+                raw_page = self._transport.fetch_url(canonical)
         finally:
             self._mark_load_ended()
         self._pages_loaded += 1
+        return raw_page, self._check_loaded_page(raw_page)
 
+    def _scroll_decider(self, since: _dt.date) -> Callable[[FetchedPage], bool]:
+        """Return the check that runs after the load and after each scroll of the general transactions list.
+
+        It treats what it is given like any loaded page. Before it agrees to another scroll, it counts the
+        page, reports progress and waits for the usual delay. The last page is left to the caller to count.
+        """
+        previous_rows = 0
+
+        def _should_scroll(page: FetchedPage) -> bool:
+            nonlocal previous_rows
+            self._mark_load_ended()
+            self._check_loaded_page(page)
+            try:
+                final_url = validate_amazon_url(
+                    page.url, marketplace=self._marketplace, allowed_kinds=("related_transactions",)
+                )
+                parsed = parse_page(PageDocument(html=page.html, observed_at=page.observed_at))
+            except (BrowserFetchError, HtmlParseError):
+                return False  # `fetch` reports it
+            next_page = _find_next_page(
+                _parse_link_soup(page.html),
+                base_url=final_url,
+                marketplace=self._marketplace,
+                allowed_kind="related_transactions",
+            )
+            if (
+                not parsed.transactions
+                or parsed.payments_scoped_order_ids
+                or extract_query_order_ids(final_url)
+                or next_page.url is not None
+                or next_page.unsupported
+            ):
+                return False  # not the general list, or one with ordinary pages
+            # Pending rows come first, so only the last row tells how far back the list goes.
+            row_count = len(parsed.transactions)
+            last_date = parsed.transactions[-1].date
+            self.transactions_incomplete = last_date is None or last_date >= since
+            if (
+                not self.transactions_incomplete
+                or last_date is None
+                or row_count <= previous_rows
+                or self._pages_loaded + 1 >= self._max_pages
+            ):
+                return False
+            previous_rows = row_count
+            self._pages_loaded += 1
+            self._report_progress()
+            self._wait_for_pacing()
+            return True
+
+        return _should_scroll
+
+    def _check_loaded_page(self, raw_page: FetchedPage) -> int:
+        """Check a page and return its size, reporting objections ahead of size, host, and auth errors."""
         if not isinstance(raw_page, FetchedPage):
             raise BrowserFetchError(
                 "invalid_fetched_page",
@@ -646,7 +709,7 @@ class _FetchSession:
             raise make_objection("unrecognized_redirect", raw_page.retry_after)
         if load_error is not None:
             raise load_error from None
-        return raw_page, html_bytes
+        return html_bytes
 
     def fetch(
         self,
@@ -655,6 +718,7 @@ class _FetchSession:
         allowed_kinds: Collection[AmazonLinkKind],
         expected_order_id: str | None = None,
         label_override: str | None = None,
+        scroll_since: _dt.date | None = None,
     ) -> tuple[PageDocument, str, ParsedPage]:
         canonical = validate_amazon_url(
             url,
@@ -688,7 +752,7 @@ class _FetchSession:
         # Single decision point for Amazon's objections, whether the transport raised one or the
         # returned page shows one: write the cooldown before any other error can end the run.
         try:
-            raw_page, html_bytes = self._load_checked_page(canonical)
+            raw_page, html_bytes = self._load_checked_page(canonical, scroll_since=scroll_since)
         except BrowserFetchError as exc:
             if exc.code in OBJECTION_ERROR_CODES:
                 self._handle_objection(exc)
@@ -1019,8 +1083,12 @@ class BrowserPageFetcher:
         initial_url: str,
         *,
         expected_order_id: str | None = None,
+        scroll_since: _dt.date | None = None,
     ) -> None:
-        """Paginate allowlisted `related_transactions` pages, preserving split twin debits."""
+        """Paginate allowlisted `related_transactions` pages, preserving split twin debits.
+
+        With `scroll_since`, a list that loads older rows as it scrolls is first scrolled back to that date.
+        """
         stream_id = session.next_tx_stream_id()
         visited: set[str] = set()
         next_url: str | None = initial_url
@@ -1052,6 +1120,7 @@ class BrowserPageFetcher:
                 allowed_kinds=("related_transactions",),
                 expected_order_id=scoped_oid,
                 label_override=page_label,
+                scroll_since=scroll_since if pages_fetched == 0 else None,
             )
             visited.add(final_tx_url)
             pages_fetched += 1
@@ -1505,8 +1574,17 @@ class BrowserPageFetcher:
                 )
                 tx_requests.append((tx_candidate, scoped_oid))
 
-        for tx_url, scoped_oid in tx_requests:
-            self._fetch_transactions_pages(session, tx_url, expected_order_id=scoped_oid)
+        if since_val is not None:
+            # The general list comes last, so scrolling it never uses up a page that something else needs.
+            tx_requests.sort(key=lambda req: (not extract_query_order_ids(req[0]), req[0] == default_tx_url))
+        for idx, (tx_url, scoped_oid) in enumerate(tx_requests):
+            is_last_general = idx == len(tx_requests) - 1 and not extract_query_order_ids(tx_url)
+            self._fetch_transactions_pages(
+                session,
+                tx_url,
+                expected_order_id=scoped_oid,
+                scroll_since=since_val if is_last_general else None,
+            )
 
         if skipped_order_ids:
             # Otherwise the list card alone would still produce a record.
@@ -1525,6 +1603,12 @@ class BrowserPageFetcher:
                     "digital_orders_skipped",
                     f"{len(skipped_order_ids)} digital order(s) were left out because their list entry has no "
                     "usable link or their page could not be read.",
+                )
+            if session.transactions_incomplete:
+                self._warning_callback(
+                    "transactions_incomplete",
+                    "the transactions list did not load back to the start of the date range; "
+                    "older charges may be missing.",
                 )
         return tuple(session.docs)
 

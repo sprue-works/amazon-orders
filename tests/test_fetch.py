@@ -262,7 +262,12 @@ class FakeLoopbackCdpServer:
         no_load_event_urls: set[str] | None = None,
         network_noise: list[dict[str, Any]] | None = None,
         omit_frame_id: bool = False,
+        scroll_steps: dict[str, list[dict[str, Any]]] | None = None,
     ) -> None:
+        # What a page with a scrollable list looks like after the load and after each scroll. Each step has
+        # `html` and `rows`, and may have `url`, `ready` (false while loading) and `events` that the scroll causes.
+        self._scroll_steps = dict(scroll_steps or {})
+        self.scrolls: list[str] = []
         self._pages = {U_DIGITAL_LIST: (U_DIGITAL_LIST, EMPTY_DIGITAL_LIST_HTML), **pages}
         self._page_responses = dict(page_responses or {})
         self._extra_info_headers = dict(extra_info_headers or {})
@@ -487,6 +492,7 @@ class FakeLoopbackCdpServer:
         sessions_to_target: dict[str, str] = {}
         target_urls: dict[str, str] = {}
         stale_emitted: set[str] = set()
+        scroll_positions: dict[str, int] = {}
 
         while not self._stop.is_set():
             try:
@@ -664,12 +670,29 @@ class FakeLoopbackCdpServer:
                     req_url,
                     (req_url, "<html><head><title>Not Found</title></head><body>Unknown</body></html>"),
                 )
+                value: Any = {"url": final_url, "html": html}
+                if req_url in self._scroll_steps:
+                    steps = self._scroll_steps[req_url]
+                    is_list_script = "scrollTo" in params["expression"]
+                    if is_list_script and "list && true" in params["expression"]:
+                        with self._lock:
+                            self.scrolls.append(tid)
+                        scroll_positions[tid] = min(scroll_positions.get(tid, 0) + 1, len(steps) - 1)
+                        for event in steps[scroll_positions[tid]].get("events", ()):
+                            self._send_json_text(conn, {"sessionId": session_id, **event})
+                    step = steps[scroll_positions.get(tid, 0)]
+                    page_url = step.get("url", final_url)
+                    value = (
+                        {"url": page_url, "ready": step.get("ready", True), "rows": step["rows"]}
+                        if is_list_script
+                        else {"url": page_url, "html": step["html"]}
+                    )
                 self._send_json_text(
                     conn,
                     {
                         "id": cmd_id,
                         "sessionId": session_id,
-                        "result": {"result": {"type": "object", "value": {"url": final_url, "html": html}}},
+                        "result": {"result": {"type": "object", "value": value}},
                     },
                     fragment_size=self._fragment_eval_bytes,
                 )
