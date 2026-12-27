@@ -94,6 +94,7 @@ class Run:
         *,
         pages: dict[str, str] | None = None,
         steps_by_url: dict[str, list[dict[str, Any]]] | None = None,
+        redirects: dict[str, str] | None = None,
         since: str | None = SINCE,
         get: bool = False,
         server_args: dict[str, Any] | None = None,
@@ -114,7 +115,7 @@ class Run:
         }
         scroll_steps = {**({U_TX: steps} if steps else {}), **(steps_by_url or {})}
         with FakeLoopbackCdpServer(
-            {url: (url, page) for url, page in html.items()}, scroll_steps=scroll_steps, **(server_args or {})
+            {url: ((redirects or {}).get(url, url), page) for url, page in html.items()}, scroll_steps=scroll_steps, **(server_args or {})
         ) as server:
             with BrowserPageFetcher(
                 cdp_url=server.cdp_url,
@@ -328,3 +329,62 @@ def test_scrolling_never_makes_payment_coverage_more_complete(tmp_path: Path) ->
         run = Run(tmp_path, steps)
         (order,) = [r.data for r in run.records if r.kind == "order"]
         assert order.coverage.payments.state == "partial"  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("extra_first", [False, True])
+def test_an_objection_seen_only_in_the_extra_info_ends_the_run(tmp_path: Path, status: int, extra_first: bool) -> None:
+    def _events(url: str) -> list[dict[str, Any]]:
+        request = {"requestId": "xhr-1", "frameId": "F1", "type": "Fetch", "request": {"url": url}}
+        extra = {"requestId": "xhr-1", "statusCode": status, "headers": {"Retry-After": "172800"}}
+        events = [
+            {"method": "Network.requestWillBeSent", "params": request},
+            {"method": "Network.responseReceivedExtraInfo", "params": extra},
+        ]
+        return events[::-1] if extra_first else events
+
+    run = Run(tmp_path, [STEPS[0], {**STEPS[1], "events": _events(f"{BASE}/data")}, STEPS[2]])
+    assert run.error is not None and run.error.code == f"http_{status}"
+    assert run.cooldown is not None
+    run.cooldown_path.unlink()
+    other = Run(tmp_path, [STEPS[0], {**STEPS[1], "events": _events("https://tracker.example.com/x")}, STEPS[2]])
+    assert (other.error, other.scrolls, other.cooldown) == (None, 2, None)
+
+
+@pytest.mark.parametrize("url", [U_TX, f"{BASE}/something-else"])
+def test_a_page_that_changes_during_the_delay_is_read_once_loaded(tmp_path: Path, url: str) -> None:
+    loading = {"url": url, "html": "<html><body></body></html>", "rows": None, "ready": False, "next_after": "state"}
+    check = {"url": url, "html": HUMAN_CHECK, "rows": None}
+    run = Run(tmp_path, [STEPS[0], {**STEPS[1], "next_after": "html"}, loading, check])
+    assert run.error is not None and run.error.code == "captcha_detected"
+    assert run.scrolls == 1
+    assert run.cooldown is not None
+
+
+def test_rows_that_disappear_for_a_moment_or_for_good_are_not_lost(tmp_path: Path) -> None:
+    first = {**STEPS[1], "rows": 3}
+    redrawn = Run(tmp_path, [first, {**STEPS[0], "next_after": "state"}, STEPS[2]])
+    assert (redrawn.error, redrawn.scrolls, redrawn.charges, redrawn.warnings) == (None, 1, ["-43.20"], [])
+    gone = Run(tmp_path, [first, STEPS[0]])
+    assert (gone.error, gone.scrolls, gone.charges, gone.warnings) == (None, 1, ["-43.20"], [WARNING])
+
+
+@pytest.mark.parametrize("max_pages", [6, 60])
+def test_the_list_is_scrolled_even_if_another_address_led_to_it(tmp_path: Path, max_pages: int) -> None:
+    u_ref = f"{U_TX}?ref_=od"
+    for linked, redirects in (
+        (u_ref, {U_TX: u_ref}),
+        (u_ref, {u_ref: U_TX}),
+        (U_TX_R1, {U_TX_R1: U_TX}),
+    ):
+        pages = {
+            U_MAIN: _history(R1, R2),
+            U_R1: _details(tx_href=linked.removeprefix(BASE)),
+            U_R2: _details(R2),
+            linked: STEPS[0]["html"],
+        }
+        run = Run(tmp_path, STEPS, pages=pages, redirects=redirects, max_pages=max_pages)
+        assert run.error is None
+        assert run.scrolls == (2 if max_pages == 60 else 0)
+        assert run.charges == (["-43.20"] if max_pages == 60 else [])
+        assert run.warnings == ([] if max_pages == 60 else [WARNING])

@@ -519,6 +519,12 @@ def _extract_url_time_filter(url: str) -> str | None:
     return None
 
 
+def _reaches_back(parsed: ParsedPage, since: _dt.date) -> bool:
+    """Whether the transactions list goes back past `since`. Pending rows come first, so only its last row tells."""
+    last_date = parsed.transactions[-1].date if parsed.transactions else None
+    return last_date is not None and last_date < since
+
+
 class _FetchSession:
     """Per-invocation in-memory fetch buffer with pacing, shared page budget, caching, and bounds."""
 
@@ -651,13 +657,11 @@ class _FetchSession:
                 or next_page.unsupported
             ):
                 return False  # not the general list, or one with ordinary pages
-            # Pending rows come first, so only the last row tells how far back the list goes.
             row_count = len(parsed.transactions)
-            last_date = parsed.transactions[-1].date
-            self.transactions_incomplete = last_date is None or last_date >= since
+            self.transactions_incomplete = not _reaches_back(parsed, since)
             if (
                 not self.transactions_incomplete
-                or last_date is None
+                or parsed.transactions[-1].date is None
                 or row_count <= previous_rows
                 or self._pages_loaded + 1 >= self._max_pages
             ):
@@ -730,6 +734,12 @@ class _FetchSession:
             expected_views.update(_EXPECTED_VIEWS_BY_KIND[kind])
 
         cached = self._cache.get(canonical)
+        if cached is not None and scroll_since is not None and not _reaches_back(cached[2], scroll_since):
+            # Another address led to this list earlier, without scrolling it. Load it again if a page is left.
+            if self._pages_loaded < self._max_pages:
+                cached = None
+            else:
+                self.transactions_incomplete = True
         if cached is not None:
             doc, final_url, parsed = cached
             self._validate_parsed_match(
@@ -772,7 +782,8 @@ class _FetchSession:
                 "Browser redirected to an unexpected Amazon page path.",
             ) from None
 
-        existing_final = self._cache.get(final_canonical)
+        # A scrolled list has more rows than the same page loaded earlier, so it is kept as well.
+        existing_final = self._cache.get(final_canonical) if scroll_since is None else None
         if existing_final is not None:
             doc, _, parsed = existing_final
             self._validate_parsed_match(
