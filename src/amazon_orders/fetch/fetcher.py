@@ -618,8 +618,12 @@ class _FetchSession:
         """Show the order list in the tool's own browser, so that the user can sign in there."""
         self._wait_for_pacing()
         try:
-            transport.open_for_sign_in(build_order_history_url(self._marketplace))
-        except BrowserFetchError:
+            transport.open_for_sign_in(
+                build_order_history_url(self._marketplace), check_page=self._check_for_objection
+            )
+        except BrowserFetchError as exc:
+            if exc.code in OBJECTION_ERROR_CODES:
+                self._handle_objection(exc)
             message = "Amazon wants you to sign in, but the window for it could not be opened; run the command again."
         else:
             message = (
@@ -627,6 +631,14 @@ class _FetchSession:
                 "sign in there, then run the command again."
             )
         raise BrowserFetchError("auth_required", message) from None
+
+    def _check_for_objection(self, page: FetchedPage) -> None:
+        """Check a page that is only shown to the user, who may see a sign-in or any other normal page there."""
+        try:
+            self._check_loaded_page(page)
+        except BrowserFetchError as exc:
+            if exc.code in OBJECTION_ERROR_CODES:
+                raise
 
     def _load_checked_page(
         self, canonical: str, *, scroll_since: _dt.date | None = None
