@@ -74,6 +74,7 @@ _VERSION_READ_CHUNK_BYTES = 16_384
 _MAX_WS_HEADER_BYTES = 65_536  # 64 KiB cap for HTTP 101 handshake headers
 _MAX_CONTROL_FRAME_BYTES = 125
 _MAX_EXTRA_RETRY_AFTER_ENTRIES = 64
+_MAX_OPEN_REQUESTS = 1000
 # Bounded waits for response metadata that Chrome may deliver just after the event being handled.
 _RETRY_AFTER_SETTLE_SECONDS = 0.25
 _RESPONSE_STATUS_SETTLE_SECONDS = 1.0
@@ -1113,6 +1114,7 @@ class _MainDocumentHttpTracker:
         self._objection_code: str | None = None
         self._known_main_request_ids: set[str] = set()
         self._main_request_ids: set[str] = set()
+        self._open_marketplace_request_ids: dict[str, None] = {}  # not yet answered; the oldest go first
         self._extra_retry_after_by_req: dict[str, str] = {}
         self._extra_status_by_req: dict[str, int] = {}
 
@@ -1145,6 +1147,8 @@ class _MainDocumentHttpTracker:
             self._observe_response(params, req_id)
         elif method == "Network.responseReceivedExtraInfo" and req_id is not None:
             self._observe_extra_info(params, req_id)
+        elif method in ("Network.loadingFinished", "Network.loadingFailed") and req_id is not None:
+            self._open_marketplace_request_ids.pop(req_id, None)
 
     def _observe_request(self, params: dict[str, Any], req_id: str) -> None:
         req = params.get("request")
@@ -1154,11 +1158,17 @@ class _MainDocumentHttpTracker:
             and self.main_frame_id is not None
             and params.get("frameId") == self.main_frame_id
         )
+        # A redirect keeps the request ID, so a request that leaves the marketplace is dropped here.
+        self._open_marketplace_request_ids.pop(req_id, None)
+        if self._is_marketplace_url(req_url):
+            self._open_marketplace_request_ids[req_id] = None
+            if len(self._open_marketplace_request_ids) > _MAX_OPEN_REQUESTS:
+                del self._open_marketplace_request_ids[next(iter(self._open_marketplace_request_ids))]
         if not is_main and not (self.scrolling and self._is_marketplace_url(req_url)):
             return
         if isinstance(req_url, str) and req_url.strip().lower() == "about:blank":
             return
-        if len(self._known_main_request_ids) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
+        if is_main and len(self._known_main_request_ids) < _MAX_EXTRA_RETRY_AFTER_ENTRIES:
             self._known_main_request_ids.add(req_id)
         buffered_status = self._extra_status_by_req.pop(req_id, None)
         if http_objection(buffered_status, None) is not None:
@@ -1202,6 +1212,8 @@ class _MainDocumentHttpTracker:
             return False
 
     def _observe_response(self, params: dict[str, Any], req_id: str | None) -> None:
+        if req_id is not None:
+            self._open_marketplace_request_ids.pop(req_id, None)
         resp = params.get("response")
         if not isinstance(resp, dict):
             return
@@ -1263,7 +1275,9 @@ class _MainDocumentHttpTracker:
                         req_id=req_id,
                     )
             return
-        if req_id in self._known_main_request_ids:
+        if req_id in self._known_main_request_ids or (
+            self.scrolling and req_id in self._open_marketplace_request_ids
+        ):
             if http_objection(status, None) is not None:
                 merged_retry = later_retry_after(
                     retry_after, self._extra_retry_after_by_req.pop(req_id, None)
@@ -1590,23 +1604,35 @@ class CdpBrowserTransport:
 
     def fetch_url(self, url: str) -> FetchedPage:
         """Open an ephemeral background tab, navigate to `url`, extract DOM HTML, and close the tab."""
-        return self._fetch(url, should_scroll=None)
+        return self._fetch(url)
 
-    def fetch_and_scroll(self, url: str, *, should_scroll: Callable[[FetchedPage], bool]) -> FetchedPage:
+    def fetch_and_scroll(
+        self,
+        url: str,
+        *,
+        check_page: Callable[[FetchedPage], object],
+        should_scroll: Callable[[FetchedPage], bool],
+    ) -> FetchedPage:
         """Like `fetch_url`, but scroll the transactions list to its end while `should_scroll(page)` agrees.
 
         Each scroll is one plain scroll of the list's own box, followed by a bounded wait for new rows.
         """
-        return self._fetch(url, should_scroll=should_scroll)
+        return self._fetch(url, check_page=check_page, should_scroll=should_scroll)
 
-    def _fetch(self, url: str, *, should_scroll: Callable[[FetchedPage], bool] | None) -> FetchedPage:
+    def _fetch(
+        self,
+        url: str,
+        *,
+        check_page: Callable[[FetchedPage], object] = lambda _page: None,
+        should_scroll: Callable[[FetchedPage], bool] | None = None,
+    ) -> FetchedPage:
         safe_url = _validate_navigation_target_url(url)
         tracker = _MainDocumentHttpTracker()
         host = (urlsplit(safe_url).hostname or "").lower()
         tracker.marketplace = host if host in KNOWN_MARKETPLACE_HOSTS else None
         self._tracker = tracker
         try:
-            page = self._fetch_in_ephemeral_tab(safe_url, tracker, should_scroll)
+            page = self._fetch_in_ephemeral_tab(safe_url, tracker, check_page, should_scroll)
         except BaseException as exc:
             # Single exit for failures: an HTTP 429/503 seen at any point outranks whatever ended
             # the load (navigation error, timeout, crash, oversized page, tab cleanup, Ctrl-C).
@@ -1631,6 +1657,7 @@ class CdpBrowserTransport:
         self,
         safe_url: str,
         tracker: _MainDocumentHttpTracker,
+        check_page: Callable[[FetchedPage], object],
         should_scroll: Callable[[FetchedPage], bool] | None,
     ) -> FetchedPage:
         ws = self._ensure_connected()
@@ -1950,33 +1977,28 @@ class CdpBrowserTransport:
                     event_sink=pending_events,
                 )
 
-            def _scroll_list(page: FetchedPage, last: dict[str, Any]) -> tuple[FetchedPage, dict[str, Any]]:
-                """Scroll the list to its end once, wait a bounded time for new rows, and read the page.
-
-                `last` is the state of the list when `page` was read.
-                """
-                # This also handles everything the tab reported since the last read, before scrolling again.
-                # The tab may have moved or reloaded meanwhile, and then there may be nothing to scroll.
-                state = _wait_for_list(0, last.get("url"), wait=0.0)
-                tracker.scrolling = True
-                if state.get("rows") is not None and state.get("url") == last.get("url"):
-                    _list_state(scroll=True)
-                    min_rows = max(state["rows"], last["rows"]) + 1
-                    state = _wait_for_list(min_rows, last.get("url"), wait=_SCROLL_ROWS_WAIT_SECONDS)
-                new_page = _finish_page(*_read_dom(), deadline=time.monotonic() + self._navigation_timeout)
-                if (
-                    state.get("rows") is not None
-                    and state["rows"] < last["rows"]
-                    and state.get("url") == last.get("url")
-                ):
-                    return page, last  # the list lost rows, so keep those it had
-                return new_page, state
+            def _read_again() -> FetchedPage:
+                page = _finish_page(*_read_dom(), deadline=time.monotonic() + self._navigation_timeout)
+                check_page(page)
+                return page
 
             page = _finish_page(final_url, html_text, deadline=deadline)
-            if should_scroll is not None:
-                state = _list_state()
-                while state.get("rows") is not None and should_scroll(page):
-                    page, state = _scroll_list(page, state)
+            if should_scroll is None:
+                return page
+            state = _list_state()
+            if state.get("rows") is None:
+                return page
+            list_url = state.get("url")
+            check_page(page)
+            while should_scroll(page):
+                # The tab may have changed or moved during the delay, so read and check it before scrolling.
+                state = _wait_for_list(0, list_url, wait=0.0)
+                tracker.scrolling = True
+                page = _read_again()
+                if state.get("rows") is not None and state.get("url") == list_url:
+                    _list_state(scroll=True)
+                    _wait_for_list(state["rows"] + 1, list_url, wait=_SCROLL_ROWS_WAIT_SECONDS)
+                    page = _read_again()
             return page
         except BaseException as exc:
             primary_error = exc
