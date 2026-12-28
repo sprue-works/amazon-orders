@@ -4432,7 +4432,7 @@ COOLDOWN_NOTE = " Browser fetching is in cooldown until 2026-03-16T12:00:00Z."
         ("https://www.amazon.com/gp/111/0000001/0000001", "www.amazon.com/gp/…/…/…"),
         # Shorter tokens and account IDs
         ("https://www.amazon.com/gp/token/TvpmUSaq-4EtY4sPGboUi_thhHaoxjLQ", "www.amazon.com/gp/token/…"),
-        ("https://www.amazon.com/gp/verify/AbCdEfGhIjKlMnOpQrStUvWx/b", "www.amazon.com/gp/verify/…/b"),
+        ("https://www.amazon.com/gp/verify/AbCdEfGhIjKl/b", "www.amazon.com/gp/verify/…/b"),
         ("https://www.amazon.com/gp/profile/A2XYZABCDEFGHI", "www.amazon.com/gp/profile/…"),
         ("https://www.amazon.com/gp/token/jzaqhkednwkltxjusxgupdfvqdkymehw", "www.amazon.com/gp/token/…"),
         (f"https://www.amazon.com/gp/{'a' * 16}.html/a-{'a' * 17}", f"www.amazon.com/gp/{'a' * 16}.html/…"),
