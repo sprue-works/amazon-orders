@@ -188,8 +188,9 @@ _UNRECOGNIZED_REDIRECT_MESSAGE = (
     "Amazon sent a page that this tool does not recognize, which may be a human check; "
     "stopped immediately with no retry."
 )
-# What may be shown of a path. A digit or a capital letter could be part of an order number, an ID, or a token.
-_PLAIN_SEGMENT_RE = re.compile(r"[a-z._-]{0,40}")
+# What may be shown of a path: up to 40 characters of ordinary lowercase words. A digit, a capital letter, or
+# a run of more than 16 letters could be part of an order number, an ID, or a token.
+_PLAIN_SEGMENT_RE = re.compile(r"(?=.{0,40}\Z)[a-z]{0,16}(?:[._-][a-z]{0,16})*")
 _MAX_ADDRESS_CHARS = 120
 _HTTP_OBJECTIONS: dict[int, tuple[str, str]] = {
     429: (
