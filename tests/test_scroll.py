@@ -288,6 +288,7 @@ def test_a_scroll_that_leads_to_another_page_is_handled_like_a_page_load(
     assert (run.cooldown is not None) == cooldown
     if run.cooldown is not None:
         assert run.cooldown["reason"] == code
+    assert ("The page was www.amazon.com/something-else." in run.error.message) == (code == "unrecognized_redirect")
 
 
 def test_a_page_that_never_finishes_loading_after_a_scroll(tmp_path: Path) -> None:
