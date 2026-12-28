@@ -188,9 +188,8 @@ _UNRECOGNIZED_REDIRECT_MESSAGE = (
     "Amazon sent a page that this tool does not recognize, which may be a human check; "
     "stopped immediately with no retry."
 )
-# What may be shown of a path. Encoded characters (`%`) and `=` are not plain, as they can hide or name a value.
-_PLAIN_SEGMENT_RE = re.compile(r"[A-Za-z0-9._~-]{0,40}")
-_DIGIT_RE = re.compile(r"[0-9]")
+# What may be shown of a path. A digit or a capital letter could be part of an order number, an ID, or a token.
+_PLAIN_SEGMENT_RE = re.compile(r"[a-z._-]{0,40}")
 _MAX_ADDRESS_CHARS = 120
 _HTTP_OBJECTIONS: dict[int, tuple[str, str]] = {
     429: (
@@ -234,8 +233,8 @@ def url_objection(url: str | None, retry_after: str | None = None) -> AmazonObje
 def redacted_page_address(url: str) -> str | None:
     """Return the marketplace host and path of `url` for an error message, or `None` if it has none.
 
-    The query, the fragment, any credentials and everything after a `;` are dropped. A path segment is
-    shown as `…` unless it is short and plain, with too few digits for an order number.
+    The query, the fragment, any credentials and everything after a `;` are dropped. A path segment that is
+    not short and plain is shown as `…`. One with a `%` also ends the address, as it may hide a `;` or `?`.
     """
     try:
         parts = urlsplit(url)
@@ -244,11 +243,11 @@ def redacted_page_address(url: str) -> str | None:
         return None
     if host not in KNOWN_MARKETPLACE_HOSTS:
         return None
-    segments = parts.path.partition(";")[0].split("/")
-    address = host + "/".join(
-        segment if _PLAIN_SEGMENT_RE.fullmatch(segment) and len(_DIGIT_RE.findall(segment)) < 5 else "…"
-        for segment in segments
-    )
+    path, encoded, _ = parts.path.partition(";")[0].partition("%")
+    segments = path.split("/")
+    if encoded:
+        segments[-1] = "…"
+    address = host + "/".join(segment if _PLAIN_SEGMENT_RE.fullmatch(segment) else "…" for segment in segments)
     return address if len(address) <= _MAX_ADDRESS_CHARS else address[: _MAX_ADDRESS_CHARS - 1] + "…"
 
 
