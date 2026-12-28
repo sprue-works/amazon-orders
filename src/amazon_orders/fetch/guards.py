@@ -188,6 +188,10 @@ _UNRECOGNIZED_REDIRECT_MESSAGE = (
     "Amazon sent a page that this tool does not recognize, which may be a human check; "
     "stopped immediately with no retry."
 )
+# What may be shown of a path. Encoded characters (`%`) and `=` are not plain, as they can hide or name a value.
+_PLAIN_SEGMENT_RE = re.compile(r"[A-Za-z0-9._~-]{0,40}")
+_DIGIT_RE = re.compile(r"[0-9]")
+_MAX_ADDRESS_CHARS = 120
 _HTTP_OBJECTIONS: dict[int, tuple[str, str]] = {
     429: (
         "http_429",
@@ -227,8 +231,34 @@ def url_objection(url: str | None, retry_after: str | None = None) -> AmazonObje
     return None
 
 
-def make_objection(code: str, retry_after: str | None = None) -> AmazonObjectionError:
-    """Construct an `AmazonObjectionError` from one of the closed `OBJECTION_ERROR_CODES`."""
+def redacted_page_address(url: str) -> str | None:
+    """Return the marketplace host and path of `url` for an error message, or `None` if it has none.
+
+    The query, the fragment, any credentials and everything after a `;` are dropped. A path segment is
+    shown as `…` unless it is short and plain, with too few digits for an order number.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return None
+    if host not in KNOWN_MARKETPLACE_HOSTS:
+        return None
+    segments = parts.path.partition(";")[0].split("/")
+    address = host + "/".join(
+        segment if _PLAIN_SEGMENT_RE.fullmatch(segment) and len(_DIGIT_RE.findall(segment)) < 5 else "…"
+        for segment in segments
+    )
+    return address if len(address) <= _MAX_ADDRESS_CHARS else address[: _MAX_ADDRESS_CHARS - 1] + "…"
+
+
+def make_objection(
+    code: str, retry_after: str | None = None, *, page_address: str | None = None
+) -> AmazonObjectionError:
+    """Construct an `AmazonObjectionError` from one of the closed `OBJECTION_ERROR_CODES`.
+
+    `page_address`, from `redacted_page_address`, is shown only for `unrecognized_redirect`.
+    """
     if code == "http_429":
         return AmazonObjectionError("http_429", _HTTP_OBJECTIONS[429][1], retry_after=retry_after)
     if code == "http_503":
@@ -236,7 +266,10 @@ def make_objection(code: str, retry_after: str | None = None) -> AmazonObjection
     if code == "captcha_detected":
         return AmazonObjectionError("captcha_detected", _CAPTCHA_MESSAGE, retry_after=retry_after)
     if code == "unrecognized_redirect":
-        return AmazonObjectionError(code, _UNRECOGNIZED_REDIRECT_MESSAGE, retry_after=retry_after)
+        message = _UNRECOGNIZED_REDIRECT_MESSAGE
+        if page_address is not None:
+            message += f" The page was {page_address}."
+        return AmazonObjectionError(code, message, retry_after=retry_after)
     raise BrowserFetchError("invalid_config", "Unknown Amazon objection code.") from None
 
 
@@ -672,5 +705,6 @@ __all__ = [
     "http_objection",
     "is_unrecognized_redirect",
     "make_objection",
+    "redacted_page_address",
     "url_objection",
 ]

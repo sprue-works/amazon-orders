@@ -41,6 +41,7 @@ from amazon_orders.fetch import (
     validate_marketplace,
     write_cooldown,
 )
+from amazon_orders.fetch.guards import make_objection, redacted_page_address
 from amazon_orders.query import get_order_snapshots, list_snapshots
 from amazon_orders.sources import PageFetcher
 
@@ -4029,6 +4030,7 @@ def test_r3_ordinary_closed_and_item_row_dialogs_do_not_start_cooldown() -> None
 
 U_DET = "https://www.amazon.com/gp/your-account/order-details?orderID=111-0000001-0000001"
 U_UNKNOWN = "https://www.amazon.com/some/new-page?token=CANARY_URL_TOKEN"
+ADDRESS_NOTE = "The page was www.amazon.com/some/new-page. "
 CHECKPOINT_CANARIES = ("CANARY", "checkpoint", "tmms", "amazon.com", "I am human", "Check the box")
 NAV = '<header id="navbar"><form action="/s" name="site-search"><input name="field-keywords"></form></header>'
 # Synthetic page with only the structure described in issue #34: no title, iframe, or CAPTCHA wording.
@@ -4072,8 +4074,10 @@ def _assert_cooldown(cooldown_path: Path, exc: BrowserFetchError, code: str) -> 
     assert exc.code == code
     assert json.loads(raw) == {"expires_at": "2026-03-16T12:00:00Z", "reason": code}
     assert "cooldown until 2026-03-16T12:00:00Z" in exc.message
+    # Issue #46: only this one message shows an address, and only a cleaned one.
+    shown = str(exc).replace(ADDRESS_NOTE, "") if code == "unrecognized_redirect" else str(exc)
     for canary in CHECKPOINT_CANARIES:
-        assert canary not in str(exc)
+        assert canary not in shown
         assert canary not in raw
 
 
@@ -4385,3 +4389,108 @@ def test_i34_cooldown_file_with_any_reason_blocks_until_it_expires(tmp_path: Pat
     assert f"(reason: {reason})" in exc_info.value.message
     check_cooldown(cd_path, wall_clock=lambda: WALL_T0 + _dt.timedelta(days=2))
     assert not cd_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# 13. Issue #46: The Address of an Unrecognized Page
+# ---------------------------------------------------------------------------
+
+UNRECOGNIZED_MESSAGE = (
+    "Amazon sent a page that this tool does not recognize, which may be a human check; "
+    "stopped immediately with no retry."
+)
+COOLDOWN_NOTE = " Browser fetching is in cooldown until 2026-03-16T12:00:00Z."
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        ("https://www.amazon.com/gp/some-page", "www.amazon.com/gp/some-page"),
+        ("https://WWW.Amazon.com:443/", "www.amazon.com/"),
+        ("https://www.amazon.com", "www.amazon.com"),
+        ("https://www.amazon.co.uk/-/en/gp/some_page.html", "www.amazon.co.uk/-/en/gp/some_page.html"),
+        # Query, fragment, credentials and path parameters
+        ("https://www.amazon.com/gp/a?token=CANARY#CANARY", "www.amazon.com/gp/a"),
+        ("https://www.amazon.com?token=CANARY", "www.amazon.com"),
+        ("https://CANARY:CANARY@www.amazon.com/gp/a", "www.amazon.com/gp/a"),
+        ("https://www.amazon.com/gp/a;sid=CANARY/CANARY/b", "www.amazon.com/gp/a"),
+        ("https://www.amazon.com/gp/a/;CANARY?b", "www.amazon.com/gp/a/"),
+        # The same, percent-encoded
+        ("https://www.amazon.com/gp/a%3Ftoken=CANARY/b", "www.amazon.com/gp/…/b"),
+        ("https://www.amazon.com/gp/a%3Bsid=CANARY", "www.amazon.com/gp/…"),
+        # Order numbers and other digits
+        ("https://www.amazon.com/gp/111-0000001-0000001/b", "www.amazon.com/gp/…/b"),
+        ("https://www.amazon.com/gp/order-D01-0000001-0000001.html", "www.amazon.com/gp/…"),
+        ("https://www.amazon.com/gp/111%2D0000001%2D0000001", "www.amazon.com/gp/…"),
+        ("https://www.amazon.com/gp/%31%31%31%31%31%31", "www.amazon.com/gp/…"),
+        ("https://www.amazon.com/gp/id12345x", "www.amazon.com/gp/…"),
+        ("https://www.amazon.com/gp/1-2-3-4-5", "www.amazon.com/gp/…"),
+        ("https://www.amazon.com/gp/2026/v2", "www.amazon.com/gp/2026/v2"),
+        # Long segments
+        (f"https://www.amazon.com/gp/{'a' * 40}/b", f"www.amazon.com/gp/{'a' * 40}/b"),
+        (f"https://www.amazon.com/gp/{'a' * 41}/b", "www.amazon.com/gp/…/b"),
+        # Anything but plain letters, digits and a few signs
+        ("https://www.amazon.com/token=CANARY/b", "www.amazon.com/…/b"),
+        ("https://www.amazon.com/canary@example.com/b", "www.amazon.com/…/b"),
+        ("https://www.amazon.com/a\x1b[31mCANARY\x07/b", "www.amazon.com/…/b"),
+        ("https://www.amazon.com/a%0D%0ACANARY/b", "www.amazon.com/…/b"),
+        ("https://www.amazon.com/caf\u00e9/\u202eCANARY/\u0661/b", "www.amazon.com/…/…/…/b"),
+        ("https://www.amazon.com/a\u2028CANARY/a\ud800/b\\CANARY", "www.amazon.com/…/…/…"),
+    ],
+)
+def test_i46_page_address_leaves_out_anything_that_could_be_private(url: str, shown: str) -> None:
+    assert redacted_page_address(url) == shown
+
+
+@pytest.mark.parametrize("url", ["", "not an address", "https://[", "/gp/a", "https://evil.example/a"])
+def test_i46_an_unreadable_address_leaves_the_message_as_it_was(url: str) -> None:
+    address = redacted_page_address(url)
+    assert address is None
+    assert make_objection("unrecognized_redirect", page_address=address).message == UNRECOGNIZED_MESSAGE
+
+
+@pytest.mark.parametrize("path", ["/abcdefg" * 100, "/" * 5000, "/%41" * 1000])
+def test_i46_page_address_stays_short_and_on_one_line(path: str) -> None:
+    address = redacted_page_address(f"https://www.amazon.com{path}")
+    assert address is not None
+    assert len(address) == 120
+    assert address.startswith("www.amazon.com/") and address.endswith("…")
+    assert address.replace("…", "").isascii() and address.isprintable()
+
+
+def test_i46_only_the_unrecognized_page_message_shows_an_address() -> None:
+    for code in ("http_429", "http_503", "captcha_detected"):
+        assert "CANARY" not in make_objection(code, page_address="CANARY").message
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param({}, id="loaded"),
+        pytest.param({"no_load_event_urls": {U_HIST}}, id="timed-out"),
+        pytest.param({"close_target_returns_false": True}, id="cleanup"),
+        pytest.param({"eval_exception_urls": {U_HIST}, "page_responses": {U_HIST: (200, {})}}, id="unreadable"),
+    ],
+)
+def test_i46_error_names_the_page_but_the_cooldown_does_not(tmp_path: Path, failure: dict[str, Any]) -> None:
+    final_url = f"https://www.amazon.com/gp/some-page/111-0000001-0000001/{'CANARY' * 8};CANARY?token=CANARY#CANARY"
+    cd_path = tmp_path / "cooldown.json"
+    with FakeLoopbackCdpServer({U_HIST: (final_url, PLAIN_PAGE)}, **failure) as server:
+        with _fast_fetcher(
+            cdp_url=server.cdp_url, cooldown_path=cd_path, navigation_timeout_seconds=0.25
+        ) as fetcher:
+            with pytest.raises(BrowserFetchError) as exc_info:
+                fetcher.fetch_list_pages()
+    assert exc_info.value.code == "unrecognized_redirect"
+    assert exc_info.value.message == (
+        f"{UNRECOGNIZED_MESSAGE} The page was www.amazon.com/gp/some-page/…/….{COOLDOWN_NOTE}"
+    )
+
+    assert json.loads(cd_path.read_text(encoding="utf-8")) == {
+        "expires_at": "2026-03-16T12:00:00Z",
+        "reason": "unrecognized_redirect",
+    }
+    with pytest.raises(BrowserFetchError) as refused:
+        check_cooldown(cd_path, wall_clock=lambda: WALL_T0)
+    assert refused.value.code == "cooldown_active"
+    assert "some-page" not in refused.value.message and "www." not in refused.value.message

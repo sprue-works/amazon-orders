@@ -52,6 +52,7 @@ from .guards import (
     http_objection,
     is_unrecognized_redirect,
     make_objection,
+    redacted_page_address,
     url_objection,
 )
 from .transport import FetchedPage
@@ -1109,7 +1110,8 @@ class _MainDocumentHttpTracker:
     While `scrolling` is set, an HTTP 429/503 answer from the marketplace to any request of the tab counts
     like one for the main document.
 
-    `unrecognized_redirect` says whether the tab's latest known page is an unrecognized marketplace page.
+    `unrecognized_redirect` says whether the tab's latest known page is an unrecognized marketplace page,
+    and `page_address` is that page's redacted address.
     """
 
     def __init__(self, *, session_id: str | None = None, main_frame_id: str | None = None) -> None:
@@ -1119,6 +1121,7 @@ class _MainDocumentHttpTracker:
         self.retry_after: str | None = None
         self.marketplace: str | None = None
         self.unrecognized_redirect = False
+        self.page_address: str | None = None
         self.scrolling = False
         self._objection_code: str | None = None
         self._known_main_request_ids: set[str] = set()
@@ -1134,12 +1137,13 @@ class _MainDocumentHttpTracker:
         return make_objection(self._objection_code, self.retry_after)
 
     def note_page(self, url: str, html: str = "", *, max_html_chars: int = 0) -> None:
-        """Remember only whether the tab is now on an unrecognized page, in case the load fails later."""
+        """Remember whether the tab is now on an unrecognized page, and which, in case the load fails later."""
         if not url.strip().lower().startswith(("http:", "https:")):
             return  # `about:blank` or a browser error page says nothing about where Amazon sent the tab
         self.unrecognized_redirect = self.marketplace is not None and is_unrecognized_redirect(
             url, html, marketplace=self.marketplace, max_html_chars=max_html_chars
         )
+        self.page_address = redacted_page_address(url) if self.unrecognized_redirect else None
 
     def observe(self, ev: dict[str, Any]) -> None:
         if self.session_id is None or ev.get("sessionId") != self.session_id:
@@ -1742,7 +1746,9 @@ class CdpBrowserTransport:
                 and isinstance(exc, BrowserFetchError)
                 and not isinstance(exc, AmazonObjectionError)
             ):
-                raise make_objection("unrecognized_redirect", tracker.retry_after) from None
+                raise make_objection(
+                    "unrecognized_redirect", tracker.retry_after, page_address=tracker.page_address
+                ) from None
             raise
         finally:
             self._tracker = None

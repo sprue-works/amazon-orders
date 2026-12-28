@@ -39,7 +39,7 @@ from .cooldown import (
     write_cooldown,
 )
 from .errors import BrowserFetchError
-from .guards import check_fetched_page, check_objection, is_unrecognized_redirect, make_objection
+from .guards import check_fetched_page, check_objection, is_unrecognized_redirect, make_objection, redacted_page_address
 from .transport import BrowserTransport, FetchedPage, ScrollingBrowserTransport, SignInBrowserTransport
 from .urls import (
     AmazonLinkKind,
@@ -754,7 +754,9 @@ class _FetchSession:
             marketplace=self._marketplace,
             max_html_chars=self._max_html_bytes,
         ):
-            raise make_objection("unrecognized_redirect", raw_page.retry_after)
+            raise make_objection(
+                "unrecognized_redirect", raw_page.retry_after, page_address=redacted_page_address(raw_page.url)
+            )
         if load_error is not None:
             raise load_error from None
         return html_bytes
