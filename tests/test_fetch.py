@@ -4434,10 +4434,12 @@ COOLDOWN_NOTE = " Browser fetching is in cooldown until 2026-03-16T12:00:00Z."
         ("https://www.amazon.com/gp/token/TvpmUSaq-4EtY4sPGboUi_thhHaoxjLQ", "www.amazon.com/gp/token/…"),
         ("https://www.amazon.com/gp/verify/AbCdEfGhIjKlMnOpQrStUvWx/b", "www.amazon.com/gp/verify/…/b"),
         ("https://www.amazon.com/gp/profile/A2XYZABCDEFGHI", "www.amazon.com/gp/profile/…"),
+        ("https://www.amazon.com/gp/token/jzaqhkednwkltxjusxgupdfvqdkymehw", "www.amazon.com/gp/token/…"),
+        (f"https://www.amazon.com/gp/{'a' * 16}.html/a-{'a' * 17}", f"www.amazon.com/gp/{'a' * 16}.html/…"),
         ("https://www.amazon.com/gp/deadbeefcafe4f", "www.amazon.com/gp/…"),
         # Long segments
-        (f"https://www.amazon.com/gp/{'a' * 40}/b", f"www.amazon.com/gp/{'a' * 40}/b"),
-        (f"https://www.amazon.com/gp/{'a' * 41}/b", "www.amazon.com/gp/…/b"),
+        (f"https://www.amazon.com/gp/{'page-' * 8}/b", f"www.amazon.com/gp/{'page-' * 8}/b"),
+        (f"https://www.amazon.com/gp/{'page-' * 8}x/b", "www.amazon.com/gp/…/b"),
         # Anything but lowercase letters and a few signs
         ("https://www.amazon.com/token=CANARY/b", "www.amazon.com/…/b"),
         ("https://www.amazon.com/canary@example.com/b", "www.amazon.com/…/b"),
