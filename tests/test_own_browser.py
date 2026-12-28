@@ -21,6 +21,7 @@ import amazon_orders.cli as cli_mod
 import amazon_orders.fetch.cdp as cdp
 import amazon_orders.fetch.own_browser as own_browser
 from amazon_orders.fetch import BrowserFetchError, BrowserPageFetcher, resolve_default_cooldown_path, write_cooldown
+from amazon_orders.fetch.urls import build_order_history_url
 
 from test_fetch import FakeClock, FakeLoopbackCdpServer
 from test_scroll import R1, STEPS, U_MAIN, U_R1, U_TX, _details, _history
@@ -727,6 +728,7 @@ def test_an_unknown_page_in_the_sign_in_window_starts_the_cooldown_and_quits(
     exit_code, _out, err = _run(capsys, "get", R1, "--source", "browser")
     assert exit_code == 1
     assert "error [unrecognized_redirect]" in err
+    assert "The page was www.amazon.com/some/unknown/page. Browser fetching is in cooldown until" in err
     assert resolve_default_cooldown_path().exists()
     assert server.has_quit
 
@@ -883,3 +885,39 @@ def test_the_readme_names_the_real_profile_folder_and_no_second_copy_of_chrome()
     assert f"~/.local/state/amazon-orders/{_profile().name}" in readme
     assert "brew install --cask google-chrome@beta" in readme
     assert re.search(r"/Applications/Google\\? Chrome\.app", readme) is None
+
+
+@pytest.mark.parametrize("xdg_state_home", [True, False])
+def test_the_readme_sign_in_command_makes_a_profile_that_the_tool_accepts(
+    beta: FakeBeta,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    xdg_state_home: bool,
+) -> None:
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    [command] = [block for block in re.findall(r"```sh\n(.*?)```", readme, re.DOTALL) if "\nopen " in block]
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    if not xdg_state_home:
+        monkeypatch.delenv("XDG_STATE_HOME")
+    assert _profile().is_relative_to(tmp_path)
+    assert not _profile().parent.exists()
+
+    # A shell function stands in for `open`, so that no app can start.
+    script = f'open() {{ printf "%s\\n" "$@"; }}\n{command}'
+    result = subprocess.run(["/bin/sh", "-euc", script], capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines() == [
+        "-n",
+        "-b",
+        "com.google.Chrome.beta",
+        "--args",
+        f"--user-data-dir={_profile()}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        build_order_history_url("www.amazon.com"),
+    ]
+    assert stat.S_IMODE(_profile().stat().st_mode) == 0o700
+
+    code, _out, err = _run(capsys, *LIST)
+    assert code == 0, err
+    assert len(beta.launches) == 1

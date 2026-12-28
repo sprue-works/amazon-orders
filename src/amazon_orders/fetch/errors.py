@@ -9,7 +9,8 @@ class BrowserFetchError(PageSourceError):
     """Strictly redacted error raised by browser-backed page fetchers and transports.
 
     Subclasses `PageSourceError` so the CLI maps runtime browser failures to exit code 1
-    without ever echoing raw HTML, URLs, cookies, credentials, or session tokens.
+    without ever echoing raw HTML, URLs, cookies, credentials, or session tokens. Only the
+    `unrecognized_redirect` message names a page, by its redacted address.
     """
 
     def __init__(
