@@ -70,6 +70,7 @@ Every JSON Lines record carries a lean stateless snapshot envelope:
 ## 5. Charges, Refunds, and Typed Links
 
 - **Closed transaction status vs. open descriptive labels.** `charge.status` and `refund.status` use the closed enum `["pending", "completed", "failed", "cancelled", "unknown"]`. Order, delivery, adjustment, and tender labels are descriptive only.
+  - Order and delivery group status `arriving` means that Amazon gives an arrival date but does not say that the package has shipped. `shipped` is used only when Amazon says so ("Shipped" or "In transit").
 - **Relationship ownership.** Every `charge` and `refund` owns its `links` object and is emitted once even when linked to multiple orders.
   - `charge.links` requires nullable `orders`, `lines`, and `delivery_groups`, and **forbids** `charges`.
   - `refund.links` requires nullable `orders`, `lines`, `delivery_groups`, and `charges`.

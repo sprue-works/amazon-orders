@@ -901,8 +901,11 @@ def _normalize_order_status(raw: str | None, *, is_digital: bool = False) -> str
         return "delivered"
     if re.search(r"\bout\s+for\s+delivery\b", lower):
         return "out_for_delivery"
-    if re.search(r"\b(?:in\s+transit|shipped|arriving)\b", lower):
+    if re.search(r"\b(?:in\s+transit|shipped)\b", lower):
         return "shipped"
+    # Amazon also gives an arrival date before a package has left.
+    if re.search(r"\barriving\b", lower):
+        return "arriving"
     if re.search(r"\b(?:preparing\s+for\s+shipment|ordered|order\s+placed|placed|pending)\b", lower):
         return "ordered"
     return "unknown"
@@ -2769,12 +2772,13 @@ def _parse_order_details_like(
                 progress_rank = {
                     "cancelled": 0,
                     "ordered": 1,
-                    "shipped": 2,
-                    "out_for_delivery": 3,
-                    "delivered": 4,
-                    "return_started": 5,
-                    "returned": 6,
-                    "refunded": 7,
+                    "arriving": 2,
+                    "shipped": 3,
+                    "out_for_delivery": 4,
+                    "delivered": 5,
+                    "return_started": 6,
+                    "returned": 7,
+                    "refunded": 8,
                 }
                 status = min(non_unknown, key=lambda s: (progress_rank.get(s, 99), s))
 
@@ -3144,6 +3148,8 @@ _FRESH_PLACED_RE = re.compile(
     r"\AOrdered\s+(?P<date>.+?)(?:\s+\d{1,2}:\d{2}\s*[AP]M)?\Z",
     re.IGNORECASE | re.ASCII,
 )
+# While the tip can still be changed, its label also has an "Edit" link or button.
+_EDITABLE_TIP_RE = re.compile(r"driver tip\s*:?\s*edit", re.IGNORECASE)
 _ITEM_SUBTOTAL_LABELS: frozenset[str] = frozenset({"item(s) subtotal", "items subtotal", "item subtotal"})
 
 
@@ -3337,6 +3343,8 @@ def _extract_fresh_summary_rows(
             continue
         dt_el, values = pair
         label = _norm_space(dt_el.get_text(" ", strip=True)).rstrip(":").strip()
+        if _EDITABLE_TIP_RE.fullmatch(label):
+            label = "Driver tip"
         if not label and not any(_norm_space(v.get_text(" ", strip=True)) for v in values):
             continue
         parsed = _parse_one_amount([text for v in values for text in _charged_strings(v)], allow_note=True)
@@ -3394,6 +3402,30 @@ def _extract_fresh_placed_date(summary: Tag, *, prefer_dmy: bool) -> _dt.date | 
     return None
 
 
+def _extract_fresh_status(soup: BeautifulSoup) -> str:
+    """Read the status from the main heading, or from the line below it when the heading has none.
+
+    Newer pages say "Delivered <date>" in the heading and give a hint below it. Older ones have a general
+    heading and the status below it. Different texts for the same element are never chosen between.
+    """
+    for selector in ("#ufpo-order-status-primary", "#ufpo-order-status-secondary"):
+        texts: set[str] = set()
+        for el in select_outside_decoys(soup, selector):
+            if any(
+                p.name == "table" or p.get("role") in {"table", "grid"} or "hide" in (p.get("class") or [])
+                for p in (el, *el.parents)
+            ):
+                continue
+            _drop_fresh_decoys(el)
+            for hidden in el.select(".hide"):
+                hidden.decompose()
+            texts.add(_norm_space(el.get_text(" ", strip=True)))
+        statuses = {_normalize_order_status(text) for text in texts}
+        if statuses - {"unknown"}:
+            return statuses.pop() if len(texts) == 1 else "unknown"
+    return "unknown"
+
+
 def _parse_fresh_order_details(
     soup: BeautifulSoup,
     *,
@@ -3439,12 +3471,6 @@ def _parse_fresh_order_details(
         ) from None
 
     order_id = _extract_order_id_from_page(summary, source_label=source_label, view=view)
-    statuses: set[str] = set()
-    for status_el in select_outside_decoys(soup, "#ufpo-order-status-secondary"):
-        if any(p.name == "table" or p.get("role") in {"table", "grid"} for p in status_el.parents):
-            continue
-        _drop_fresh_decoys(status_el)
-        statuses.add(_norm_space(status_el.get_text(" ", strip=True)))
     lines_state: Literal["unknown", "partial", "complete"] = "unknown"
     if out_lines is not None and items_root is not None:
         complete = all_read and _fresh_lines_add_up(out_lines, items_root=items_root, summary_rows=summary_rows)
@@ -3463,7 +3489,7 @@ def _parse_fresh_order_details(
         view=view,
         observed_at=observed_at,
         placed=_extract_fresh_placed_date(summary, prefer_dmy=_prefers_dmy_dates(soup)),
-        status=_normalize_order_status(next(iter(statuses)) if len(statuses) == 1 else None),
+        status=_extract_fresh_status(soup),
         currency=_infer_currency(
             out_lines, adjustments, planned_tenders, totals, soup=soup, source_label=source_label, view=view
         ),

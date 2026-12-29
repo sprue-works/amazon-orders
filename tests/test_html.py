@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import datetime as _dt
 from decimal import Decimal
 import json
@@ -1069,7 +1069,7 @@ def test_fresh_sections_are_read_wherever_the_page_puts_them(placement: str) -> 
 
 @pytest.mark.parametrize(
     ("status_text", "expected"),
-    [("Arriving February 16", "shipped"), ("Out for delivery", "out_for_delivery"), (None, "unknown")],
+    [("Arriving February 16", "arriving"), ("Out for delivery", "out_for_delivery"), (None, "unknown")],
 )
 def test_fresh_status_never_comes_from_progress_steps(status_text: str | None, expected: str) -> None:
     soup = _fresh_soup()
@@ -1080,6 +1080,154 @@ def test_fresh_status_never_comes_from_progress_steps(status_text: str | None, e
     else:
         status.string = status_text
     assert _fresh_order(soup).status == expected
+
+
+def _new_fresh_soup() -> BeautifulSoup:
+    """The newer page: status in the main heading, a hint below it, and a tip that can still be changed."""
+    html = (FIXTURES_DIR / "grocery_order_fresh_editable_tip.html").read_text(encoding="utf-8")
+    return BeautifulSoup(html, "html.parser")
+
+
+def test_new_fresh_page_reads_heading_status_and_editable_tip() -> None:
+    order = _fresh_order(_new_fresh_soup())
+    assert order.status == "delivered"
+    assert _amounts(order) == [
+        ("shipping", Decimal("1.00")),
+        ("discount", Decimal("-2.00")),
+        ("tip", Decimal("3.00")),
+    ]
+    assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "complete"
+    assert order.coverage.lines.state == "complete"
+
+
+@pytest.mark.parametrize(
+    ("heading", "below", "expected"),
+    [
+        ("Arriving today", "Be sure to chill any perishables.", "arriving"),
+        ("Out for delivery", "Arriving by 9 PM", "out_for_delivery"),
+        ("Your order", "Delivered March 3", "delivered"),
+        ("Thank you", "Be sure to chill any perishables.", "unknown"),
+        (None, "Delivered March 3", "delivered"),
+        ("Cancelled", None, "cancelled"),
+    ],
+)
+def test_fresh_status_prefers_a_recognized_heading(heading: str | None, below: str | None, expected: str) -> None:
+    soup = _new_fresh_soup()
+    for el_id, text in (("ufpo-order-status-primary", heading), ("ufpo-order-status-secondary", below)):
+        el = soup.find(id=el_id)
+        if text is None:
+            el.decompose()
+        else:
+            el.string = text
+    assert _fresh_order(soup).status == expected
+
+
+@pytest.mark.parametrize(
+    "decoy",
+    [
+        '<div class="a-alert">{}</div>',
+        '<div class="hide">{}</div>',
+        '<div style="display:none">{}</div>',
+        '<div class="a-carousel-card">{}</div>',
+        '<div role="table">{}</div>',
+    ],
+)
+@pytest.mark.parametrize("page", [_fresh_soup, _new_fresh_soup])
+def test_fresh_heading_decoys_never_supply_the_status(decoy: str, page: Callable[[], BeautifulSoup]) -> None:
+    soup = page()
+    soup.body.insert(0, _fragment(decoy.format('<h1 id="ufpo-order-status-primary">Cancelled</h1>')))
+    heading = soup.select("#ufpo-order-status-primary")[-1]
+    heading.append(_fragment(decoy.format("Refunded")))
+    assert _fresh_order(soup) == _fresh_order(page())
+
+
+def test_conflicting_fresh_headings_give_no_status() -> None:
+    soup = _new_fresh_soup()
+    soup.find(id="ufpo-order-status-secondary").string = "Delivered March 3"
+    soup.body.append(_fragment('<h1 id="ufpo-order-status-primary">Cancelled</h1>'))
+    assert _fresh_order(soup).status == "unknown"
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [
+        '<dt><span id="ufpo-tip-label">Driver tip: <a href="#">Edit</a></span></dt>',
+        '<dt><span id="ufpo-tip-label">Driver tip:</span><button>Edit</button></dt>',
+        '<dt><span id="ufpo-tip-label">Driver tip:</span><span class="a-button"><input type="submit">'
+        '<span class="a-button-text">Edit</span></span></dt>',
+        '<dt><span id="ufpo-tip-label">Driver tip:</span></dt><span><a href="#">Edit</a></span>',
+        '<dt><a href="#">Driver tip:</a></dt>',
+    ],
+)
+def test_fresh_tip_is_read_wherever_the_edit_control_is(cell: str) -> None:
+    soup = _new_fresh_soup()
+    _set(soup.find(id="ufpo-tip-label").find_parent("div"), cell)
+    order = _fresh_order(soup)
+    assert ("tip", Decimal("3.00")) in _amounts(order)
+    assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "complete"
+
+
+@pytest.mark.parametrize("label", ["Service tip: <a href='#'>Edit</a>", "Driver tip: <a href='#'>Details</a>"])
+def test_other_fresh_labels_with_a_link_stay_unrecognized(label: str) -> None:
+    soup = _new_fresh_soup()
+    _set(soup.find(id="ufpo-tip-label").find_parent("dt"), label)
+    order = _fresh_order(soup)
+    assert ("other", Decimal("3.00")) in _amounts(order)
+    assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "partial"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Arriving Friday", "arriving"),
+        ("Now arriving March 9", "arriving"),
+        ("Preparing for shipment, arriving Friday", "arriving"),
+        ("Shipped, arriving Friday", "shipped"),
+        ("In transit, arriving Friday", "shipped"),
+        ("Out for delivery, arriving today", "out_for_delivery"),
+        ("Not yet shipped, arriving Friday", "ordered"),
+        ("Preparing for shipment", "ordered"),
+    ],
+)
+def test_arriving_status_on_orders_and_delivery_groups(text: str, expected: str) -> None:
+    head = '<h1>Order Details</h1><span class="order-id">111-0000031-0000031</span>'
+    item = (
+        '<div class="order-item"><a class="item-title" href="/dp/B000MUG001">Mug</a>'
+        '<span class="unit-price">$12.00</span></div>'
+    )
+    bodies = {
+        "order": f'<main id="orderDetails" class="order-details">{head}<p class="order-status">{text}</p>{item}</main>',
+        "group": f'<main id="orderDetails" class="order-details">{head}<section class="shipment">'
+        f'<h2 class="shipment-status">{text}</h2>{item}</section></main>',
+        "list": f'<main class="order-history"><div class="order-card"><span class="order-id">111-0000031-0000031</span>'
+        f'<span class="delivery-status">{text}</span>{item}</div></main>',
+    }
+    for name, body in bodies.items():
+        page = PageDocument(html=f"<html><body>{body}</body></html>", observed_at=OBS_T1)
+        order = parse_pages([page])[0].data
+        assert isinstance(order, OrderData)
+        assert order.status == expected, name
+        if name == "group":
+            assert [dg.status for dg in order.delivery_groups or ()] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("other", "expected"),
+    [("Preparing for shipment", "ordered"), ("Shipped", "arriving"), ("Delivered", "arriving")],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_arriving_ranks_between_ordered_and_shipped(other: str, expected: str, reverse: bool) -> None:
+    texts = ["Arriving Friday", other]
+    groups = "".join(
+        f'<section class="shipment"><h2 class="shipment-status">{text}</h2><div class="order-item">'
+        f'<a class="item-title" href="/dp/B000MUG00{n}">Mug {n}</a><span class="unit-price">$12.00</span></div></section>'
+        for n, text in enumerate(reversed(texts) if reverse else texts)
+    )
+    html = f"""<html><body><main id="orderDetails" class="order-details"><h1>Order Details</h1>
+    <span class="order-id">111-0000031-0000031</span>{groups}</main></body></html>"""
+    order = parse_pages([PageDocument(html=html, observed_at=OBS_T1)])[0].data
+    assert isinstance(order, OrderData)
+    assert order.status == expected
 
 
 def test_fresh_paid_delivery_fee_and_unresolvable_fee() -> None:
