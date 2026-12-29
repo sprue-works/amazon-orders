@@ -1,4 +1,4 @@
-"""Issue #43: opening and closing the tool's own Chrome Beta (stand-in launcher, synthetic data only)."""
+"""Issues #43 and #45: opening and closing the tool's own Chrome Beta (stand-in launcher, synthetic data only)."""
 
 from __future__ import annotations
 
@@ -141,7 +141,8 @@ def test_a_run_opens_the_browser_and_quits_it(
     [server] = beta.servers
     assert server.has_quit
     assert server.quit_requests == 1
-    assert server.closed_targets == server.created_targets
+    # Every page is closed, except the blank first window when no other window opens (`get`): quitting closes that.
+    assert set(server.created_targets) - set(server.closed_targets) == ({"target-1"} if argv[0] == "get" else set())
 
 
 def test_the_browser_gets_only_the_expected_flags_and_a_private_profile(
@@ -158,6 +159,7 @@ def test_the_browser_gets_only_the_expected_flags_and_a_private_profile(
             f"--user-data-dir={_profile()}",
             "--no-first-run",
             "--no-default-browser-check",
+            "--no-startup-window",
         ]
     ]
     assert stat.S_IMODE(_profile().stat().st_mode) == 0o700
@@ -239,6 +241,68 @@ def test_a_browser_still_running_on_the_profile_is_used_and_then_quit(
     assert _run(capsys, *LIST)[0] == 0
     assert beta.launches == []
     assert server.has_quit
+
+
+@pytest.mark.parametrize("left", ["no_page", "page_without_window", "page_in_window"])
+def test_a_running_browser_gets_a_window_only_if_it_has_none(beta: FakeBeta, left: str) -> None:
+    server = beta.start()
+    if left != "no_page":
+        server.created_targets.append("left")
+    if left == "page_without_window":
+        server.windowless_targets.add("left")
+    with own_browser.OwnBrowserTransport() as transport:
+        transport.fetch_url(U_MAIN)
+        transport.fetch_url(U_R1)
+    first = [] if left == "page_in_window" else [WINDOW]
+    assert server.created_params == [*first, BACKGROUND_TAB, BACKGROUND_TAB]
+    assert beta.launches == []
+    assert server.has_quit
+
+
+def _fail_first_window(monkeypatch: pytest.MonkeyPatch, error: BaseException, failing: str) -> None:
+    send = cdp.CdpBrowserTransport._send_command
+
+    def _send(self: Any, ws: Any, method: str, params: Any = None, **kwargs: Any) -> dict[str, Any]:
+        if method == failing:
+            raise error
+        return send(self, ws, method, params, **kwargs)
+
+    monkeypatch.setattr(cdp.CdpBrowserTransport, "_send_command", _send)
+
+
+@pytest.mark.parametrize("failing", ["Target.getTargets", "Target.createTarget"])
+@pytest.mark.parametrize("running", [False, True])
+def test_without_a_first_window_the_run_ends_and_the_browser_quits(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, running: bool, failing: str
+) -> None:
+    if running:
+        beta.start()
+    _fail_first_window(monkeypatch, BrowserFetchError("cdp_command_failed", "refused"), failing)
+    code, out, err = _run(capsys, *LIST)
+    assert (code, out) == (1, "")
+    assert "error [browser_window_failed]" in err
+    assert "warning" not in err
+    [server] = beta.servers
+    assert "Page.navigate" not in server.methods_seen
+    assert server.has_quit
+
+
+def test_no_page_loads_after_the_first_window_failed(beta: FakeBeta, monkeypatch: pytest.MonkeyPatch) -> None:
+    with own_browser.OwnBrowserTransport() as transport:
+        with monkeypatch.context() as patch:
+            _fail_first_window(patch, BrowserFetchError("cdp_command_failed", "refused"), "Target.createTarget")
+            with pytest.raises(BrowserFetchError):
+                transport.fetch_url(U_MAIN)
+        transport.fetch_url(U_MAIN)
+    assert beta.servers[0].created_params == [WINDOW, BACKGROUND_TAB]
+
+
+def test_ctrl_c_before_the_first_window_opens_quits_the_browser(
+    beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fail_first_window(monkeypatch, KeyboardInterrupt(), "Target.createTarget")
+    assert _run(capsys, *LIST)[0] == 130
+    assert beta.servers[0].has_quit
 
 
 @pytest.mark.parametrize("answer", ["nothing", "other_browser", "not_a_browser"])
@@ -491,7 +555,7 @@ def test_the_browser_quits_after_a_human_check_or_an_error(
     assert (exit_code, out) == (1, "")
     assert code is None or f"error [{code}]" in err
     assert beta.servers[0].has_quit
-    assert beta.servers[0].created_params == [BACKGROUND_TAB]
+    assert beta.servers[0].created_params == [WINDOW, BACKGROUND_TAB]
 
 
 def test_the_browser_quits_after_ctrl_c(
@@ -670,10 +734,12 @@ def test_only_a_sign_in_keeps_the_browser_open_and_the_next_run_quits_it(
     assert (code, out) == (1, "")
     assert "error [auth_required]" in err
     assert "stays open" in err and "run the command again" in err
+    assert "click Chrome Beta in the Dock" in err  # its window may be behind others
     assert "warning" not in err
     [server] = beta.servers
-    assert server.created_params == [BACKGROUND_TAB, WINDOW]
-    assert server.closed_targets == server.created_targets[:1]
+    assert server.created_params == [WINDOW, BACKGROUND_TAB, WINDOW]
+    # The blank first window is closed too, or it would cover the sign-in.
+    assert server.closed_targets == ["target-2", "target-1"]
     assert clock.sleeps == [5.0]  # the usual delay before the window's page load
     assert server.quit_requests == 0
     assert not resolve_default_cooldown_path().exists()
@@ -715,7 +781,7 @@ def test_an_objection_in_the_sign_in_window_starts_the_cooldown_and_quits(
     assert f"error [{code}]" in err
     assert "in cooldown until" in err
     assert "stays open" not in err
-    assert beta.servers[0].created_params == [BACKGROUND_TAB, WINDOW]
+    assert beta.servers[0].created_params == [WINDOW, BACKGROUND_TAB, WINDOW]
     assert beta.servers[0].has_quit
 
 
@@ -798,8 +864,17 @@ def test_only_the_scrolled_transactions_list_gets_a_window(
     assert code == 0, err
     [server] = beta.servers
     assert len(server.scrolls) == 2
-    # Main list, digital list and details, then the transactions list.
-    assert server.created_params == [BACKGROUND_TAB] * 3 + [WINDOW]
+    # The first window, then main list, digital list and details in it, then the transactions list.
+    assert server.created_params == [WINDOW] + [BACKGROUND_TAB] * 3 + [WINDOW]
+    # The blank first window is closed before the transactions window opens.
+    assert server.closed_targets == ["target-2", "target-3", "target-4", "target-1", "target-5"]
+
+
+def test_a_page_loaded_after_the_transactions_window_is_a_background_tab(beta: FakeBeta) -> None:
+    with own_browser.OwnBrowserTransport() as transport:
+        transport.fetch_and_scroll(U_TX, check_page=lambda _page: None, should_scroll=lambda _page, _again: False)
+        transport.fetch_url(U_R1)
+    assert beta.servers[0].created_params == [WINDOW, WINDOW, BACKGROUND_TAB]
 
 
 def _leave_two_pages_open(beta: FakeBeta) -> FakeLoopbackCdpServer:
@@ -827,7 +902,6 @@ def test_without_the_transactions_window_other_pages_stay_open(
 ) -> None:
     server = _leave_two_pages_open(beta)
     assert _run(capsys, "list", "--source", "browser")[0] == 0
-    assert "Target.getTargets" not in server.methods_seen
     assert not {"sign-in", "other"} & set(server.closed_targets)
 
 
@@ -847,7 +921,8 @@ def test_a_page_that_cannot_be_closed_does_not_stop_the_run(
     send = cdp.CdpBrowserTransport._send_command
 
     def _send(self: Any, ws: Any, method: str, params: Any = None, **kwargs: Any) -> dict[str, Any]:
-        if failing in (method, (params or {}).get("targetId")):
+        closing = "Target.createTarget" in server.methods_seen  # and not still looking for a first window
+        if closing and failing in (method, (params or {}).get("targetId")):
             raise BrowserFetchError("cdp_command_failed", "refused")
         return send(self, ws, method, params, **kwargs)
 
@@ -866,7 +941,7 @@ def test_a_transactions_list_that_is_not_scrolled_stays_in_a_background_tab(
     assert _run(capsys, *argv)[0] == 0
     [server] = beta.servers
     assert server.scrolls == []
-    assert WINDOW not in server.created_params
+    assert server.created_params == [WINDOW] + [BACKGROUND_TAB] * (len(server.created_params) - 1)
 
 
 def test_a_list_that_loads_nothing_more_still_ends_with_the_usual_warning(

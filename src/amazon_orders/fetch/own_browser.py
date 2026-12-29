@@ -49,7 +49,10 @@ def _run_open(command: list[str]) -> subprocess.CompletedProcess[str]:
 
 
 def open_chrome_beta(chrome_args: list[str]) -> None:
-    """Open a new instance of Chrome Beta with `chrome_args`, without bringing it to the front."""
+    """Open a new instance of Chrome Beta with `chrome_args`.
+
+    `-g` alone does not keep it in the background: Chrome comes to the front when it opens its startup window.
+    """
     try:
         result = _run_open(["/usr/bin/open", "-n", "-g", "-b", _BUNDLE_ID, "--args", *chrome_args])
     except subprocess.TimeoutExpired:
@@ -117,6 +120,7 @@ class OwnBrowserTransport:
         self._lock_fd: int | None = None  # the open profile folder, locked for this run
         self._browser: CdpBrowserTransport | None = None
         self._launched = False
+        self._has_window = False
         self._unanswered = False  # something listens at the browser's port, but does not answer as it should
         self._keep_open = False
         self._closed = False
@@ -174,6 +178,15 @@ class OwnBrowserTransport:
             if not self._find_browser(wait=_UNCLEAR_WAIT_SECONDS, starting=False):
                 self._launch()
         assert self._browser is not None
+        if not self._has_window:
+            try:
+                self._browser.ensure_window()
+            except BrowserFetchError:
+                raise BrowserFetchError(
+                    "browser_window_failed",
+                    "Chrome Beta is running, but the tool could not open a window in it; run the command again.",
+                ) from None
+            self._has_window = True
         return self._browser
 
     def _lock_profile(self) -> None:
@@ -214,6 +227,7 @@ class OwnBrowserTransport:
                     f"--user-data-dir={self._profile_dir}",
                     "--no-first-run",
                     "--no-default-browser-check",
+                    "--no-startup-window",  # it would take the focus; `ensure_window` opens one that does not
                 ]
             )
         except BrowserFetchError:

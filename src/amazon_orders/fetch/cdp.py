@@ -1446,29 +1446,55 @@ class CdpBrowserTransport:
                 return False
             time.sleep(min(_QUIT_POLL_SECONDS, _time_left(deadline)))
 
-    def _close_other_pages(self) -> None:
-        """Close every open page, such as a sign-in window, because a page behind another window is hidden.
+    def ensure_window(self) -> None:
+        """Open a blank background window if the browser has none, so that no page load opens one of its own."""
+        deadline = time.monotonic() + self._navigation_timeout
+        for page_id in self._page_ids(deadline=deadline):
+            try:
+                self._send_command(
+                    self._ensure_connected(deadline=deadline),
+                    "Browser.getWindowForTarget",
+                    {"targetId": page_id},
+                    deadline=deadline,
+                )
+            except BrowserFetchError as exc:
+                if exc.code != "cdp_command_failed":
+                    raise
+            else:
+                return
+        self._create_target(self._ensure_connected(deadline=deadline), "about:blank", window=True, deadline=deadline)
 
-        Amazon loads no older charges in a hidden page. The run goes on if a page cannot be closed.
+    def _page_ids(self, *, deadline: float) -> list[Any]:
+        targets = self._send_command(
+            self._ensure_connected(deadline=deadline), "Target.getTargets", deadline=deadline
+        ).get("targetInfos")
+        return [
+            target.get("targetId")
+            for target in (targets if isinstance(targets, list) else [])
+            if isinstance(target, dict) and target.get("type") == "page"
+        ]
+
+    def _close_other_pages(self) -> None:
+        """Close every open page, such as the blank first window, because it could cover the window opened next.
+
+        Amazon loads no older charges in a covered page, and a covered sign-in is hard to find. The run goes on
+        if a page cannot be closed.
         """
         deadline = time.monotonic() + _CLOSE_TARGET_TIMEOUT_SECONDS
         try:
-            targets = self._send_command(
-                self._ensure_connected(deadline=deadline), "Target.getTargets", deadline=deadline
-            ).get("targetInfos")
+            page_ids = self._page_ids(deadline=deadline)
         except BrowserFetchError:
             return
-        for target in targets if isinstance(targets, list) else []:
-            if isinstance(target, dict) and target.get("type") == "page":
-                try:
-                    self._send_command(
-                        self._ensure_connected(deadline=deadline),
-                        "Target.closeTarget",
-                        {"targetId": target.get("targetId")},
-                        deadline=deadline,
-                    )
-                except BrowserFetchError:
-                    continue
+        for page_id in page_ids:
+            try:
+                self._send_command(
+                    self._ensure_connected(deadline=deadline),
+                    "Target.closeTarget",
+                    {"targetId": page_id},
+                    deadline=deadline,
+                )
+            except BrowserFetchError:
+                continue
 
     def _create_target(self, ws: _LoopbackWebSocket, url: str, *, window: bool, deadline: float) -> str:
         """Open a background tab, or a window that is visible but does not take the focus."""
@@ -1764,15 +1790,13 @@ class CdpBrowserTransport:
         should_scroll: Callable[[FetchedPage, bool], bool] | None,
         keep_open: bool,
     ) -> FetchedPage:
-        scroll_window = self._scroll_in_window and should_scroll is not None
-        if scroll_window:
+        window = keep_open or (self._scroll_in_window and should_scroll is not None)
+        if window:
             self._close_other_pages()
         ws = self._ensure_connected()
         deadline = time.monotonic() + self._navigation_timeout
 
-        target_id = self._create_target(
-            ws, "about:blank", window=keep_open or scroll_window, deadline=deadline
-        )
+        target_id = self._create_target(ws, "about:blank", window=window, deadline=deadline)
 
         primary_error: BaseException | None = None
         try:
