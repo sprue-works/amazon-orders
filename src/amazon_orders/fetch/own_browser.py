@@ -120,14 +120,24 @@ class OwnBrowserTransport:
         self._lock_fd: int | None = None  # the open profile folder, locked for this run
         self._browser: CdpBrowserTransport | None = None
         self._launched = False
-        self._has_window = False
         self._unanswered = False  # something listens at the browser's port, but does not answer as it should
         self._keep_open = False
         self._closed = False
 
     def fetch_url(self, url: str) -> FetchedPage:
-        """Load `url` in a background tab."""
-        return self._connected().fetch_url(url)
+        """Load `url` in a background tab, first opening a window for it if the browser has none.
+
+        There is none after the launch and after the transactions window closed, or if the user closed it.
+        """
+        browser = self._connected()
+        try:
+            browser.ensure_window()
+        except BrowserFetchError:
+            raise BrowserFetchError(
+                "browser_window_failed",
+                "The tool could not open a window in Chrome Beta; run the command again.",
+            ) from None
+        return browser.fetch_url(url)
 
     def fetch_and_scroll(
         self,
@@ -178,15 +188,6 @@ class OwnBrowserTransport:
             if not self._find_browser(wait=_UNCLEAR_WAIT_SECONDS, starting=False):
                 self._launch()
         assert self._browser is not None
-        if not self._has_window:
-            try:
-                self._browser.ensure_window()
-            except BrowserFetchError:
-                raise BrowserFetchError(
-                    "browser_window_failed",
-                    "Chrome Beta is running, but the tool could not open a window in it; run the command again.",
-                ) from None
-            self._has_window = True
         return self._browser
 
     def _lock_profile(self) -> None:
@@ -254,7 +255,7 @@ class OwnBrowserTransport:
             if found is not None:
                 port, browser_path = found
                 browser = CdpBrowserTransport(
-                    f"http://127.0.0.1:{port}", browser_path=browser_path, scroll_in_window=True
+                    f"http://127.0.0.1:{port}", browser_path=browser_path, own_browser=True
                 )
                 try:
                     browser.connect(deadline=deadline)

@@ -307,6 +307,7 @@ class FakeLoopbackCdpServer:
         self.created_targets: list[str] = []
         self.closed_targets: list[str] = []
         self.windowless_targets: set[str] = set()  # listed as pages, but in no window
+        self.tabs_without_window: list[str] = []  # tabs opened when there was no window, so Chrome opens one
         self.pongs_received: list[bytes] = []
         self.all_client_frames_masked: bool = True
         self.server_errors: list[str] = []
@@ -536,6 +537,9 @@ class FakeLoopbackCdpServer:
                 with self._lock:
                     self._target_counter += 1
                     tid = f"target-{self._target_counter}"
+                    in_windows = set(self.created_targets) - set(self.closed_targets) - self.windowless_targets
+                    if not params.get("newWindow") and not in_windows:
+                        self.tabs_without_window.append(tid)
                     self.created_targets.append(tid)
                     self.created_params.append(params)
                 target_urls[tid] = params.get("url", "about:blank")

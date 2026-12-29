@@ -141,6 +141,7 @@ def test_a_run_opens_the_browser_and_quits_it(
     [server] = beta.servers
     assert server.has_quit
     assert server.quit_requests == 1
+    assert server.tabs_without_window == []
     # Every page is closed, except the blank first window when no other window opens (`get`): quitting closes that.
     assert set(server.created_targets) - set(server.closed_targets) == ({"target-1"} if argv[0] == "get" else set())
 
@@ -280,7 +281,7 @@ def test_without_a_first_window_the_run_ends_and_the_browser_quits(
     _fail_first_window(monkeypatch, BrowserFetchError("cdp_command_failed", "refused"), failing)
     code, out, err = _run(capsys, *LIST)
     assert (code, out) == (1, "")
-    assert "error [browser_window_failed]" in err
+    assert "error [browser_window_failed]: The tool could not open a window in Chrome Beta; run" in err
     assert "warning" not in err
     [server] = beta.servers
     assert "Page.navigate" not in server.methods_seen
@@ -870,11 +871,32 @@ def test_only_the_scrolled_transactions_list_gets_a_window(
     assert server.closed_targets == ["target-2", "target-3", "target-4", "target-1", "target-5"]
 
 
-def test_a_page_loaded_after_the_transactions_window_is_a_background_tab(beta: FakeBeta) -> None:
+def test_pages_loaded_after_the_transactions_window_share_one_new_window(beta: FakeBeta) -> None:
     with own_browser.OwnBrowserTransport() as transport:
+        transport.fetch_url(U_MAIN)
         transport.fetch_and_scroll(U_TX, check_page=lambda _page: None, should_scroll=lambda _page, _again: False)
+        transport.fetch_url(U_R1)  # such as the next page of a list that has a link to it
         transport.fetch_url(U_R1)
-    assert beta.servers[0].created_params == [WINDOW, WINDOW, BACKGROUND_TAB]
+    [server] = beta.servers
+    assert server.created_params == [WINDOW, BACKGROUND_TAB, WINDOW, WINDOW, BACKGROUND_TAB, BACKGROUND_TAB]
+    assert server.tabs_without_window == []
+
+
+def test_a_window_the_user_closes_during_a_run_is_replaced(beta: FakeBeta) -> None:
+    with own_browser.OwnBrowserTransport() as transport:
+        transport.fetch_url(U_MAIN)
+        beta.servers[0].closed_targets.append("target-1")
+        transport.fetch_url(U_R1)
+    assert beta.servers[0].created_params == [WINDOW, BACKGROUND_TAB, WINDOW, BACKGROUND_TAB]
+    assert beta.servers[0].tabs_without_window == []
+
+
+def test_only_the_tools_own_browser_has_its_other_pages_closed(beta: FakeBeta) -> None:
+    server = _leave_two_pages_open(beta)
+    with cdp.CdpBrowserTransport(server.cdp_url) as transport:
+        transport.open_window(U_MAIN, check_page=lambda _page: None)
+    assert server.created_params == [WINDOW]
+    assert server.closed_targets == []
 
 
 def _leave_two_pages_open(beta: FakeBeta) -> FakeLoopbackCdpServer:
@@ -921,7 +943,7 @@ def test_a_page_that_cannot_be_closed_does_not_stop_the_run(
     send = cdp.CdpBrowserTransport._send_command
 
     def _send(self: Any, ws: Any, method: str, params: Any = None, **kwargs: Any) -> dict[str, Any]:
-        closing = "Target.createTarget" in server.methods_seen  # and not still looking for a first window
+        closing = server.methods_seen.count("Page.navigate") == 3  # all tabs are done, and the window is next
         if closing and failing in (method, (params or {}).get("targetId")):
             raise BrowserFetchError("cdp_command_failed", "refused")
         return send(self, ws, method, params, **kwargs)
