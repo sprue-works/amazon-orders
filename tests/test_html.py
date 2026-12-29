@@ -1156,6 +1156,7 @@ def test_conflicting_fresh_headings_give_no_status() -> None:
         '<dt><span id="ufpo-tip-label">Driver tip:</span><span class="a-button"><input type="submit">'
         '<span class="a-button-text">Edit</span></span></dt>',
         '<dt><span id="ufpo-tip-label">Driver tip:</span></dt><span><a href="#">Edit</a></span>',
+        '<dt><span id="ufpo-tip-label">Driver tip:</span> <a href="#">Change</a> <span role="button">Close</span></dt>',
         '<dt><a href="#">Driver tip:</a></dt>',
     ],
 )
@@ -1167,7 +1168,7 @@ def test_fresh_tip_is_read_wherever_the_edit_control_is(cell: str) -> None:
     assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "complete"
 
 
-@pytest.mark.parametrize("label", ["Service tip: <a href='#'>Edit</a>", "Driver tip: <a href='#'>Details</a>"])
+@pytest.mark.parametrize("label", ["Service tip: <a href='#'>Edit</a>", "Driver tip support: <a href='#'>Edit</a>", "Driver tip: <span>Pending</span>"])
 def test_other_fresh_labels_with_a_link_stay_unrecognized(label: str) -> None:
     soup = _new_fresh_soup()
     _set(soup.find(id="ufpo-tip-label").find_parent("dt"), label)

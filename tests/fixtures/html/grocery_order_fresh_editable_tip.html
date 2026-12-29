@@ -6,8 +6,10 @@
 </head>
 <body>
   <div id="ufpo-od-main-section">
-    <h1 id="ufpo-order-status-primary">Delivered March 3 at 9:41 AM</h1>
-    <h4 id="ufpo-order-status-secondary">Be sure to chill any perishables.</h4>
+    <div id="ufpo-order-status-container">
+      <h2 id="ufpo-order-status-primary">Delivered March 3 at 9:41 AM</h2>
+      <span id="ufpo-order-status-secondary">Be sure to chill any perishables.</span>
+    </div>
     <ul class="ufpo-progress-tracker">
       <li>Ordered</li>
       <li>Preparing</li>
@@ -57,9 +59,23 @@
           <div class="a-column a-span8"><dt class="a-list-item"><a href="#">Deals &amp; Discounts:</a></dt></div>
           <div class="a-column a-span4"><dd class="a-list-item">-$2.00</dd></div>
         </div>
-        <div class="a-row">
-          <div class="a-column a-span8"><dt class="a-list-item"><span id="ufpo-tip-label">Driver tip:</span> <a href="#">Edit</a></dt></div>
-          <div class="a-column a-span4"><dd class="a-list-item"><span id="ufpo-tip-amount">$3.00</span></dd></div>
+        <div class="a-row a-grid-vertical-align a-grid-center">
+          <div class="a-column a-span8 a-text-left">
+            <dt class="a-list-item">
+              <span id="ufpo-tip-label">Driver tip:</span>
+              <span class="a-declarative"><span class="a-declarative"><a id="ufpo-tip-mod-edit-link" class="a-size-small a-link-normal ufpo-tip-mod-form-hidden-group" href="#">Edit</a></span></span>
+              <span class="a-declarative"><span class="a-declarative"><a id="ufpo-tip-mod-cancel-link" class="a-size-small a-link-normal ufpo-tip-mod-form-visible-group" href="#">Cancel</a></span></span>
+            </dt>
+          </div>
+          <div class="a-column a-span4 a-text-right tip-mod-column a-span-last">
+            <dd class="a-list-item">
+              <span id="ufpo-tip-amount" class="ufpo-tip-mod-form-hidden-group">$3.00</span>
+              <form id="ufpo-tip-mod-form" class="ufpo-tip-mod-form-visible-group a-spacing-none">
+                <input id="ufpo-tip-mod-input-box" class="a-input-text a-width-small" type="number"/>
+                <span id="ufpo-tip-mod-apply-button" class="a-button a-button-thumbnail"><span class="a-button-inner"><input class="a-button-input" type="submit"/><span id="ufpo-tip-mod-apply-button-announce" class="a-button-text a-text-center">Apply</span></span></span>
+              </form>
+            </dd>
+          </div>
         </div>
         <div class="a-row">
           <div class="a-column a-span8"><dt class="a-list-item">Grand Total:</dt></div>
