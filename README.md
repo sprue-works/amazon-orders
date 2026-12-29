@@ -172,6 +172,21 @@ Amazon's general transactions page first shows only the latest charges and loads
 - **Objections:** after each scroll the page is checked like a newly loaded one. While scrolling, an HTTP `429` or `503` answer to any request the tab makes to Amazon ends the run and starts the cooldown.
 - **What is not scrolled:** `list` without `--since`, `get`, transactions pages for one order, and pages without this scrolling list. If another link already led to the general list, that copy is used as it is, and the warning appears if it does not go back far enough.
 
+### When Amazon Changes a Charge's Date
+
+Amazon can show one charge with different dates on different pages, and it can move the date when a pending charge completes. Rows from different pages count as one charge (or one refund) when they have:
+
+- the same amount and currency,
+- at least one order number in common,
+- no conflicting payment method (a missing card, network or last 4 digits is not a conflict), and
+- dates at most 14 days apart. This holds for all rows of the charge, also when it is on three or more pages.
+
+Rows with the same date are paired first, then the closest dates. Rows from the same page, or from one list that a browser run reads page by page, always stay separate charges. Saved files do not show that they are consecutive pages of one list, so they count as different pages: two equal charges for one order that are split over two such files can become one.
+
+The record takes its status and date from the newest page. If the pages were read at the same time, completed wins over pending, then the later date wins.
+
+A charge that names an order keeps its `id` when its date or status changes. Charge and refund IDs from earlier versions change once. [What the ID is built from](docs/contract-v1.md#2-envelope-namespaces-identity-and-time) lists when it can still change.
+
 ### Amazon Fresh Orders
 
 Amazon Fresh order pages (`/uff/your-account/order-details`) produce ordinary `order` records:
@@ -306,6 +321,7 @@ result = sanitize_files(
 - [`tests/test_fixtures.py`](tests/test_fixtures.py) — Executable pytest suite validating all positive snapshot cases, negative vectors, CLI checks, and privacy canary redaction.
 - [`tests/test_sanitize.py`](tests/test_sanitize.py) — Executable offline pytest suite covering HTML DOM preservation, multi-file deterministic pseudonymization, planted privacy canary redaction, fail-closed auditing, non-in-place path safety, and subprocess CLI behavior.
 - [`tests/test_html.py`](tests/test_html.py) — Executable offline pytest suite covering `PageFetcher`/`LocalHtmlSource`, HTML view detection/parsing, multi-view combining, transaction deduplication, layout drift, and privacy canary redaction.
+- [`tests/test_charge_identity.py`](tests/test_charge_identity.py) — Offline pytest suite covering one record and one stable ID per charge when Amazon changes its date.
 - [`tests/test_cli.py`](tests/test_cli.py) — Executable unit and subprocess pytest suite covering `query.py`, `amazon-orders get`/`list`, `[since, before)` boundary semantics, shared-payment deduplication, Unix piping into `amazon-orders-validate`, exit codes `0`/`1`/`2`, and privacy canary redaction on `stderr`.
 - [`tests/test_fetch.py`](tests/test_fetch.py) — Strictly offline unit and localhost loopback fake-CDP HTTP/WebSocket integration tests covering `CdpBrowserTransport`, `BrowserPageFetcher`, pagination, date-window early stopping, link allowlisting, sign-in/CAPTCHA fail-closed guards, tab cleanup, and end-to-end CLI piping.
 - [`tests/test_scroll.py`](tests/test_scroll.py) — Offline tests for scrolling the transactions list, against the fake CDP server.

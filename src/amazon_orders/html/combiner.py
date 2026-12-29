@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import datetime as _dt
 from decimal import Decimal
 import hashlib
+from itertools import combinations
 import re
 from typing import Any, TypeVar
 
@@ -74,6 +75,9 @@ _UTC_TS_RE = re.compile(
     re.ASCII,
 )
 _PAGINATED_TX_STREAM_LABEL_RE = re.compile(r"\Abrowser-tx(\d+)-p\d+\Z", re.ASCII)
+
+# Amazon can move a charge's date, for example when a pending charge completes.
+_MAX_DATE_SHIFT = _dt.timedelta(days=14)
 
 _VALIDATOR: ContractValidator | None = None
 
@@ -880,6 +884,29 @@ def _comparable_tender_key(tender: TenderHint | None) -> tuple[int, str, str, st
     return (1, tender.type, tender.network or "", tender.last4 or "")
 
 
+def _tenders_conflict(a: TenderHint | None, b: TenderHint | None) -> bool:
+    """A missing tender, card network or last 4 digits never conflicts with a known one."""
+    if a is None or b is None:
+        return False
+    return (
+        a.type != b.type
+        or (a.network is not None and b.network is not None and a.network != b.network)
+        or (a.last4 is not None and b.last4 is not None and a.last4 != b.last4)
+    )
+
+
+def _resolve_tender(newest_first: list[TenderHint]) -> TenderHint | None:
+    """Take the newest tender, and fill what it does not name from older ones that agree with it."""
+    if not newest_first:
+        return None
+    tender = newest_first[0]
+    for older in newest_first[1:]:
+        if not _tenders_conflict(tender, older):
+            known = {"network": tender.network or older.network, "last4": tender.last4 or older.last4}
+            tender = TenderHint(type=tender.type, **{k: v for k, v in known.items() if v is not None})
+    return tender
+
+
 def _tx_sig_key(row: ParsedTransactionRow) -> tuple[Any, ...]:
     """Status-independent, context-independent, fully comparable matching signature."""
     date_tag = (1, row.date.isoformat()) if row.date is not None else (0, "")
@@ -929,7 +956,8 @@ def _obs_recency_key(obs: _TxObservation) -> tuple[Any, ...]:
     row = obs.row
     return (
         _parse_utc_sort_key(row.observed_at),
-        1 if row.status != "unknown" else 0,
+        {"unknown": 0, "pending": 1}.get(row.status, 2),
+        row.date or _dt.date.min,
         1 if row.source_id is not None else 0,
         len(obs.order_ids),
         tuple(sorted(obs.order_ids)),
@@ -956,6 +984,58 @@ def _clusters_compatible_for_merge(c1: _TransactionCluster, c2: _TransactionClus
     if not c1.order_ids or not c2.order_ids:
         return True
     return False
+
+
+def _moved_date_distance(c1: _TransactionCluster, c2: _TransactionCluster) -> _dt.timedelta | None:
+    """Return how far apart the dates of two readings of one charge are, or None if they can't be one charge."""
+    if c1.order_ids.isdisjoint(c2.order_ids) or not c1.page_indices.isdisjoint(c2.page_indices):
+        return None
+    if c1.source_id is not None and c2.source_id is not None:
+        return None
+    if any(_tenders_conflict(a.row.tender, b.row.tender) for a in c1.observations for b in c2.observations):
+        return None
+    dates = [obs.row.date for obs in (*c1.observations, *c2.observations)]
+    known = [date for date in dates if date is not None]
+    if len(known) < len(dates):
+        return None
+    distance = max(known) - min(known)
+    return distance if distance <= _MAX_DATE_SHIFT else None
+
+
+def _merge_moved_dates(clusters: list[_TransactionCluster]) -> list[_TransactionCluster]:
+    """Merge what is left of each charge whose date or card differs between pages, closest dates first.
+
+    All rows of one charge lie within `_MAX_DATE_SHIFT`, so the result does not depend on the page order.
+    """
+    same_amount: dict[tuple[str, str, str], list[_TransactionCluster]] = {}
+    for cluster in clusters:
+        amount = cluster.observations[0].row.amount
+        key = (cluster.kind, _canonical_decimal_str(amount.amount), amount.currency)
+        same_amount.setdefault(key, []).append(cluster)
+
+    def _rank(distance: _dt.timedelta, c1: _TransactionCluster, c2: _TransactionCluster) -> tuple[Any, ...]:
+        rows = sorted(sorted(_obs_canonical_sort_key(o) for o in c.observations) for c in (c1, c2))
+        first_date = min(o.row.date for c in (c1, c2) for o in c.observations if o.row.date is not None)
+        return (distance, len(c1.order_ids ^ c2.order_ids), first_date, rows)
+
+    merged: list[_TransactionCluster] = []
+    for group in same_amount.values():
+        while True:
+            pairs = [
+                (_rank(distance, c1, c2), i, j)
+                for (i, c1), (j, c2) in combinations(enumerate(group), 2)
+                if (distance := _moved_date_distance(c1, c2)) is not None
+            ]
+            if not pairs:
+                break
+            _, i, j = min(pairs)
+            target, other = group[i], group.pop(j)
+            target.observations.extend(other.observations)
+            target.page_indices |= other.page_indices
+            target.order_ids |= other.order_ids
+            target.source_id = target.source_id or other.source_id
+        merged.extend(group)
+    return merged
 
 
 def _combine_transactions(
@@ -1116,7 +1196,10 @@ def _combine_transactions(
                         j += 1
                 i += 1
 
-    # 4. Resolve per-field newest-observation state for each cluster
+    # 4. Pair the rows that are still left over because their date or card differs between pages
+    clusters = _merge_moved_dates(clusters)
+
+    # 5. Resolve per-field newest-observation state for each cluster
     @dataclass(frozen=True)
     class _ResolvedTx:
         kind: str
@@ -1142,7 +1225,7 @@ def _combine_transactions(
             "unknown",
         )
         tx_date = next((o.row.date for o in obs_newest_first if o.row.date is not None), None)
-        tender = next((o.row.tender for o in obs_newest_first if o.row.tender is not None), None)
+        tender = _resolve_tender([o.row.tender for o in obs_newest_first if o.row.tender is not None])
         source_id = next((o.row.source_id for o in obs_newest_first if o.row.source_id is not None), None)
         observed_at = _max_timestamp(o.row.observed_at for o in obs_newest_first)
 
@@ -1164,7 +1247,8 @@ def _combine_transactions(
                 debit_tender_types_by_order.setdefault(oid, set()).add(tender.type)
 
         # Stable, status-free, order-scoped fallback entity key so unrelated orders never collide
-        # across separate vs combined invocations (while preserving pending -> completed stability).
+        # across separate vs combined invocations. Amazon can move the date of a charge, so the date
+        # is part of the key only when no order names the charge.
         if source_id is not None:
             base_id_key = f"{source}|{cluster.kind}|sid|{source_id}"
         else:
@@ -1174,9 +1258,10 @@ def _combine_transactions(
                 else "none"
             )
             orders_str = ",".join(sorted_oids)
+            date_str = "" if sorted_oids else tx_date.isoformat() if tx_date else "none"
             base_id_key = (
                 f"{source}|{cluster.kind}|"
-                f"{tx_date.isoformat() if tx_date else 'none'}|"
+                f"{date_str}|"
                 f"{_canonical_decimal_str(newest.amount.amount)}|{newest.amount.currency}|"
                 f"{tender_str}|{orders_str}"
             )
@@ -1199,6 +1284,7 @@ def _combine_transactions(
     resolved_list.sort(
         key=lambda r: (
             r.base_id_key,
+            r.date or _dt.date.max,
             tuple((oid, _canonical_decimal_str(amt.amount) if amt else "") for oid, amt in r.order_links),
             r.status,
             r.observed_at,
