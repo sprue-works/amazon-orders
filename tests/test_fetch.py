@@ -306,6 +306,7 @@ class FakeLoopbackCdpServer:
         self.methods_seen: list[str] = []
         self.created_targets: list[str] = []
         self.closed_targets: list[str] = []
+        self.windowless_targets: set[str] = set()  # listed as pages, but in no window
         self.pongs_received: list[bytes] = []
         self.all_client_frames_masked: bool = True
         self.server_errors: list[str] = []
@@ -546,6 +547,13 @@ class FakeLoopbackCdpServer:
                 infos = [{"targetId": tid, "type": "page"} for tid in still_open]
                 infos.append({"targetId": "worker", "type": "service_worker"})
                 self._send_json_text(conn, {"id": cmd_id, "result": {"targetInfos": infos}})
+
+            elif method == "Browser.getWindowForTarget":
+                if params["targetId"] in self.windowless_targets:
+                    reply: dict[str, Any] = {"error": {"code": -32000, "message": "Browser window not found"}}
+                else:
+                    reply = {"result": {"windowId": 1, "bounds": {}}}
+                self._send_json_text(conn, {"id": cmd_id, **reply})
 
             elif method == "Target.attachToTarget":
                 tid = params["targetId"]

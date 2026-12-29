@@ -627,8 +627,8 @@ class _FetchSession:
             message = "Amazon wants you to sign in, but the window for it could not be opened; run the command again."
         else:
             message = (
-                "Amazon wants you to sign in. Chrome Beta stays open with your orders page: "
-                "sign in there, then run the command again."
+                "Amazon wants you to sign in. Chrome Beta stays open with your orders page, maybe behind other "
+                "windows: click Chrome Beta in the Dock, sign in there, then run the command again."
             )
         raise BrowserFetchError("auth_required", message) from None
 
