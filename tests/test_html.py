@@ -1148,6 +1148,21 @@ def test_hidden_copy_inside_the_fresh_heading_is_ignored() -> None:
     assert _fresh_order(soup) == _fresh_order(_new_fresh_soup())
 
 
+@pytest.mark.parametrize("copy", ["", "Your order", "Delivered March 3"])
+def test_second_fresh_heading_without_another_status_changes_nothing(copy: str) -> None:
+    soup = _new_fresh_soup()
+    soup.body.append(_fragment(f'<h2 id="ufpo-order-status-primary">{copy}</h2>'))
+    assert _fresh_order(soup).status == "delivered"
+
+
+def test_progress_steps_inside_the_fresh_heading_are_ignored() -> None:
+    soup = _new_fresh_soup()
+    heading = soup.find(id="ufpo-order-status-primary")
+    heading.string = "Arriving today"
+    heading.append(soup.select_one("ul.ufpo-progress-tracker").extract())
+    assert _fresh_order(soup).status == "arriving"
+
+
 def test_conflicting_fresh_headings_give_no_status() -> None:
     soup = _new_fresh_soup()
     soup.find(id="ufpo-order-status-secondary").string = "Delivered March 3"
@@ -1168,6 +1183,7 @@ def test_conflicting_fresh_headings_give_no_status() -> None:
         '<dt><!-- tip row --><span>Driver tip:</span> <a href="#">Edit</a></dt>',
         '<dt><span>Driver tip:</span> <a href="#">Edit</a><script>var a=1</script></dt>',
         '<dt><a href="#">Driver tip:</a></dt>',
+        '<dt><a href="#">Driver tip:</a> <a href="#">Edit</a></dt>',
     ],
 )
 def test_fresh_tip_is_read_wherever_the_edit_control_is(cell: str) -> None:
@@ -1178,7 +1194,7 @@ def test_fresh_tip_is_read_wherever_the_edit_control_is(cell: str) -> None:
     assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "complete"
 
 
-@pytest.mark.parametrize("label", ["Service tip: <a href='#'>Edit</a>", "Driver tip support: <a href='#'>Edit</a>", "Driver tip: <span>Pending</span>", "Driver tip: Edit"])
+@pytest.mark.parametrize("label", ["Service tip: <a href='#'>Edit</a>", "Driver tip support: <a href='#'>Edit</a>", "Driver tip: <span>Pending</span>", "Driver tip: Edit", "Delivery Fee: <a href='#'>Edit</a>"])
 def test_other_fresh_labels_stay_unrecognized(label: str) -> None:
     soup = _new_fresh_soup()
     _set(soup.find(id="ufpo-tip-label").find_parent("dt"), label)

@@ -3326,18 +3326,24 @@ def line_totals_contradict(lines: Sequence[OrderLine], totals: Sequence[OrderTot
     )
 
 
-def _is_control(tag: Tag) -> bool:
-    return tag.name in {"a", "button"} or tag.get("role") in {"button", "link"} or "a-button" in (tag.get("class") or [])
+def _label_text(el: Tag) -> str:
+    return _norm_space(el.get_text(" ", strip=True)).rstrip(":").strip()
+
+
+def _is_control_beside_tip_label(tag: Tag) -> bool:
+    is_control = (
+        tag.name in {"a", "button"}
+        or tag.get("role") in {"button", "link"}
+        or "a-button" in (tag.get("class") or [])
+    )
+    return is_control and _label_text(tag).lower() != "driver tip"
 
 
 def _fresh_summary_label(dt_el: Tag) -> str:
     """Return a row's label. The driver tip's label leaves out the links and buttons for changing the tip."""
-    outside = " ".join(node for node in dt_el.strings if node.find_parent(_is_control) is None)
-    for text in (outside, dt_el.get_text(" ", strip=True)):
-        label = _norm_space(text).rstrip(":").strip()
-        if label.lower() == "driver tip":
-            break
-    return label
+    kept = " ".join(text for text in dt_el.strings if text.find_parent(_is_control_beside_tip_label) is None)
+    is_tip = _norm_space(kept).rstrip(":").strip().lower() == "driver tip"
+    return "Driver tip" if is_tip else _label_text(dt_el)
 
 
 def _extract_fresh_summary_rows(
@@ -3416,10 +3422,10 @@ def _extract_fresh_status(soup: BeautifulSoup) -> str:
     """Read the status from the main heading, or from the line below it when the heading has none.
 
     Newer pages say "Delivered <date>" in the heading and give a hint below it. Older ones have a general
-    heading and the status below it. Different texts for the same element are never chosen between.
+    heading and the status below it. Different statuses for the same element are never chosen between.
     """
     for selector in ("#ufpo-order-status-primary", "#ufpo-order-status-secondary"):
-        texts: set[str] = set()
+        statuses: set[str] = set()
         for el in select_outside_decoys(soup, selector):
             if el.decomposed or any(
                 p.name == "table" or p.get("role") in {"table", "grid"} or "hide" in (p.get("class") or [])
@@ -3427,12 +3433,12 @@ def _extract_fresh_status(soup: BeautifulSoup) -> str:
             ):
                 continue
             _drop_fresh_decoys(el)
-            for hidden in el.select(".hide"):
-                hidden.decompose()
-            texts.add(_norm_space(el.get_text(" ", strip=True)))
-        statuses = {_normalize_order_status(text) for text in texts}
-        if statuses - {"unknown"}:
-            return statuses.pop() if len(texts) == 1 else "unknown"
+            for part in el.select(".hide, ul, ol"):  # Hidden text and progress steps
+                part.decompose()
+            statuses.add(_normalize_order_status(el.get_text(" ", strip=True)))
+        statuses.discard("unknown")
+        if statuses:
+            return statuses.pop() if len(statuses) == 1 else "unknown"
     return "unknown"
 
 
