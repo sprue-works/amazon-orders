@@ -1141,6 +1141,13 @@ def test_fresh_heading_decoys_never_supply_the_status(decoy: str, page: Callable
     assert _fresh_order(soup) == _fresh_order(page())
 
 
+def test_hidden_copy_inside_the_fresh_heading_is_ignored() -> None:
+    soup = _new_fresh_soup()
+    heading = soup.find(id="ufpo-order-status-primary")
+    heading.append(_fragment('<span class="hide" id="ufpo-order-status-primary">Cancelled</span>'))
+    assert _fresh_order(soup) == _fresh_order(_new_fresh_soup())
+
+
 def test_conflicting_fresh_headings_give_no_status() -> None:
     soup = _new_fresh_soup()
     soup.find(id="ufpo-order-status-secondary").string = "Delivered March 3"
@@ -1157,6 +1164,9 @@ def test_conflicting_fresh_headings_give_no_status() -> None:
         '<span class="a-button-text">Edit</span></span></dt>',
         '<dt><span id="ufpo-tip-label">Driver tip:</span></dt><span><a href="#">Edit</a></span>',
         '<dt><span id="ufpo-tip-label">Driver tip:</span> <a href="#">Change</a> <span role="button">Close</span></dt>',
+        '<dt><button>Edit</button><span id="ufpo-tip-label">Driver tip:</span></dt>',
+        '<dt><!-- tip row --><span>Driver tip:</span> <a href="#">Edit</a></dt>',
+        '<dt><span>Driver tip:</span> <a href="#">Edit</a><script>var a=1</script></dt>',
         '<dt><a href="#">Driver tip:</a></dt>',
     ],
 )
@@ -1168,8 +1178,8 @@ def test_fresh_tip_is_read_wherever_the_edit_control_is(cell: str) -> None:
     assert order.coverage.adjustments is not None and order.coverage.adjustments.state == "complete"
 
 
-@pytest.mark.parametrize("label", ["Service tip: <a href='#'>Edit</a>", "Driver tip support: <a href='#'>Edit</a>", "Driver tip: <span>Pending</span>"])
-def test_other_fresh_labels_with_a_link_stay_unrecognized(label: str) -> None:
+@pytest.mark.parametrize("label", ["Service tip: <a href='#'>Edit</a>", "Driver tip support: <a href='#'>Edit</a>", "Driver tip: <span>Pending</span>", "Driver tip: Edit"])
+def test_other_fresh_labels_stay_unrecognized(label: str) -> None:
     soup = _new_fresh_soup()
     _set(soup.find(id="ufpo-tip-label").find_parent("dt"), label)
     order = _fresh_order(soup)

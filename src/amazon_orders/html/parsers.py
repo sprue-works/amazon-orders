@@ -3332,7 +3332,7 @@ def _is_control(tag: Tag) -> bool:
 
 def _fresh_summary_label(dt_el: Tag) -> str:
     """Return a row's label. The driver tip's label leaves out the links and buttons for changing the tip."""
-    outside = " ".join(node for node in dt_el.find_all(string=True) if node.find_parent(_is_control) is None)
+    outside = " ".join(node for node in dt_el.strings if node.find_parent(_is_control) is None)
     for text in (outside, dt_el.get_text(" ", strip=True)):
         label = _norm_space(text).rstrip(":").strip()
         if label.lower() == "driver tip":
@@ -3421,7 +3421,7 @@ def _extract_fresh_status(soup: BeautifulSoup) -> str:
     for selector in ("#ufpo-order-status-primary", "#ufpo-order-status-secondary"):
         texts: set[str] = set()
         for el in select_outside_decoys(soup, selector):
-            if any(
+            if el.decomposed or any(
                 p.name == "table" or p.get("role") in {"table", "grid"} or "hide" in (p.get("class") or [])
                 for p in (el, *el.parents)
             ):
