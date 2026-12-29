@@ -34,6 +34,13 @@ Every JSON Lines record carries a lean stateless snapshot envelope:
 | `extensions` | no | object (`namespace -> object`) | Optional namespaced extension objects; consumers ignore unknown extensions. |
 
 - **Entity identity.** An entity is identified by `(source, kind, id)`. Never merge records from different `source` namespaces solely because merchant, order number, date, or amount match. Within a single snapshot emission, `(source, kind, id)` must be unique.
+- **Charge and refund IDs from Amazon pages.** `id` stays opaque: compare it, never parse it. The producer builds it like this:
+  - With Amazon's own reference (`source_id`): from that reference only.
+  - With at least one order number: from the kind, amount, currency, payment method (type, network, last 4 digits) and order numbers, but not from the date or status. A pending charge that completes with a new date keeps its ID.
+  - With neither: from the same fields and the date.
+  - Equal charges are numbered by date, earliest first and undated last, so a later equal charge does not change the ID of an earlier one.
+  - An ID can still change when Amazon changes the amount, when a page names the payment method or order numbers differently or leaves some out, or when equal charges change their date order or an earlier one appears or disappears.
+  - Charge and refund IDs from versions before this rule change once, except those without an order number and those built from Amazon's reference.
 - **Optional merchant (`order.merchant`).** `{ "name": "..." }` describes the retailer when known without conflating retailer with `source`.
 - **Timestamps and date precision.**
   - `observed_at` (envelope and `partial`/`complete` coverage entries) is an RFC 3339 UTC `date-time` ending in uppercase `Z` (producers emit uppercase `T` and `Z`; the reference validator also accepts valid UTC leap seconds `23:59:60Z` on pinned historical IERS Bulletin C dates through `2026-12-31` and UTC month-end dates thereafter).
