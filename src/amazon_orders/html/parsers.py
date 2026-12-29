@@ -3327,7 +3327,7 @@ def line_totals_contradict(lines: Sequence[OrderLine], totals: Sequence[OrderTot
 
 
 def _is_control(tag: Tag) -> bool:
-    return tag.name in {"a", "button"} or tag.get("role") == "button" or "a-button" in (tag.get("class") or [])
+    return tag.name in {"a", "button"} or tag.get("role") in {"button", "link"} or "a-button" in (tag.get("class") or [])
 
 
 def _fresh_summary_label(dt_el: Tag) -> str:

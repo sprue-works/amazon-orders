@@ -1163,7 +1163,7 @@ def test_conflicting_fresh_headings_give_no_status() -> None:
         '<dt><span id="ufpo-tip-label">Driver tip:</span><span class="a-button"><input type="submit">'
         '<span class="a-button-text">Edit</span></span></dt>',
         '<dt><span id="ufpo-tip-label">Driver tip:</span></dt><span><a href="#">Edit</a></span>',
-        '<dt><span id="ufpo-tip-label">Driver tip:</span> <a href="#">Change</a> <span role="button">Close</span></dt>',
+        '<dt><span id="ufpo-tip-label">Driver tip:</span> <span role="link">Change</span> <span role="button">Close</span></dt>',
         '<dt><button>Edit</button><span id="ufpo-tip-label">Driver tip:</span></dt>',
         '<dt><!-- tip row --><span>Driver tip:</span> <a href="#">Edit</a></dt>',
         '<dt><span>Driver tip:</span> <a href="#">Edit</a><script>var a=1</script></dt>',
