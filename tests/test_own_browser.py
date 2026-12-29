@@ -298,6 +298,15 @@ def test_no_page_loads_after_the_first_window_failed(beta: FakeBeta, monkeypatch
     assert beta.servers[0].created_params == [WINDOW, BACKGROUND_TAB]
 
 
+def test_a_browser_that_goes_away_during_a_run_is_not_reported_as_a_window_problem(beta: FakeBeta) -> None:
+    with own_browser.OwnBrowserTransport() as transport:
+        transport.fetch_url(U_MAIN)
+        beta.servers[0].close()
+        with pytest.raises(BrowserFetchError) as exc_info:
+            transport.fetch_url(U_R1)
+    assert exc_info.value.code == "cdp_connection_closed"
+
+
 def test_ctrl_c_before_the_first_window_opens_quits_the_browser(
     beta: FakeBeta, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
