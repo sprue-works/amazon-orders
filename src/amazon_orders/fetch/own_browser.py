@@ -132,7 +132,9 @@ class OwnBrowserTransport:
         browser = self._connected()
         try:
             browser.ensure_window()
-        except BrowserFetchError:
+        except BrowserFetchError as exc:
+            if exc.code != "cdp_command_failed":
+                raise  # such as a lost connection
             raise BrowserFetchError(
                 "browser_window_failed",
                 "The tool could not open a window in Chrome Beta; run the command again.",
