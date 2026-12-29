@@ -1328,15 +1328,16 @@ class CdpBrowserTransport:
         navigation_timeout_seconds: float = DEFAULT_NAVIGATION_TIMEOUT_SECONDS,
         max_html_bytes: int = DEFAULT_MAX_HTML_BYTES,
         browser_path: str | None = None,
-        scroll_in_window: bool = False,
+        own_browser: bool = False,
     ) -> None:
         """`browser_path` is the only browser to accept at `cdp_url` (any by default).
 
-        `scroll_in_window` makes `fetch_and_scroll` use a visible window instead of a background tab.
+        `own_browser` says that the browser is only for this tool. `fetch_and_scroll` then uses a visible window
+        instead of a background tab, and every other page is closed before a window for a page opens.
         """
         self._cdp_endpoint = validate_cdp_url(cdp_url)
         self._browser_path = browser_path
-        self._scroll_in_window = scroll_in_window
+        self._own_browser = own_browser
         self._connect_timeout = _validate_positive_timeout(
             connect_timeout_seconds, name="connect_timeout_seconds"
         )
@@ -1790,8 +1791,8 @@ class CdpBrowserTransport:
         should_scroll: Callable[[FetchedPage, bool], bool] | None,
         keep_open: bool,
     ) -> FetchedPage:
-        window = keep_open or (self._scroll_in_window and should_scroll is not None)
-        if window:
+        window = keep_open or (self._own_browser and should_scroll is not None)
+        if window and self._own_browser:
             self._close_other_pages()
         ws = self._ensure_connected()
         deadline = time.monotonic() + self._navigation_timeout
