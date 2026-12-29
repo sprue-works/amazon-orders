@@ -176,9 +176,10 @@ Amazon's general transactions page first shows only the latest charges and loads
 
 Amazon Fresh order pages (`/uff/your-account/order-details`) produce ordinary `order` records:
 
+- **Status** comes from the main heading if it is a known one, otherwise from the line below it. As for any order, `arriving` means that Amazon gives an arrival date but does not say that the package has shipped.
 - **Lines** have a title, ASIN, quantity and `extended_price` (the line total). The page shows no unit price, so none is emitted.
 - **Delivery fee** is an adjustment of type `shipping`, using the amount charged (`0.00` when waived), never the struck-through original.
-- **Driver tip** is an adjustment of type `tip`. It counts toward the Grand Total.
+- **Driver tip** is an adjustment of type `tip`, also while the page still offers to edit it. It counts toward the Grand Total.
 - **Line coverage** is `complete` only when the quantities add up to the page's item count and the line totals add up to the item subtotal. An item with a weight, or a row that is not fully understood, makes it `partial`. Other pages of the same order, such as the invoice, can only fill in missing fields.
 - **Unclear products** have no title or ASIN, for example when the title cell also mentions a substitution.
 
