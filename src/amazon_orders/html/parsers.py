@@ -3148,8 +3148,6 @@ _FRESH_PLACED_RE = re.compile(
     r"\AOrdered\s+(?P<date>.+?)(?:\s+\d{1,2}:\d{2}\s*[AP]M)?\Z",
     re.IGNORECASE | re.ASCII,
 )
-# While the tip can still be changed, its label also has an "Edit" link or button.
-_EDITABLE_TIP_RE = re.compile(r"driver tip\s*:?\s*edit", re.IGNORECASE)
 _ITEM_SUBTOTAL_LABELS: frozenset[str] = frozenset({"item(s) subtotal", "items subtotal", "item subtotal"})
 
 
@@ -3328,6 +3326,20 @@ def line_totals_contradict(lines: Sequence[OrderLine], totals: Sequence[OrderTot
     )
 
 
+def _is_control(tag: Tag) -> bool:
+    return tag.name in {"a", "button"} or tag.get("role") == "button" or "a-button" in (tag.get("class") or [])
+
+
+def _fresh_summary_label(dt_el: Tag) -> str:
+    """Return a row's label. The driver tip's label leaves out the links and buttons for changing the tip."""
+    outside = " ".join(node for node in dt_el.find_all(string=True) if node.find_parent(_is_control) is None)
+    for text in (outside, dt_el.get_text(" ", strip=True)):
+        label = _norm_space(text).rstrip(":").strip()
+        if label.lower() == "driver tip":
+            break
+    return label
+
+
 def _extract_fresh_summary_rows(
     summary: Tag,
 ) -> tuple[list[tuple[str, Decimal, str, str | None]], int]:
@@ -3342,9 +3354,7 @@ def _extract_fresh_summary_rows(
             unparseable += 1
             continue
         dt_el, values = pair
-        label = _norm_space(dt_el.get_text(" ", strip=True)).rstrip(":").strip()
-        if _EDITABLE_TIP_RE.fullmatch(label):
-            label = "Driver tip"
+        label = _fresh_summary_label(dt_el)
         if not label and not any(_norm_space(v.get_text(" ", strip=True)) for v in values):
             continue
         parsed = _parse_one_amount([text for v in values for text in _charged_strings(v)], allow_note=True)
