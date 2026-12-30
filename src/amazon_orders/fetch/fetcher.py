@@ -520,14 +520,25 @@ def _extract_url_time_filter(url: str) -> str | None:
 
 
 def _reaches_back(parsed: ParsedPage, since: _dt.date) -> bool:
-    """Whether the transactions list goes back past `since`. Pending rows come first, so only its last row tells."""
-    last_date = parsed.transactions[-1].date if parsed.transactions else None
-    return last_date is not None and last_date < since
+    """Whether the transactions list goes back past `since`.
+
+    Pending rows come first, dated or not, so only the last row tells, and only if it is not pending.
+    """
+    last = parsed.transactions[-1] if parsed.transactions else None
+    return last is not None and last.status != "pending" and last.date is not None and last.date < since
 
 
 def _is_general_list_url(url: str) -> bool:
     """Whether a transactions address asks for nothing more specific than the general list."""
     return all(key.lower() in {"ref", "ref_"} for key, _value in parse_qsl(urlsplit(url).query, keep_blank_values=True))
+
+
+def _is_for_one_order(url: str, parsed: ParsedPage) -> bool:
+    """Whether a transactions page is not the general list.
+
+    At the general address, only the address counts: a short general list can name just one order.
+    """
+    return not _is_general_list_url(url) and bool(extract_query_order_ids(url) or parsed.payments_scoped_order_ids)
 
 
 def _count_list_rows(html: str) -> int:
@@ -699,7 +710,7 @@ class _FetchSession:
             )
             if (
                 not parsed.transactions
-                or extract_query_order_ids(final_url)  # rows cannot tell: a short general list can name one order
+                or _is_for_one_order(final_url, parsed)
                 or next_page.url is not None
                 or next_page.unsupported
             ):
@@ -1185,9 +1196,9 @@ class BrowserPageFetcher:
             )
             visited.add(final_tx_url)
             if pages_fetched == 0:
-                # Amazon may add something to the general address, but never an order number.
-                is_general = (
-                    not extract_query_order_ids(final_tx_url) if scroll else _is_general_list_url(final_tx_url)
+                # Amazon may add something to the general address. After an order's link, that proves nothing.
+                is_general = _is_general_list_url(final_tx_url) or (
+                    scroll and not _is_for_one_order(final_tx_url, parsed_tx)
                 )
             pages_fetched += 1
             if is_general and since is not None and _reaches_back(parsed_tx, since):
@@ -1648,18 +1659,23 @@ class BrowserPageFetcher:
                 )
                 tx_requests.append((tx_candidate, scoped_oid))
 
-        general_tx_url = next((url for url, _ in tx_requests if _is_general_list_url(url)), default_tx_url)
+        general_tx_urls: list[str] = []
         if since_val is not None:
             # The general list also has charges dated in the range whose order is older, so it is always read:
             # once, and last, so that scrolling it never uses up a page that something else needs.
+            # The default address is there in case an order's link leads elsewhere.
+            general_tx_urls = [*(url for url, _ in tx_requests if _is_general_list_url(url)), default_tx_url]
             tx_requests = [req for req in tx_requests if not _is_general_list_url(req[0])]
         general_list_read = False
         for tx_url, scoped_oid in tx_requests:
             if self._fetch_transactions_pages(session, tx_url, expected_order_id=scoped_oid, since=since_val):
                 general_list_read = True
+        for tx_url in general_tx_urls:
+            if not general_list_read:
+                session.transactions_incomplete = False
+                general_list_read = self._fetch_transactions_pages(session, tx_url, since=since_val, scroll=True)
         if since_val is not None and not general_list_read:
-            if not self._fetch_transactions_pages(session, general_tx_url, since=since_val, scroll=True):
-                session.transactions_incomplete = True
+            session.transactions_incomplete = True
 
         if skipped_order_ids:
             # Otherwise the list card alone would still produce a record.

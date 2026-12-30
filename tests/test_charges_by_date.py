@@ -415,3 +415,60 @@ def test_a_linked_general_list_that_names_one_order_is_not_loaded_twice() -> Non
     t = _transport(routes)
     _list(t, since="2026-01-05", max_pages=4)
     assert t.visited_urls[-1] == U_REF
+
+
+def test_a_general_address_that_leads_to_one_order_is_followed_by_the_default_one() -> None:
+    routes = {
+        **_two_orders("?ref_=od", None),
+        U_REF: (U_TX_R1, _tx_html([_row("January 11, 2026", order_id=R1)])),
+        U_TX: _tx_html([_row("January 20, 2026", "-$7.00"), _row("January 2, 2026", "-$9.00")]),
+    }
+    t = _transport(routes)
+    records, warnings = _list(t, since="2026-01-05")
+    assert t.visited_urls[-2:] == [U_REF, U_TX]
+    assert (_amounts(records), warnings) == (["-43.20", "-7.00"], [])
+
+
+def _table_page(status: str, rows: list[tuple[str, str]], extra: str = "") -> str:
+    body = "".join(
+        f'<tr class="transaction-row"><td class="tx-date">{date}</td><td class="tx-tender">Visa ending in 4242</td>'
+        f'<td class="tx-orders">Order #{OLD}</td><td class="tx-amount">{amount}</td></tr>'
+        for date, amount in rows
+    )
+    return (
+        '<html lang="en"><head><title>Your Payments - Transactions</title></head><body><main class="transactions-container">'
+        f'<h1>Transactions</h1><section data-status="{status.lower()}"><h2>{status}</h2><table class="transactions"><tbody>'
+        f"{body}</tbody></table></section>{extra}</main></body></html>"
+    )
+
+
+def test_a_dated_pending_row_does_not_end_the_general_list() -> None:
+    u_next = f"{U_TX}?page=2"
+    link = f'<ul class="a-pagination"><li class="a-last"><a href="{u_next}">Next</a></li></ul>'
+    routes = {
+        U_TX: _table_page("Pending", [("January 9, 2026", "-$5.00")], link),
+        u_next: _table_page("Completed", [("January 11, 2026", "-$6.00"), ("January 10, 2026", "+$4.00")]),
+    }
+    records, warnings = _list(_transport(routes), since="2026-01-10")
+    assert (_amounts(records), warnings) == (["-6.00", "4.00"], [])
+
+
+def test_a_general_address_that_leads_to_a_page_headed_for_one_order_gives_a_warning(tmp_path: Path) -> None:
+    u_other = f"{U_TX}?filter=related"
+    for date in ("January 20, 2026", "January 2, 2026"):
+        step = _titled([_row(date, order_id=R1)])
+        step["html"] = step["html"].replace("Related Transactions", f"Related Transactions for Order # {R1}")
+        run = Run(tmp_path, [step], pages={U_MAIN: MAIN_EMPTY}, redirects={U_TX: u_other})
+        assert (run.error, run.scrolls, run.warnings) == (None, 0, [WARNING])
+
+
+def test_general_addresses_that_lead_to_different_orders_are_all_opened() -> None:
+    second = R1.replace("0000001-", "0000002-")
+    routes = {
+        **_two_orders("?ref_=a", "?ref_=b"),
+        f"{U_TX}?ref_=a": (U_TX_R1, _tx_html([_row("January 11, 2026", order_id=R1)])),
+        f"{U_TX}?ref_=b": (f"{U_TX}?orderId={second}", _tx_html([_row("March 1, 2026", "+$2.00", order_id=second)])),
+        U_TX: _tx_html([_row("January 20, 2026", "-$7.00")]),
+    }
+    records, warnings = _list(_transport(routes), since="2026-01-05", before="2026-02-01")
+    assert (_amounts(records), warnings) == (["-43.20", "-7.00", "2.00"], [])
