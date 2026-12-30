@@ -235,9 +235,10 @@ def test_general_list_is_read_once_whatever_the_orders_link_to(hrefs: tuple[str 
     for order_id, href in zip(ids, hrefs):
         url = U_R1.replace(R1, order_id)
         pages[url] = _details(order_id, tx_href=None if href is None else f"/cpe/yourpayments/transactions{href}")
+        pages[f"{U_TX}{href or ''}"] = pages[U_TX]
     t = _transport(pages)
     records, _warnings = _list(t, since="2026-01-05")
-    assert [url for url in t.visited_urls if url.startswith(U_TX)] == [U_TX]
+    assert len([url for url in t.visited_urls if url.startswith(U_TX)]) == 1
     assert _amounts(records) == ["-43.20", "-7.00"]
 
 
@@ -270,3 +271,85 @@ def test_other_runs_load_the_same_pages_as_before() -> None:
         day = _dt.date(2026, 1, 10)
         assert fetcher.fetch_list_pages(since=day, before=day) == ()
     assert t.visited_urls == []
+
+
+U_REF = f"{U_TX}?ref_=od"
+REACHES_BACK = _tx_html([_row("January 11, 2026", order_id=R1), _row("January 2, 2026", "-$9.00")])
+
+
+def _two_orders(first_href: str, second_href: str | None) -> dict[str, str]:
+    second = R1.replace("0000001-", "0000002-")
+    links = [f"/cpe/yourpayments/transactions{href}" if href is not None else None for href in (first_href, second_href)]
+    return {
+        U_MAIN: _history(R1, second),
+        U_R1: _details(tx_href=links[0]),
+        U_R1.replace(R1, second): _details(second, tx_href=links[1]),
+    }
+
+
+def test_link_that_turns_out_to_be_for_one_order_is_read_besides_the_general_list() -> None:
+    # The address names no order, so only the page tells. Its March refund is not on the general list here.
+    u_opaque = f"{U_TX}?filter=related"
+    own_page = _tx_html([_row("March 2, 2026", "+$4.00", order_id=R1)])
+    routes = {
+        U_MAIN: MAIN_ONE,
+        U_R1: _details(tx_href="/cpe/yourpayments/transactions?filter=related"),
+        u_opaque: (U_TX_R1, own_page),
+        U_TX: _tx_html([_row("January 20, 2026", "-$7.00")]),
+    }
+    t = _transport(routes)
+    records, warnings = _list(t, before="2026-02-01")
+    assert t.visited_urls == [U_MAIN, U_DIGITAL, U_R1, u_opaque, U_TX]
+    assert (_amounts(records), warnings) == (["-7.00", "4.00"], [])
+
+
+def test_general_list_already_loaded_through_an_order_needs_no_extra_page(tmp_path: Path) -> None:
+    pages = {**_two_orders(f"?orderId={R1}", "?ref_=od"), U_TX_R1: REACHES_BACK, U_REF: REACHES_BACK}
+    run = Run(tmp_path, None, pages=pages, redirects={U_TX_R1: U_REF}, max_pages=5)
+    assert (run.error, run.urls[-1], run.warnings) == (None, U_TX_R1, [])
+    assert run.charges == ["-43.20"]
+
+
+def test_scrolled_rows_are_kept_when_the_list_was_loaded_before_at_its_final_address(tmp_path: Path) -> None:
+    pages = {U_R1: LINKED, U_TX_R1: STEPS[0]["html"]}
+    run = Run(tmp_path, STEPS, pages=pages, redirects={U_TX_R1: U_REF, U_TX: U_REF})
+    assert (run.error, run.scrolls, run.warnings) == (None, 2, [])
+    assert run.charges == ["-43.20", "-7.00"]
+
+
+def test_a_general_address_that_leads_to_one_order_gives_a_warning() -> None:
+    own_page = _tx_html([_row("January 20, 2026", order_id=R1)])
+    records, warnings = _list(_transport({U_TX: (U_TX_R1, own_page)}))
+    assert _amounts(records) == ["-43.20"]
+    assert [code for code, _ in warnings] == [WARNING]
+
+
+def test_a_paged_general_list_that_another_link_led_to_is_complete() -> None:
+    u_next = f"{U_TX}?page=2"
+    link = f'<ul class="a-pagination"><li class="a-last"><a href="{u_next}">Next</a></li></ul>'
+    routes = {
+        U_MAIN: MAIN_ONE,
+        U_R1: LINKED,
+        U_TX_R1: (U_TX, _tx_html([_row("January 11, 2026", order_id=R1)], link)),
+        u_next: _tx_html([_row("January 2, 2026", "-$9.00")]),
+    }
+    t = _transport(routes)
+    records, warnings = _list(t, since="2026-01-05")
+    assert t.visited_urls[-2:] == [U_TX_R1, u_next]
+    assert (_amounts(records), warnings) == (["-43.20"], [])
+
+
+@pytest.mark.parametrize("control", ['<a href="/cpe/yourpayments/transactions?page=3">Next</a>', "<button>Next</button>"])
+def test_a_paged_general_list_is_read_only_back_to_since(control: str) -> None:
+    def _paged(row: str, control: str) -> str:
+        return _tx_html([row], f'<ul class="a-pagination"><li class="a-last">{control}</li></ul>')
+
+    u_next = f"{U_TX}?page=2"
+    routes = {
+        U_TX: _paged(_row("January 11, 2026"), f'<a href="{u_next}">Next</a>'),
+        u_next: _paged(_row("January 4, 2026", "-$9.00"), control),  # page 3 has no route
+    }
+    t = _transport(routes)
+    records, warnings = _list(t, since="2026-01-05")
+    assert t.visited_urls == [U_MAIN, U_DIGITAL, U_TX, u_next]
+    assert (_amounts(records), warnings) == (["-43.20"], [])
