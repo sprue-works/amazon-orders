@@ -429,7 +429,7 @@ def test_preselected_digital_year_outside_the_range_is_not_paged() -> None:
 def test_empty_digital_list_gives_no_warning() -> None:
     t = _transport({U_DIGITAL: _list_page()})
     assert _list(t) == ((), [])
-    assert t.visited_urls == [U_MAIN, U_DIGITAL]
+    assert t.visited_urls == [U_MAIN, U_DIGITAL, U_TX]
 
 
 def test_get_never_opens_the_digital_list() -> None:
@@ -480,7 +480,7 @@ def test_digital_order_on_the_main_list_without_a_link_is_never_guessed() -> Non
     main = _list_page(_card(D1, link=None))
     t = _transport({U_MAIN: main, U_DIGITAL: _list_page()})
     records, warnings = _list(t)
-    assert t.visited_urls == [U_MAIN, U_DIGITAL]
+    assert t.visited_urls == [U_MAIN, U_DIGITAL, U_TX]
     assert records == ()
     assert [code for code, _ in warnings] == ["digital_orders_skipped"]
 
@@ -503,7 +503,7 @@ def test_digital_card_outside_the_range_still_prevents_a_built_address(link: str
         }
     )
     records, warnings = _list(t, before="2026-02-01")
-    assert t.visited_urls == [U_MAIN, U_DIGITAL, *([_details_url(other), U_TX] if link else [])]
+    assert t.visited_urls == [U_MAIN, U_DIGITAL, *([_details_url(other)] if link else []), U_TX]
     assert records == ()
     assert [code for code, _ in warnings] == ([] if link else ["digital_orders_skipped"])
 
@@ -519,7 +519,7 @@ def test_order_on_both_lists_is_only_opened_through_a_card_link(link: str | None
         }
     )
     records, warnings = _list(t)
-    assert t.visited_urls == [U_MAIN, U_DIGITAL, *([_details_url(other), U_TX] if link else [])]
+    assert t.visited_urls == [U_MAIN, U_DIGITAL, *([_details_url(other)] if link else []), U_TX]
     assert _order_ids(records) == ([other] if link else [])
     assert [code for code, _ in warnings] == ([] if link else ["digital_orders_skipped"])
 
@@ -613,7 +613,7 @@ def test_digital_year_that_is_not_applied_is_not_read(route: Any) -> None:
     for since in ("2025-01-01", None):
         t.visited_urls.clear()
         records, warnings = _list(t, since=since)
-        assert t.visited_urls == [U_MAIN, U_DIGITAL, U_DIGITAL_2025]
+        assert t.visited_urls == [U_MAIN, U_DIGITAL, U_DIGITAL_2025, *([U_TX] if since else [])]
         assert records == ()
         assert [code for code, _ in warnings] == ["digital_orders_incomplete"]
 

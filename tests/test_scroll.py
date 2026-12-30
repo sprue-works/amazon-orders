@@ -53,6 +53,7 @@ def _step(rows: list[str], **kwargs: Any) -> dict[str, Any]:
 
 
 # The pending row is first and has no date. The charge for R1 needs one scroll, and the January 2 row a second.
+# The January 20 row is always listed for its own date, although its order is not.
 ROWS_1 = [_row(None, "-$5.00"), _row("January 20, 2026", "-$7.00")]
 ROWS_2 = [*ROWS_1, _row("January 11, 2026", order_id=R1)]
 ROWS_3 = [*ROWS_2, _row("January 2, 2026", "-$9.00")]
@@ -167,7 +168,7 @@ def test_list_scrolls_until_the_last_row_is_older_than_since(tmp_path: Path) -> 
     run = Run(tmp_path, STEPS)
     assert run.error is None
     assert run.scrolls == 2
-    assert run.charges == ["-43.20"]  # loaded by the first scroll, and listed once
+    assert run.charges == ["-43.20", "-7.00"]  # the first was loaded by a scroll, and is listed once
     assert run.warnings == []
     # Main list, digital list, details, transactions and two scrolls, with the usual delay between all of them.
     assert run.progress == [1, 2, 3, 4, 5, 6]
@@ -191,7 +192,7 @@ def test_a_scroll_without_new_rows_ends_scrolling_with_a_warning(tmp_path: Path,
     run = Run(tmp_path, STEPS[:loaded])
     assert run.error is None
     assert run.scrolls == loaded
-    assert run.charges == ["-43.20"] * (loaded - 1)
+    assert run.charges == [*["-43.20"] * (loaded - 1), "-7.00"]
     assert run.warnings == [WARNING]
     assert run.progress == list(range(1, 5 + loaded))
     assert run.cooldown is None
@@ -202,7 +203,7 @@ def test_the_page_limit_ends_scrolling_with_a_warning(tmp_path: Path, max_pages:
     run = Run(tmp_path, STEPS, max_pages=max_pages)
     assert run.error is None
     assert run.scrolls == max_pages - 4
-    assert run.charges == ["-43.20"] * (max_pages - 4)
+    assert run.charges == [*["-43.20"] * (max_pages - 4), "-7.00"]
     assert run.progress == list(range(1, max_pages + 1))
     assert run.warnings == [WARNING]
 
@@ -211,7 +212,7 @@ def test_a_last_row_without_a_date_ends_scrolling_with_a_warning(tmp_path: Path)
     run = Run(tmp_path, [STEPS[0], _step([*ROWS_2, _row(None)]), STEPS[2]])
     assert run.error is None
     assert run.scrolls == 1
-    assert run.charges == ["-43.20"]
+    assert run.charges == ["-43.20", "-7.00"]
     assert run.warnings == [WARNING]
 
 
@@ -229,10 +230,10 @@ def test_order_specific_pages_load_first_and_never_scroll(tmp_path: Path) -> Non
     assert run.urls[-2:] == [U_TX_R1, U_TX]
     assert run.scrolls == 1  # the seventh page
     assert run.warnings == [WARNING]
-    assert run.charges == ["-43.20"]  # on both transactions pages
+    assert run.charges == ["-43.20", "-7.00"]  # the first is on both transactions pages
 
     alone = Run(tmp_path, None, pages={**pages, U_MAIN: _history(R1)}, steps_by_url={U_TX_R1: [own_page, own_page]})
-    assert (alone.scrolls, alone.warnings, alone.urls[-1]) == (0, [], U_TX_R1)
+    assert (alone.scrolls, alone.warnings, alone.urls[-2:]) == (0, [], [U_TX_R1, U_TX])
 
 
 def test_list_without_since_and_get_do_not_scroll(tmp_path: Path) -> None:
@@ -378,11 +379,11 @@ def test_a_check_shown_with_the_list_during_the_delay_ends_the_run_before_the_ne
 def test_rows_that_disappear_are_not_lost(tmp_path: Path, rows: list[str]) -> None:
     fewer = {"html": _tx_html(rows), "rows": len(rows) or None}
     redrawn = Run(tmp_path, [STEPS[1], {**fewer, "next_after": "state"}, STEPS[2]])
-    assert (redrawn.error, redrawn.scrolls, redrawn.charges, redrawn.warnings) == (None, 1, ["-43.20"], [])
+    assert (redrawn.error, redrawn.scrolls, redrawn.charges, redrawn.warnings) == (None, 1, ["-43.20", "-7.00"], [])
     # Gone after a scroll, and gone during the delay before it.
     for steps in ([STEPS[1], fewer], [STEPS[0], {**STEPS[1], "next_after": "html"}, fewer]):
         gone = Run(tmp_path, steps)
-        assert (gone.error, gone.charges, gone.warnings) == (None, ["-43.20"], [WARNING])
+        assert (gone.error, gone.charges, gone.warnings) == (None, ["-43.20", "-7.00"], [WARNING])
 
 
 def test_a_sign_in_page_is_seen_even_if_rows_disappear(tmp_path: Path) -> None:
@@ -430,21 +431,21 @@ def test_a_list_that_another_address_led_to_is_not_loaded_again(tmp_path: Path) 
     }
     run = Run(tmp_path, STEPS, pages=pages, redirects={U_TX_R1: U_TX})
     assert (run.error, run.scrolls, run.urls[-1], run.warnings) == (None, 0, U_TX_R1, [WARNING])
-    assert run.charges == ["-43.20"]  # pending here, and dated on the page that is not loaded again
+    assert run.charges == ["-43.20", "-7.00"]  # pending here, and dated on the page that is not loaded again
     pages[U_TX_R1] = STEPS[2]["html"]
     assert Run(tmp_path, STEPS, pages=pages, redirects={U_TX_R1: U_TX}).warnings == []
 
-    # The other way around, the default address leads to a list that was already loaded.
+    # The same when both addresses lead to a third one.
     u_ref = f"{U_TX}?ref_=od"
-    pages = {**pages, U_R1: _details(tx_href="/cpe/yourpayments/transactions?ref_=od"), u_ref: STEPS[0]["html"]}
-    run = Run(tmp_path, STEPS, pages=pages, redirects={U_TX: u_ref})
-    assert (run.error, run.charges, run.warnings) == (None, [], [WARNING])
+    pages[U_TX_R1] = STEPS[0]["html"]
+    run = Run(tmp_path, STEPS, pages=pages, redirects={U_TX_R1: u_ref, U_TX: u_ref})
+    assert (run.error, run.charges, run.warnings) == (None, ["-7.00"], [WARNING])
 
 
 def test_a_list_that_reaches_back_during_the_delay_is_not_scrolled_again(tmp_path: Path) -> None:
     # The January 2 row arrives by itself after the first scroll was read.
     run = Run(tmp_path, [STEPS[0], {**STEPS[1], "next_after": "html"}, STEPS[2], STEPS[3]])
-    assert (run.error, run.scrolls, run.charges, run.warnings) == (None, 1, ["-43.20"], [])
+    assert (run.error, run.scrolls, run.charges, run.warnings) == (None, 1, ["-43.20", "-7.00"], [])
     # The delay was already spent, so the second scroll stays counted.
     assert run.progress == [1, 2, 3, 4, 5, 6]
     assert run.clock.sleeps == [5.0] * 5

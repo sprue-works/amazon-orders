@@ -15,7 +15,8 @@ uv run --frozen amazon-orders list \
          tests/fixtures/html/order_details_shared_b.html \
          tests/fixtures/html/related_transactions_shared_charge.html
 
-# Filter orders by placement date in half-open [since, before) (inclusive start, exclusive end)
+# Only orders placed, and charges and refunds dated, in half-open [since, before) (inclusive start,
+# exclusive end), plus every charge and refund of those orders
 uv run --frozen amazon-orders list \
   --since 2026-02-01 \
   --before 2026-03-01 \
@@ -55,7 +56,8 @@ open -n -b com.google.Chrome.beta --args --user-data-dir="$profile" \
 3. Run `list` or `get` with `--source browser`:
 
 ```sh
-# Fetch orders placed in [2026-02-01, 2026-03-01) plus connected transactions
+# Fetch orders placed in [2026-02-01, 2026-03-01) with their charges and refunds, plus other charges
+# and refunds dated in that range
 uv run --frozen amazon-orders list \
   --source browser \
   --since 2026-02-01 \
@@ -138,13 +140,28 @@ amazon-orders list --html-dir /path/to/saved-html \
 
 ### CLI Hygiene & Exit Codes
 
-- **Streams:** Validated UTF-8 LF-terminated v1 JSON Lines are written exclusively to `stdout`; strictly redacted diagnostics are written exclusively to `stderr` (never echoing raw HTML, filesystem paths, raw user tokens, or Python tracebacks). A successful run may write `warning [partial_adjustments]` to `stderr` with a count of orders whose order summary had unrecognized rows or did not add up to its grand total; an unfamiliar discount (such as "Prime Savings") or charge is still emitted as an adjustment of type `other`. When `--since` or `--before` leaves out orders whose date could not be read, `warning [undated_orders]` gives their count, for saved pages too. Browser mode can also warn about [digital orders](#digital-orders-and-subscriptions) and [older charges](#older-charges-in-the-transactions-list). Warnings never identify an order and never change the exit code.
+- **Streams:** Validated UTF-8 LF-terminated v1 JSON Lines are written exclusively to `stdout`; strictly redacted diagnostics are written exclusively to `stderr` (never echoing raw HTML, filesystem paths, raw user tokens, or Python tracebacks). A successful run may write `warning [partial_adjustments]` to `stderr` with a count of orders whose order summary had unrecognized rows or did not add up to its grand total; an unfamiliar discount (such as "Prime Savings") or charge is still emitted as an adjustment of type `other`. When `--since` or `--before` leaves out orders whose date could not be read, `warning [undated_orders]` gives their count, for saved pages too. `warning [undated_transactions]` does the same for [charges and refunds without a date](#what-a-date-range-selects). Browser mode can also warn about [digital orders](#digital-orders-and-subscriptions) and [older charges](#older-charges-in-the-transactions-list). Warnings never identify an order and never change the exit code.
 - **Upfront validation:** Invalid RFC 3339 calendar dates, reversed/empty ranges (`--since >= --before`), missing input sources, unreadable paths, and layout drift fail before writing any bytes to `stdout`.
 - **Exit codes:**
   - `0` — success
   - `1` — runtime, source I/O, broken pipe, HTML parse/layout drift, or order-not-found error
   - `2` — CLI usage or argument validation error
   - `130` — interrupted by `SIGINT` (`Ctrl-C`)
+
+### What a Date Range Selects
+
+With `--since`, `--before` or both, `list` returns:
+
+- **Orders** placed in the range.
+- **Charges and refunds of those orders**, whatever their own date.
+- **Every other charge and refund dated in the range**, pending or completed. Examples are a refund for an order from last month, or an order that was charged when it shipped.
+
+Both ends work the same for all of them: `--since` is included and `--before` is not.
+
+- **The order may be missing from the output.** An older order is not added, and its pages are not opened. The charge or refund still has the order number in its `links`. To keep only the charges of the listed orders, filter on `links`.
+- **No date:** a charge or refund without a date, such as many pending ones, is listed only if it belongs to a listed order. `warning [undated_transactions]` gives the number left out.
+- **Saved pages** can only supply the charges and refunds they contain. To get those of older orders, include a saved copy of the general transactions list that goes back to `--since`.
+- **Browser mode:** with `--since`, `list` always reads the [general transactions list](#older-charges-in-the-transactions-list). With only `--before`, it opens the same pages as without a date range, so charges on pages it does not open are missing.
 
 ### Order Summary Charges
 
@@ -164,9 +181,9 @@ Amazon keeps digital purchases and subscriptions in a separate Digital Orders li
 
 ### Older Charges in the Transactions List
 
-Amazon's general transactions page first shows only the latest charges and loads older ones as its list is scrolled. In browser mode, `list` with `--since` scrolls that list to its end, again and again, until the last row is dated before `--since`. The page is read once, after the last scroll.
+Amazon's general transactions page first shows only the latest charges and loads older ones as its list is scrolled. In browser mode, `list` with `--since` always opens this page, also when every order links to its own transactions page or no order was placed in the range. It scrolls the list to its end, again and again, until the last row is dated before `--since`. The page is read once, after the last scroll.
 
-- **Cost:** each scroll waits for the usual delay, counts as one page toward `--max-pages`, and prints a progress line. The general transactions page is loaded last, so scrolling never uses up pages that an order needs.
+- **Cost:** the page itself counts as one page toward `--max-pages`, and a run without room for it fails like any other run that needs one more page. Each scroll then waits for the usual delay, counts as one more page, and prints a progress line. The general transactions page is loaded once and last, so scrolling never uses up pages that an order needs.
 - **`transactions_incomplete` warning:** scrolling also stops when no new rows appear within 10 seconds, when the last row has no date, or when the page limit is reached. The run still succeeds with the charges it has, and warns that older ones may be missing. An account with no charges before `--since` gets this warning too.
 - **Visible window:** Amazon loads older charges only in a visible page. The tool's own Chrome Beta therefore shows this list in a window, which opens behind the app you are using; keep part of it visible. With `--cdp-url` it stays in a background tab, where older charges may not load at all. The warning then appears.
 - **Objections:** after each scroll the page is checked like a newly loaded one. While scrolling, an HTTP `429` or `503` answer to any request the tab makes to Amazon ends the run and starts the cooldown.
@@ -217,6 +234,7 @@ from amazon_orders.sources import LocalHtmlSource
 
 # Offline local HTML captures
 source = LocalHtmlSource("/path/to/saved-html")
+# Orders placed in January with their charges and refunds, plus other charges and refunds dated in January
 records = list_snapshots(source, since="2026-01-01", before="2026-02-01")
 
 # A signed-in browser that you started (pass transport=OwnBrowserTransport() to use Chrome Beta instead)
@@ -330,6 +348,7 @@ result = sanitize_files(
 - [`tests/test_charge_identity.py`](tests/test_charge_identity.py) — Offline pytest suite covering one record and one stable ID per charge when Amazon changes its date.
 - [`tests/test_cli.py`](tests/test_cli.py) — Executable unit and subprocess pytest suite covering `query.py`, `amazon-orders get`/`list`, `[since, before)` boundary semantics, shared-payment deduplication, Unix piping into `amazon-orders-validate`, exit codes `0`/`1`/`2`, and privacy canary redaction on `stderr`.
 - [`tests/test_fetch.py`](tests/test_fetch.py) — Strictly offline unit and localhost loopback fake-CDP HTTP/WebSocket integration tests covering `CdpBrowserTransport`, `BrowserPageFetcher`, pagination, date-window early stopping, link allowlisting, sign-in/CAPTCHA fail-closed guards, tab cleanup, and end-to-end CLI piping.
+- [`tests/test_charges_by_date.py`](tests/test_charges_by_date.py) — Offline tests for the charges and refunds that a date range selects, and for reading the general transactions list.
 - [`tests/test_scroll.py`](tests/test_scroll.py) — Offline tests for scrolling the transactions list, against the fake CDP server.
 - [`tests/test_own_browser.py`](tests/test_own_browser.py) — Offline tests for opening and quitting Chrome Beta, with a stand-in launcher and the fake CDP server.
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Minimal GitHub Actions CI running `uv run --frozen pytest` on pull requests and pushes to `main`.
