@@ -435,11 +435,11 @@ def test_a_list_that_another_address_led_to_is_not_loaded_again(tmp_path: Path) 
     pages[U_TX_R1] = STEPS[2]["html"]
     assert Run(tmp_path, STEPS, pages=pages, redirects={U_TX_R1: U_TX}).warnings == []
 
-    # The same when both addresses lead to a third one.
+    # Two different addresses for the list: only the first is loaded.
     u_ref = f"{U_TX}?ref_=od"
-    pages[U_TX_R1] = STEPS[0]["html"]
-    run = Run(tmp_path, STEPS, pages=pages, redirects={U_TX_R1: u_ref, U_TX: u_ref})
-    assert (run.error, run.charges, run.warnings) == (None, ["-7.00"], [WARNING])
+    pages = {**pages, U_R1: _details(tx_href="/cpe/yourpayments/transactions?ref_=od"), u_ref: STEPS[2]["html"]}
+    run = Run(tmp_path, STEPS, pages=pages, steps_by_url={u_ref: STEPS[2:]})
+    assert (run.error, run.urls[-1], run.charges, run.warnings) == (None, u_ref, ["-43.20", "-7.00"], [])
 
 
 def test_a_list_that_reaches_back_during_the_delay_is_not_scrolled_again(tmp_path: Path) -> None:
