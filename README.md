@@ -181,7 +181,7 @@ Amazon can show one charge with different dates on different pages, and it can m
 - no conflicting payment method (a missing card, network or last 4 digits is not a conflict), and
 - dates at most 14 days apart. This holds for all rows of the charge, also when it is on three or more pages.
 
-Rows with the same date are paired first, then the closest dates. Of equally close rows, those with the fewest possible matches go first. When Amazon shows its own reference for a transaction, that reference decides instead: the same one is always the same charge, and different ones never are. Other rows from the same page, or from one list that a browser run reads page by page, always stay separate charges.
+Rows with the same date are paired first, then the closest dates. Of equally close rows, those with the fewest possible matches on the other page go first. When Amazon shows its own reference for a transaction, that reference decides instead: the same one is always the same charge, and different ones never are. Other rows from the same page, or from one list that a browser run reads page by page, always stay separate charges.
 
 Three cases can still give a wrong number of charges:
 

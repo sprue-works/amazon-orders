@@ -39,7 +39,7 @@ Every JSON Lines record carries a lean stateless snapshot envelope:
   - With at least one order number: from the kind, amount, currency, payment method (type, network, last 4 digits) and order numbers, but not from the date or status. A pending charge that completes with a new date keeps its ID.
   - With neither: from the same fields and the date.
   - Equal charges are numbered by date, earliest first and undated last, so a later equal charge does not change the ID of an earlier one.
-  - An ID can still change when Amazon changes the amount, when a page names the payment method or order numbers differently or leaves some out, when Amazon starts or stops showing its own reference, or when equal charges change their date order or an earlier one appears or disappears.
+  - An ID can still change when Amazon changes the amount, when a page names the payment method or order numbers differently or leaves some out, when Amazon starts or stops showing its own reference, or when equal charges change their date order, get new statuses on one date, or an earlier one appears or disappears.
   - Charge and refund IDs from versions before this rule change once, except those without an order number and those built from Amazon's reference.
 - **Optional merchant (`order.merchant`).** `{ "name": "..." }` describes the retailer when known without conflating retailer with `source`.
 - **Timestamps and date precision.**

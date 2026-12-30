@@ -959,7 +959,7 @@ def _obs_recency_key(obs: _TxObservation) -> tuple[Any, ...]:
     row = obs.row
     return (
         _parse_utc_sort_key(row.observed_at)[:-1],  # without the spelling, so equal times are equal
-        {"unknown": 0, "pending": 1}.get(row.status, 2),
+        {"unknown": 0, "completed": 2}.get(row.status, 1),
         row.date or _dt.date.min,
         1 if row.source_id is not None else 0,
         len(obs.order_ids),
@@ -1034,12 +1034,20 @@ def _merge_moved_dates(clusters: list[_TransactionCluster]) -> list[_Transaction
             if (distance := _moved_date_distance(c1, c2)) is not None
         }
         while pairs:
-            # Of equally close pairs, take the rows with the fewest other choices first, so that a row
-            # without a card doesn't use up the only match of a row with one.
-            choices = Counter(index for pair in pairs for index in pair)
-            rank = {(i, j): (distance, choices[i] + choices[j]) for (i, j), distance in pairs.items()}
+            # Of equally close pairs, take the rows with the fewest matches on each other's pages first, so
+            # that a row without a card doesn't use up the only match of a row with one.
+            matches = Counter(
+                (a, page) for pair in pairs for a, b in (pair, pair[::-1]) for page in left[b].page_indices
+            )
+            closest = min(pairs.values())
+            rank = {
+                (i, j): max(matches[i, page] for page in left[j].page_indices)
+                + max(matches[j, page] for page in left[i].page_indices)
+                for (i, j), distance in pairs.items()
+                if distance == closest
+            }
             best = min(rank.values())
-            i, j = min((p for p in pairs if rank[p] == best), key=lambda p: _tie_key(left[p[0]], left[p[1]]))
+            i, j = min((p for p in rank if rank[p] == best), key=lambda p: _tie_key(left[p[0]], left[p[1]]))
             target, other = left[i], left.pop(j)
             target.observations.extend(other.observations)
             target.page_indices |= other.page_indices
@@ -1139,7 +1147,9 @@ def _combine_transactions(
                     continue
                 overlap = len(cand.order_ids & obs.order_ids)
                 if overlap > 0:
-                    score = (2, overlap, -len(cand.page_indices))
+                    # Keep equal rows of many pages together: spread out, they block pairs with moved dates later.
+                    pages = len(cand.page_indices)
+                    score = (2, overlap, pages if cand.order_ids == obs.order_ids else -pages)
                 elif not cand.order_ids or not obs.order_ids:
                     score = (1, 0, -len(cand.page_indices))
                 else:
@@ -1301,6 +1311,8 @@ def _combine_transactions(
             r.base_id_key,
             r.date or _dt.date.max,
             tuple((oid, _canonical_decimal_str(amt.amount) if amt else "") for oid, amt in r.order_links),
+            # Pending and completed sort last, so a declined charge keeps its ID when its retry completes.
+            r.status in ("pending", "completed"),
             r.status,
             r.observed_at,
         )

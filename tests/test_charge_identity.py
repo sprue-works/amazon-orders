@@ -246,6 +246,10 @@ def test_only_saved_pages_that_can_be_parts_of_one_list_keep_moved_dates_apart(
     assert [day for day, _ in _seen(records)] == expected
 
 
+def test_a_third_page_does_not_join_two_parts_of_one_list() -> None:
+    assert [day for day, _ in _seen(_parse([_row(10)], [_row(10)], [_row(11)], next_pages=(NEXT, "", PREVIOUS)))] == [10, 11]
+
+
 def test_two_saved_pages_with_list_controls_still_pair_the_same_date() -> None:
     assert len(_parse([_row(10)], [_row(10)], next_pages=(NEXT, PREVIOUS))) == 1
 
@@ -334,6 +338,9 @@ def test_the_newest_reading_gives_status_and_date(read: Read) -> None:
     [
         ((_row(13, "Pending"), _row(5)), (5, "completed")),
         ((_row(5), _row(13)), (13, "completed")),
+        ((_row(5, "Failed"), _row(13, "Pending")), (13, "pending")),
+        ((_row(5, "Cancelled"), _row(13, "Pending")), (13, "pending")),
+        ((_row(5, "Pending"), _row(13, "Failed")), (13, "failed")),
         ((_row(13, "Pending", orders=f"{ORDER}, {OTHER}"), _row(5)), (5, "completed")),
         ((_row(5, orders=f"{ORDER}, {OTHER}"), _row(13)), (13, "completed")),
     ],
@@ -356,6 +363,7 @@ def test_all_rows_of_one_charge_on_three_pages_lie_within_14_days(
 
 def test_a_row_without_a_card_never_joins_two_cards() -> None:
     assert len(_parse([_row(10)], [_row(11, card="")], [_row(12, card=MASTERCARD)])) == 2
+    assert len(_parse([_row(10, card="")], [_row(11)], [_row(12, card=MASTERCARD)])) == 2
 
 
 def test_pages_that_differ_only_in_a_card_do_not_make_the_page_order_matter() -> None:
@@ -382,7 +390,29 @@ def test_page_controls_do_not_make_the_page_order_matter() -> None:
 @pytest.mark.parametrize("missing_day", [10, 11])
 def test_a_row_without_a_card_leaves_the_known_card_its_only_match(read: Read, missing_day: int) -> None:
     records = read([_row(10), _row(10, card=MASTERCARD)], [_row(missing_day, card=""), _row(11, card=MASTERCARD)])
-    assert sorted(r.data.tender.network or "" for r in records if r.data.tender) == ["Mastercard", "Visa"]
+    assert [r.data.tender and r.data.tender.network for r in records].count("Visa") == 1
+    assert [r.data.tender and r.data.tender.network for r in records].count("Mastercard") == 1
+    assert len(records) == 2
+
+
+def test_same_date_rows_on_three_pages_stay_together_so_that_two_charges_stay_two() -> None:
+    assert _seen(_parse([_row(10), _row(11)], [_row(11), _row(11)], [_row(10), _row(11)])) == [
+        (11, "completed"),
+        (11, "completed"),
+    ]
+
+
+def test_more_readings_of_one_charge_do_not_take_the_match_of_another() -> None:
+    records = _parse(
+        [_row(10), _row(10, card=MASTERCARD)],
+        [_row(11, card=""), _row(12)],
+        [_row(14, card=MASTERCARD)],
+        [_row(16, card=MASTERCARD)],
+    )
+    assert [(day, r.data.tender and r.data.tender.network) for r, (day, _) in zip(records, _seen(records), strict=True)] == [
+        (12, "Visa"),
+        (16, "Mastercard"),
+    ]
 
 
 def test_a_charge_that_moved_twice_pairs_by_its_closest_date() -> None:
@@ -457,6 +487,14 @@ def test_a_later_equal_charge_does_not_change_the_id_of_an_earlier_one(read: Rea
     assert len(set(ids.values())) == 4
     without_undated = _id_by_day(read([], [_row(20), _row(10), _row(25, "Pending")]))
     assert without_undated == {day: ids[day] for day in (10, 20, 25)}
+
+
+def test_a_failed_charge_keeps_its_id_when_an_equal_one_on_the_same_day_completes(read: Read) -> None:
+    before, after = (
+        {status: r.id for r, (_, status) in zip(records, _seen(records), strict=True)}
+        for records in (read([], [_row(10, "Failed"), _row(10, retry)]) for retry in ("Pending", "Completed"))
+    )
+    assert (after["failed"], after["completed"]) == (before["failed"], before["pending"])
 
 
 def test_ids_of_different_charges_differ_in_one_run_and_in_separate_runs() -> None:
