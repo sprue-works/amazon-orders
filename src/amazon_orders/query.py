@@ -318,13 +318,15 @@ def list_snapshots(
     source: str = "amazon",
     warning_callback: Callable[[str, str], None] | None = None,
 ) -> tuple[SnapshotRecord, ...]:
-    """Fetch, parse, and return current snapshots, optionally filtered to `placed in [since, before)`.
+    """Fetch, parse, and return current snapshots, optionally filtered to `[since, before)`.
 
     - Without `since` or `before`: returns all parsed current `order`, `charge`, and `refund`
       snapshots in deterministic order (shared charges/refunds emitted once).
-    - With `since` and/or `before`: includes orders with `placed` in `[since, before)` (excluding
-      orders where `placed is None`) plus all deduplicated connected `charge` and `refund`
-      snapshots. `warning_callback(code, message)` reports how many undated orders were left out.
+    - With `since` and/or `before`: includes orders with `placed` in `[since, before)`, every `charge`
+      and `refund` connected to them, and every other `charge` and `refund` whose own `date` is in
+      `[since, before)`. The order of such a transaction may be missing from the result.
+      `warning_callback(code, message)` reports how many orders, and how many charges and refunds,
+      were left out because they have no date.
     """
     _validate_fetcher(fetcher)
     validated_source = _validate_source_namespace(source)
@@ -346,8 +348,10 @@ def list_snapshots(
     if since_date is None and before_date is None:
         return _validate_emitted_stream(all_records, source=validated_source)
 
+    def _in_range(date: _dt.date) -> bool:
+        return (since_date is None or date >= since_date) and (before_date is None or date < before_date)
+
     selected_orders: list[SnapshotRecord] = []
-    selected_order_ids: set[str] = set()
     undated_count = 0
     for rec in all_records:
         if rec.kind != "order" or not isinstance(rec.data, OrderData):
@@ -356,23 +360,38 @@ def list_snapshots(
         if placed is None:
             undated_count += 1
             continue
-        if since_date is not None and placed < since_date:
-            continue
-        if before_date is not None and placed >= before_date:
-            continue
-        selected_orders.append(rec)
-        selected_order_ids.add(rec.id)
+        if _in_range(placed):
+            selected_orders.append(rec)
 
-    selected_charges, selected_refunds = _select_connected_transactions(
+    connected_charges, connected_refunds = _select_connected_transactions(
         all_records,
-        selected_order_ids,
+        {rec.id for rec in selected_orders},
     )
-    selected = tuple(selected_orders + selected_charges + selected_refunds)
+    connected = {(rec.kind, rec.id) for rec in connected_charges + connected_refunds}
+    # Only a selected order brings in a transaction by link. A refund of a charge that is listed for
+    # its date needs a date of its own.
+    selected_transactions: list[SnapshotRecord] = []
+    undated_transaction_count = 0
+    for rec in all_records:
+        if not isinstance(rec.data, (ChargeData, RefundData)):
+            continue
+        if (rec.kind, rec.id) in connected or (rec.data.date is not None and _in_range(rec.data.date)):
+            selected_transactions.append(rec)
+        elif rec.data.date is None:
+            undated_transaction_count += 1
+
+    selected = tuple(selected_orders + selected_transactions)
     validated = _validate_emitted_stream(selected, source=validated_source)
     if undated_count and warning_callback is not None:
         warning_callback(
             "undated_orders",
             f"{undated_count} order(s) were left out of the date range because their date could not be read.",
+        )
+    if undated_transaction_count and warning_callback is not None:
+        warning_callback(
+            "undated_transactions",
+            f"{undated_transaction_count} charge(s) or refund(s) were left out of the date range because they "
+            "have no date and belong to no order in it.",
         )
     return validated
 

@@ -268,7 +268,8 @@ class PageFetcher(Protocol):
         """Fetch list/history pages (and any connected detail/transaction pages) for a date window.
 
         Implementations should return a superset covering orders placed in half-open
-        `[since, before)` plus any connected transaction pages regardless of settlement date;
+        `[since, before)` plus any connected transaction pages regardless of settlement date, and
+        charges and refunds dated in the window whose order is older;
         the query layer (`amazon_orders.query.list_snapshots`) applies authoritative `[since, before)`
         filtering, deduplication, and ContractValidator checks.
         """

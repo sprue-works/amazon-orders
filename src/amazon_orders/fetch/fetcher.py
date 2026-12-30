@@ -1567,7 +1567,10 @@ class BrowserPageFetcher:
         since: _dt.date | None = None,
         before: _dt.date | None = None,
     ) -> tuple[PageDocument, ...]:
-        """Read the main and Digital Orders lists, then fetch each matching order and its transactions."""
+        """Read the main and Digital Orders lists, then fetch each matching order and its transactions.
+
+        With `since`, the general transactions list is always read too, scrolled back to that date.
+        """
         since_val, before_val = _validate_date_window(since, before)
         self._ensure_ready()
         if since_val is not None and before_val is not None and since_val == before_val:
@@ -1631,16 +1634,14 @@ class BrowserPageFetcher:
                 tx_requests.append((tx_candidate, scoped_oid))
 
         if since_val is not None:
-            # The general list comes last, so scrolling it never uses up a page that something else needs.
-            tx_requests.sort(key=lambda req: (not extract_query_order_ids(req[0]), req[0] == default_tx_url))
-        for idx, (tx_url, scoped_oid) in enumerate(tx_requests):
-            is_last_general = idx == len(tx_requests) - 1 and not extract_query_order_ids(tx_url)
-            self._fetch_transactions_pages(
-                session,
-                tx_url,
-                expected_order_id=scoped_oid,
-                scroll_since=since_val if is_last_general else None,
-            )
+            # The general list also has charges dated in the range whose order is older, so it is always read:
+            # once, whatever address the orders link to, and last, so that scrolling it never uses up a page
+            # that something else needs.
+            tx_requests = [req for req in tx_requests if extract_query_order_ids(req[0])]
+        for tx_url, scoped_oid in tx_requests:
+            self._fetch_transactions_pages(session, tx_url, expected_order_id=scoped_oid)
+        if since_val is not None:
+            self._fetch_transactions_pages(session, default_tx_url, scroll_since=since_val)
 
         if skipped_order_ids:
             # Otherwise the list card alone would still produce a record.

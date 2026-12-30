@@ -136,7 +136,9 @@ def test_a_run_opens_the_browser_and_quits_it(
     code, out, err = _run(capsys, *argv)
     assert code == 0, err
     assert '"kind":"order"' in out
-    assert "warning" not in err and "error" not in err
+    # `list` also reads a pending charge of an older order, which has no date.
+    warnings = [line.split(":")[0] for line in err.splitlines() if not line.startswith("fetched page")]
+    assert warnings == (["warning [undated_transactions]"] if argv[0] == "list" else [])
     assert len(beta.launches) == 1
     [server] = beta.servers
     assert server.has_quit

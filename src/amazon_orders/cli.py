@@ -619,14 +619,14 @@ def list_command(
         str | None,
         cyclopts.Parameter(
             name="--since",
-            help="Inclusive lower bound RFC 3339 calendar date (YYYY-MM-DD) for order placement.",
+            help="Inclusive lower bound RFC 3339 calendar date (YYYY-MM-DD) for orders placed, and for other charges and refunds.",
         ),
     ] = None,
     before: Annotated[
         str | None,
         cyclopts.Parameter(
             name="--before",
-            help="Exclusive upper bound RFC 3339 calendar date (YYYY-MM-DD) for order placement.",
+            help="Exclusive upper bound RFC 3339 calendar date (YYYY-MM-DD) for orders placed, and for other charges and refunds.",
         ),
     ] = None,
     source: Annotated[
