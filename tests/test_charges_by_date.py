@@ -16,7 +16,7 @@ from amazon_orders.fetch import BrowserFetchError
 from amazon_orders.query import get_order_snapshots, list_snapshots
 from amazon_orders.sources import LocalHtmlSource, PageDocument
 
-from test_digital import EMPTY_TX, MAIN_EMPTY, MAIN_ONE, R1, U_DIGITAL, U_MAIN, U_R1, U_TX, _card
+from test_digital import BASE, EMPTY_TX, MAIN_EMPTY, MAIN_ONE, R1, U_DIGITAL, U_MAIN, U_R1, U_TX, _card
 from test_digital import _list, _list_page, _order_ids, _run_main, _transport
 from test_fetch import FIXTURES_DIR, OBS_T1, _fast_fetcher, _fixture_html
 from test_scroll import OLD, ROWS_1, STEPS, WARNING, Run, _details, _history, _row, _short_waits, _tx_html  # noqa: F401
@@ -353,3 +353,65 @@ def test_a_paged_general_list_is_read_only_back_to_since(control: str) -> None:
     records, warnings = _list(t, since="2026-01-05")
     assert t.visited_urls == [U_MAIN, U_DIGITAL, U_TX, u_next]
     assert (_amounts(records), warnings) == (["-43.20"], [])
+
+
+@pytest.mark.parametrize("hrefs", [("?ref_=od", "?filter=related"), ("?filter=related", "?ref_=od")])
+def test_every_link_that_may_be_for_one_order_is_opened(hrefs: tuple[str, str]) -> None:
+    own_page = _tx_html([_row("March 2, 2026", "+$4.00", order_id=R1)])
+    routes = {**_two_orders(*hrefs), f"{U_TX}?filter=related": (U_TX_R1, own_page), U_REF: REACHES_BACK}
+    t = _transport(routes)
+    records, warnings = _list(t, since="2026-01-05", before="2026-02-01")
+    assert t.visited_urls[-2:] == [f"{U_TX}?filter=related", U_REF]
+    assert (_amounts(records), warnings) == (["-43.20", "4.00"], [])
+
+
+@pytest.mark.parametrize("final", [U_TX, U_REF])
+def test_a_link_that_led_to_the_whole_general_list_is_enough(final: str) -> None:
+    control = f'<ul class="a-pagination"><li class="a-last"><a href="{U_TX}?page=2">Next</a></li></ul>'
+    listed = REACHES_BACK.replace("</body>", f"{control}</body>")  # page 2 has no route
+    t = _transport({U_MAIN: MAIN_ONE, U_R1: LINKED, U_TX_R1: (final, listed)})
+    records, warnings = _list(t, since="2026-01-05", max_pages=4)
+    assert t.visited_urls == [U_MAIN, U_DIGITAL, U_R1, U_TX_R1]
+    assert (_amounts(records), warnings) == (["-43.20"], [])
+
+
+@pytest.mark.parametrize(
+    "own_page",
+    [EMPTY_TX, _tx_html([_row("January 11, 2026", order_id=R1)]), _tx_html([_row("January 11, 2026"), _row("January 2, 2026")])],
+    ids=["empty", "own-row", "reaches-back"],
+)
+def test_an_address_that_may_be_for_one_order_never_replaces_the_general_list(own_page: str) -> None:
+    href = "/cpe/yourpayments/transactions?filter=related"
+    routes = {
+        U_MAIN: MAIN_ONE,
+        U_R1: _details(tx_href=href),
+        f"{BASE}{href}": own_page,
+        U_TX: _tx_html([_row("January 20, 2026", "-$7.00")]),
+    }
+    t = _transport(routes)
+    records, _warnings = _list(t, since="2026-01-05")
+    assert t.visited_urls[-2:] == [f"{BASE}{href}", U_TX]
+    assert "-7.00" in _amounts(records)
+
+
+def _titled(rows: list[str]) -> dict[str, Any]:
+    html = _tx_html(rows).replace("<body>", "<body><h1>Related Transactions</h1>")
+    return {"html": html, "rows": len(rows)}
+
+
+def test_a_general_list_that_names_one_order_at_first_is_scrolled(tmp_path: Path) -> None:
+    first = [_row("January 20, 2026", "-$7.00")]
+    steps = [_titled(first), _titled([*first, _row("January 11, 2026", "-$6.00")]), STEPS[2]]
+    run = Run(tmp_path, steps, pages={U_MAIN: MAIN_EMPTY})
+    assert (run.error, run.scrolls, run.warnings) == (None, 2, [])
+
+    stuck = Run(tmp_path, steps[:1], pages={U_MAIN: MAIN_EMPTY})
+    assert (stuck.error, stuck.warnings, stuck.charges) == (None, [WARNING], ["-7.00"])
+
+
+def test_a_linked_general_list_that_names_one_order_is_not_loaded_twice() -> None:
+    listed = _titled([_row("January 11, 2026", order_id=R1), _row("January 2, 2026", order_id=R1)])["html"]
+    routes = {U_MAIN: MAIN_ONE, U_R1: _details(tx_href="/cpe/yourpayments/transactions?ref_=od"), U_REF: listed}
+    t = _transport(routes)
+    _list(t, since="2026-01-05", max_pages=4)
+    assert t.visited_urls[-1] == U_REF

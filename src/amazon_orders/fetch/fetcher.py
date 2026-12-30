@@ -525,6 +525,11 @@ def _reaches_back(parsed: ParsedPage, since: _dt.date) -> bool:
     return last_date is not None and last_date < since
 
 
+def _is_general_list_url(url: str) -> bool:
+    """Whether a transactions address asks for nothing more specific than the general list."""
+    return all(key.lower() in {"ref", "ref_"} for key, _value in parse_qsl(urlsplit(url).query, keep_blank_values=True))
+
+
 def _count_list_rows(html: str) -> int:
     """Count the links with an amount in the transactions widget, readable or not."""
     links = _parse_link_soup(html).select("#cpefront-mpo-widget a")
@@ -694,8 +699,7 @@ class _FetchSession:
             )
             if (
                 not parsed.transactions
-                or parsed.payments_scoped_order_ids
-                or extract_query_order_ids(final_url)
+                or extract_query_order_ids(final_url)  # rows cannot tell: a short general list can name one order
                 or next_page.url is not None
                 or next_page.unsupported
             ):
@@ -1137,12 +1141,13 @@ class BrowserPageFetcher:
         initial_url: str,
         *,
         expected_order_id: str | None = None,
-        scroll_since: _dt.date | None = None,
+        since: _dt.date | None = None,
+        scroll: bool = False,
     ) -> bool:
         """Paginate allowlisted `related_transactions` pages, preserving split twin debits.
 
-        With `scroll_since`, the general list is only read back to that date, by scrolling it or through its next pages.
-        Returns whether this was the general transactions list, not the transactions of one order.
+        With `since`, the general list is only read back to that date. With `scroll`, a list that loads older
+        rows as it scrolls is first scrolled back to it. Returns whether the general list needs no other load.
         """
         is_general = False
         stream_id = session.next_tx_stream_id()
@@ -1176,17 +1181,17 @@ class BrowserPageFetcher:
                 allowed_kinds=("related_transactions",),
                 expected_order_id=scoped_oid,
                 label_override=page_label,
-                scroll_since=scroll_since if pages_fetched == 0 else None,
+                scroll_since=since if scroll and pages_fetched == 0 else None,
             )
             visited.add(final_tx_url)
             if pages_fetched == 0:
-                # At its own address, a short general list can name just one order.
-                is_general = final_tx_url == build_transactions_url(self._marketplace) or not (
-                    parsed_tx.payments_scoped_order_ids or extract_query_order_ids(final_tx_url)
+                # Amazon may add something to the general address, but never an order number.
+                is_general = (
+                    not extract_query_order_ids(final_tx_url) if scroll else _is_general_list_url(final_tx_url)
                 )
             pages_fetched += 1
-            if is_general and scroll_since is not None and _reaches_back(parsed_tx, scroll_since):
-                break  # later pages are older still
+            if is_general and since is not None and _reaches_back(parsed_tx, since):
+                return True  # later pages are older still
 
             link_soup = _parse_link_soup(tx_doc.html)
             outcome = _find_next_page(
@@ -1203,9 +1208,9 @@ class BrowserPageFetcher:
                     source_label=tx_doc.source_label,
                 ) from None
             next_url = outcome.url
-            if next_url is not None and scroll_since is not None:
+            if next_url is not None and scroll:
                 session.transactions_incomplete = False  # the next pages supply the older rows
-        return is_general
+        return is_general and (scroll or pages_fetched > 1)
 
     def _fetch_list_page(
         self,
@@ -1643,22 +1648,18 @@ class BrowserPageFetcher:
                 )
                 tx_requests.append((tx_candidate, scoped_oid))
 
+        general_tx_url = next((url for url, _ in tx_requests if _is_general_list_url(url)), default_tx_url)
         if since_val is not None:
-            # The general list also has charges dated in the range whose order is older, so it is always read.
-            # It comes last, so scrolling it never uses up a page that something else needs.
-            if default_tx_url not in seen_tx_urls:
-                tx_requests.append((default_tx_url, None))
-            tx_requests.sort(key=lambda req: (not extract_query_order_ids(req[0]), req[0] == default_tx_url))
+            # The general list also has charges dated in the range whose order is older, so it is always read:
+            # once, and last, so that scrolling it never uses up a page that something else needs.
+            tx_requests = [req for req in tx_requests if not _is_general_list_url(req[0])]
         general_list_read = False
         for tx_url, scoped_oid in tx_requests:
-            # An address without an order number usually leads to the general list, but only the page tells.
-            if since_val is None or extract_query_order_ids(tx_url):
-                self._fetch_transactions_pages(session, tx_url, expected_order_id=scoped_oid)
-            elif not general_list_read:
-                session.transactions_incomplete = False
-                general_list_read = self._fetch_transactions_pages(session, tx_url, scroll_since=since_val)
+            if self._fetch_transactions_pages(session, tx_url, expected_order_id=scoped_oid, since=since_val):
+                general_list_read = True
         if since_val is not None and not general_list_read:
-            session.transactions_incomplete = True
+            if not self._fetch_transactions_pages(session, general_tx_url, since=since_val, scroll=True):
+                session.transactions_incomplete = True
 
         if skipped_order_ids:
             # Otherwise the list card alone would still produce a record.
