@@ -13,7 +13,7 @@ from test_fetch import MockBrowserTransport, _fast_fetcher
 
 from amazon_orders.contract import ChargeData, RefundData, SnapshotRecord
 from amazon_orders.fetch import FetchedPage
-from amazon_orders.html import parse_pages
+from amazon_orders.html import parse_page, parse_pages
 from amazon_orders.query import list_snapshots
 from amazon_orders.sources import LocalHtmlSource, PageDocument
 
@@ -74,7 +74,7 @@ def _transactions(records: tuple[SnapshotRecord, ...]) -> list[SnapshotRecord]:
 
 
 def _read_in_browser(
-    own: list[Row], general: list[Row], *, own_at: str = T1, general_at: str = T2
+    own: list[Row], general: list[Row], *, own_at: str = T1, general_at: str = T2, controls: str = ""
 ) -> list[SnapshotRecord]:
     """List two orders: one links to its own transactions page, the other needs the general list."""
     base = "https://www.amazon.com"
@@ -91,8 +91,8 @@ def _read_in_browser(
         ),
         f"{base}/gp/your-account/order-details?orderID={ORDER}": (_order_html(ORDER, link=True), T1),
         f"{base}/gp/your-account/order-details?orderID={OTHER}": (_order_html(OTHER, link=False), T1),
-        f"{base}/cpe/yourpayments/transactions?orderId={ORDER}": (_tx_html(own), own_at),
-        f"{base}/cpe/yourpayments/transactions": (_tx_html(general), general_at),
+        f"{base}/cpe/yourpayments/transactions?orderId={ORDER}": (_tx_html(own, next_page=controls), own_at),
+        f"{base}/cpe/yourpayments/transactions": (_tx_html(general, next_page=controls), general_at),
     }
     transport = MockBrowserTransport(
         {url: FetchedPage(url=url, html=html, observed_at=at) for url, (html, at) in pages.items()}
@@ -130,9 +130,12 @@ def read(request: pytest.FixtureRequest, tmp_path: Path) -> Read:
     return _read_saved
 
 
-def _parse(*pages: list[Row]) -> list[SnapshotRecord]:
+def _parse(*pages: list[Row], next_pages: tuple[str, ...] = ()) -> list[SnapshotRecord]:
     """Combine any number of saved pages, and check that their order does not matter."""
-    docs = [PageDocument(html=_tx_html(rows), observed_at=T1) for rows in pages]
+    docs = [
+        PageDocument(html=_tx_html(rows, next_page=controls), observed_at=T1)
+        for rows, controls in itertools.zip_longest(pages, next_pages, fillvalue="")
+    ]
     first, *rest = [parse_pages(order) for order in itertools.permutations(docs)]
     assert all(records == first for records in rest)
     return list(first)
@@ -177,6 +180,8 @@ def test_dates_up_to_14_days_apart_are_one_charge(read: Read, last_day: int, exp
         ((10, 11), (11, 12), [11, 12]),
         ((10, 10), (11, 11), [11, 11]),
         ((10, 10), (10, 11), [10, 11]),
+        ((5, 5), (13, 13), [13, 13]),
+        ((5, 6), (13, 14), [13, 14]),
     ],
 )
 def test_two_equal_charges_on_both_pages_stay_two(
@@ -188,11 +193,19 @@ def test_two_equal_charges_on_both_pages_stay_two(
 
 
 def test_one_row_against_two_is_two_charges_and_the_closest_date_pairs(read: Read) -> None:
-    assert _seen(read([_row(10, "Pending")], [_row(12), _row(20)])) == [(12, "completed"), (20, "completed")]
+    assert _seen(read([_row(10, "Pending")], [_row(12), _row(20)], own_at=T3)) == [
+        (10, "pending"),
+        (20, "completed"),
+    ]
     assert _seen(read([_row(18, "Pending"), _row(5, "Pending")], [_row(20)])) == [
         (5, "pending"),
         (20, "completed"),
     ]
+
+
+def test_equal_charges_that_both_moved_far_can_leave_one_charge_twice(read: Read) -> None:
+    """A known limit: the 10th and 11th are closest and pair, and the 1st and 21st are then too far apart."""
+    assert [day for day, _ in _seen(read([_row(1), _row(11)], [_row(10), _row(21)]))] == [1, 10, 21]
 
 
 def test_equal_charges_on_one_page_stay_two(read: Read) -> None:
@@ -218,21 +231,50 @@ def test_equal_charges_on_consecutive_pages_of_one_list_stay_two() -> None:
     assert _seen(_transactions(parse_pages([*docs, saved]))) == [(11, "completed"), (12, "completed")]
 
 
+NEXT = '<a rel="next" href="/cpe/yourpayments/transactions?page=2">Next page</a>'
+PREVIOUS = '<a href="/cpe/yourpayments/transactions">Previous</a>'
+
+
+@pytest.mark.parametrize(
+    ("own_controls", "list_controls", "expected"),
+    [(NEXT, PREVIOUS, [10, 11]), (NEXT, "", [11]), ("", NEXT, [11]), ("", "", [11])],
+)
+def test_only_saved_pages_that_can_be_parts_of_one_list_keep_moved_dates_apart(
+    own_controls: str, list_controls: str, expected: list[int]
+) -> None:
+    records = _parse([_row(10)], [_row(11)], next_pages=(own_controls, list_controls))
+    assert [day for day, _ in _seen(records)] == expected
+
+
+def test_two_saved_pages_with_list_controls_still_pair_the_same_date() -> None:
+    assert len(_parse([_row(10)], [_row(10)], next_pages=(NEXT, PREVIOUS))) == 1
+
+
+def test_two_browser_lists_with_list_controls_still_pair_moved_dates() -> None:
+    """The order's own page and the general list in one browser run, both with a page control."""
+    assert parse_page(PageDocument(html=_tx_html([_row(10)], next_page=PREVIOUS), observed_at=T1)).has_pagination
+    assert _seen(_read_in_browser([_row(10)], [_row(11)], controls=PREVIOUS)) == [(11, "completed")]
+
+
 @pytest.mark.parametrize(
     "other",
     [
         _row(11, amount="-$10.01"),
         _row(11, amount="+$10.00"),
-        _row(11, card=MASTERCARD),
+        _row(11, amount="-€10.00"),
+        _row(11, card="Mastercard ending in 4444"),
         _row(11, card="Visa ending in 5555"),
         _row(11, orders=OTHER),
-        _row(11, orders=""),
         _row(None),
     ],
-    ids=["amount", "refund", "network", "last4", "order", "no-order", "no-date"],
+    ids=["amount", "refund", "currency", "network", "last4", "order", "no-date"],
 )
-def test_different_rows_stay_two(other: Row) -> None:
-    assert len(_parse([_row(10)], [other])) == 2
+def test_different_rows_stay_two(read: Read, other: Row) -> None:
+    assert len(read([_row(10)], [other])) == 2
+
+
+def test_a_row_without_an_order_stays_apart_when_its_date_differs() -> None:
+    assert len(_parse([_row(10)], [_row(11, orders="")])) == 2
 
 
 @pytest.mark.parametrize("partial", ["", "Visa", "Card ending in 4444"])
@@ -264,8 +306,11 @@ def test_rows_that_share_one_of_two_orders_are_one_charge(read: Read) -> None:
 
 def test_equally_close_rows_pair_with_the_same_orders() -> None:
     both = f"{ORDER}, {OTHER}"
-    records = _parse([_row(10, orders=both)], [_row(11), _row(11, orders=both)])
-    assert sorted(len(r.data.links.orders or ()) for r in records) == [1, 2]
+    records = _parse([_row(10)], [_row(9, orders=both), _row(11)])
+    assert [(day, len(r.data.links.orders or ())) for r, (day, _) in zip(records, _seen(records), strict=True)] == [
+        (9, 2),
+        (11, 1),
+    ]
 
 
 def test_the_newest_reading_gives_status_and_date(read: Read) -> None:
@@ -299,6 +344,28 @@ def test_all_rows_of_one_charge_on_three_pages_lie_within_14_days(
 
 def test_a_row_without_a_card_never_joins_two_cards() -> None:
     assert len(_parse([_row(10)], [_row(11, card="")], [_row(12, card=MASTERCARD)])) == 2
+
+
+def test_pages_that_differ_only_in_a_card_do_not_make_the_page_order_matter() -> None:
+    third = "111-0000003-0000003"
+    _parse(
+        [_row(10, orders=f"{ORDER}, {OTHER}"), _row(10, orders=f"{ORDER}, {third}")],
+        [_row(10), _row(11, orders=OTHER)],
+        [_row(10), _row(11, orders=OTHER, card=MASTERCARD)],
+    )
+
+
+def test_two_spellings_of_one_time_count_as_the_same_time(read: Read) -> None:
+    records = read([_row(10, "Pending")], [_row(11)], own_at=T1, general_at=T1.replace("Z", ".000Z"))
+    assert _seen(records) == [(11, "completed")]
+
+
+def test_a_referenced_charge_whose_amount_changed_never_takes_a_row_with_the_old_amount() -> None:
+    pages = [[_row(10, "Pending", tx_id="TX-SYN-1")], [_row(11, amount="-$11.00", tx_id="TX-SYN-1")], [_row(12)]]
+    records = parse_pages(
+        PageDocument(html=_tx_html(rows), observed_at=at) for rows, at in zip(pages, (T1, T2, T3), strict=True)
+    )
+    assert [(r.source_id, str(r.data.amount.amount)) for r in records] == [("TX-SYN-1", "-11.00"), (None, "-10.00")]
 
 
 def test_amazons_own_reference_still_decides() -> None:

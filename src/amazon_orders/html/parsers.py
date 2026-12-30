@@ -4353,6 +4353,7 @@ def _parse_related_transactions(
         payments_partial_coverage=partial_payment_coverage,
         payments_covered_order_ids=frozenset(covered_order_ids),
         payments_scoped_order_ids=frozenset(scoped_ids),
+        has_pagination=has_pagination,
     )
 
 

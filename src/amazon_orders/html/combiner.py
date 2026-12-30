@@ -865,6 +865,7 @@ class _TxObservation:
     row: ParsedTransactionRow
     sig_key: tuple[Any, ...]
     order_ids: frozenset[str]
+    maybe_split_list: bool  # from a saved page that can be one part of a longer list
 
 
 @dataclass
@@ -955,7 +956,7 @@ def _obs_recency_key(obs: _TxObservation) -> tuple[Any, ...]:
     """Sort key picking newest observation first with deterministic full-content & spelling tiebreak."""
     row = obs.row
     return (
-        _parse_utc_sort_key(row.observed_at),
+        _parse_utc_sort_key(row.observed_at)[:-1],  # without the spelling, so equal times are equal
         {"unknown": 0, "pending": 1}.get(row.status, 2),
         row.date or _dt.date.min,
         1 if row.source_id is not None else 0,
@@ -966,6 +967,7 @@ def _obs_recency_key(obs: _TxObservation) -> tuple[Any, ...]:
         len(format(row.amount.amount, "f")),
         format(row.amount.amount, "f"),
         row.status,
+        row.observed_at,
         obs.page_digest,
     )
 
@@ -992,6 +994,8 @@ def _moved_date_distance(c1: _TransactionCluster, c2: _TransactionCluster) -> _d
         return None
     if c1.source_id is not None and c2.source_id is not None:
         return None
+    if all(any(obs.maybe_split_list for obs in c.observations) for c in (c1, c2)):
+        return None
     if any(_tenders_conflict(a.row.tender, b.row.tender) for a in c1.observations for b in c2.observations):
         return None
     dates = [obs.row.date for obs in (*c1.observations, *c2.observations)]
@@ -1007,10 +1011,11 @@ def _merge_moved_dates(clusters: list[_TransactionCluster]) -> list[_Transaction
 
     All rows of one charge lie within `_MAX_DATE_SHIFT`, so the result does not depend on the page order.
     """
-    same_amount: dict[tuple[str, str, str], list[_TransactionCluster]] = {}
+    # A charge with Amazon's own reference can have had several amounts. It then pairs with no other row here.
+    same_amount: dict[tuple[str, frozenset[tuple[str, str]]], list[_TransactionCluster]] = {}
     for cluster in clusters:
-        amount = cluster.observations[0].row.amount
-        key = (cluster.kind, _canonical_decimal_str(amount.amount), amount.currency)
+        amounts = (obs.row.amount for obs in cluster.observations)
+        key = (cluster.kind, frozenset((_canonical_decimal_str(a.amount), a.currency) for a in amounts))
         same_amount.setdefault(key, []).append(cluster)
 
     def _rank(distance: _dt.timedelta, c1: _TransactionCluster, c2: _TransactionCluster) -> tuple[Any, ...]:
@@ -1033,7 +1038,6 @@ def _merge_moved_dates(clusters: list[_TransactionCluster]) -> list[_Transaction
             target.observations.extend(other.observations)
             target.page_indices |= other.page_indices
             target.order_ids |= other.order_ids
-            target.source_id = target.source_id or other.source_id
         merged.extend(group)
     return merged
 
@@ -1047,7 +1051,8 @@ def _combine_transactions(
 
     Returns `(transaction_records, debit_tender_types_by_order)`.
     """
-    observations: list[_TxObservation] = []
+    rows_by_page: dict[int, list[ParsedTransactionRow]] = {}
+    maybe_split_lists: set[int] = set()
     tx_stream_page_idx: dict[str, int] = {}
     next_logical_page_idx = 0
     for page in pages:
@@ -1071,17 +1076,16 @@ def _combine_transactions(
         else:
             page_idx = next_logical_page_idx
             next_logical_page_idx += 1
+            if page.has_pagination:
+                maybe_split_lists.add(page_idx)
 
-        page_rows_desc = sorted(
-            f"{r.kind}|{r.source_id or ''}|{r.status}|{r.date.isoformat() if r.date else ''}|"
-            f"{format(r.amount.amount, 'f')}|{r.amount.currency}|"
-            f"{','.join(sorted(ol.order_id for ol in r.order_links))}"
-            for r in page.transactions
-        )
-        page_digest = hashlib.sha256(
-            f"{page.observed_at}|{'||'.join(page_rows_desc)}".encode("utf-8")
-        ).hexdigest()[:16]
-        for row in page.transactions:
+        rows_by_page.setdefault(page_idx, []).extend(page.transactions)
+
+    observations: list[_TxObservation] = []
+    for page_idx, rows in rows_by_page.items():
+        # Only pages with the same rows share a digest, so sorting by it never depends on the input order.
+        page_digest = hashlib.sha256("|".join(sorted(map(repr, rows))).encode("utf-8")).hexdigest()[:16]
+        for row in rows:
             observations.append(
                 _TxObservation(
                     page_idx=page_idx,
@@ -1089,6 +1093,7 @@ def _combine_transactions(
                     row=row,
                     sig_key=_tx_sig_key(row),
                     order_ids=frozenset(ol.order_id for ol in row.order_links),
+                    maybe_split_list=page_idx in maybe_split_lists,
                 )
             )
 
