@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 import datetime as _dt
@@ -948,6 +949,7 @@ def _obs_canonical_sort_key(obs: _TxObservation) -> tuple[Any, ...]:
         row.status,
         format(row.amount.amount, "f"),
         _parse_utc_sort_key(row.observed_at),
+        obs.maybe_split_list,
         obs.page_digest,
     )
 
@@ -989,7 +991,7 @@ def _clusters_compatible_for_merge(c1: _TransactionCluster, c2: _TransactionClus
 
 
 def _moved_date_distance(c1: _TransactionCluster, c2: _TransactionCluster) -> _dt.timedelta | None:
-    """Return how far apart the dates of two readings of one charge are, or None if they can't be one charge."""
+    """Return the closest distance between the dates of two clusters, or None if they can't be one charge."""
     if c1.order_ids.isdisjoint(c2.order_ids) or not c1.page_indices.isdisjoint(c2.page_indices):
         return None
     if c1.source_id is not None and c2.source_id is not None:
@@ -998,12 +1000,12 @@ def _moved_date_distance(c1: _TransactionCluster, c2: _TransactionCluster) -> _d
         return None
     if any(_tenders_conflict(a.row.tender, b.row.tender) for a in c1.observations for b in c2.observations):
         return None
-    dates = [obs.row.date for obs in (*c1.observations, *c2.observations)]
-    known = [date for date in dates if date is not None]
-    if len(known) < len(dates):
+    dates1, dates2 = ([obs.row.date for obs in c.observations if obs.row.date] for c in (c1, c2))
+    if len(dates1) + len(dates2) < len(c1.observations) + len(c2.observations):
         return None
-    distance = max(known) - min(known)
-    return distance if distance <= _MAX_DATE_SHIFT else None
+    if max(dates1 + dates2) - min(dates1 + dates2) > _MAX_DATE_SHIFT:
+        return None
+    return min(abs(d1 - d2) for d1 in dates1 for d2 in dates2)
 
 
 def _merge_moved_dates(clusters: list[_TransactionCluster]) -> list[_TransactionCluster]:
@@ -1011,34 +1013,42 @@ def _merge_moved_dates(clusters: list[_TransactionCluster]) -> list[_Transaction
 
     All rows of one charge lie within `_MAX_DATE_SHIFT`, so the result does not depend on the page order.
     """
-    # A charge with Amazon's own reference can have had several amounts. It then pairs with no other row here.
-    same_amount: dict[tuple[str, frozenset[tuple[str, str]]], list[_TransactionCluster]] = {}
+    same_amount: dict[tuple[str, str, str], list[_TransactionCluster]] = {}
     for cluster in clusters:
-        amounts = (obs.row.amount for obs in cluster.observations)
-        key = (cluster.kind, frozenset((_canonical_decimal_str(a.amount), a.currency) for a in amounts))
+        # A charge with Amazon's own reference can have had other amounts before.
+        amount = max(cluster.observations, key=_obs_recency_key).row.amount
+        key = (cluster.kind, _canonical_decimal_str(amount.amount), amount.currency)
         same_amount.setdefault(key, []).append(cluster)
 
-    def _rank(distance: _dt.timedelta, c1: _TransactionCluster, c2: _TransactionCluster) -> tuple[Any, ...]:
+    def _tie_key(c1: _TransactionCluster, c2: _TransactionCluster) -> tuple[Any, ...]:
         rows = sorted(sorted(_obs_canonical_sort_key(o) for o in c.observations) for c in (c1, c2))
         first_date = min(o.row.date for c in (c1, c2) for o in c.observations if o.row.date is not None)
-        return (distance, len(c1.order_ids ^ c2.order_ids), first_date, rows)
+        return (len(c1.order_ids ^ c2.order_ids), first_date, rows)
 
     merged: list[_TransactionCluster] = []
     for group in same_amount.values():
-        while True:
-            pairs = [
-                (_rank(distance, c1, c2), i, j)
-                for (i, c1), (j, c2) in combinations(enumerate(group), 2)
-                if (distance := _moved_date_distance(c1, c2)) is not None
-            ]
-            if not pairs:
-                break
-            _, i, j = min(pairs)
-            target, other = group[i], group.pop(j)
+        left = dict(enumerate(group))
+        pairs = {
+            (i, j): distance
+            for (i, c1), (j, c2) in combinations(left.items(), 2)
+            if (distance := _moved_date_distance(c1, c2)) is not None
+        }
+        while pairs:
+            # Of equally close pairs, take the rows with the fewest other choices first, so that a row
+            # without a card doesn't use up the only match of a row with one.
+            choices = Counter(index for pair in pairs for index in pair)
+            rank = {(i, j): (distance, choices[i] + choices[j]) for (i, j), distance in pairs.items()}
+            best = min(rank.values())
+            i, j = min((p for p in pairs if rank[p] == best), key=lambda p: _tie_key(left[p[0]], left[p[1]]))
+            target, other = left[i], left.pop(j)
             target.observations.extend(other.observations)
             target.page_indices |= other.page_indices
             target.order_ids |= other.order_ids
-        merged.extend(group)
+            pairs = {pair: distance for pair, distance in pairs.items() if i not in pair and j not in pair}
+            for k, cluster in left.items():
+                if k != i and (distance := _moved_date_distance(target, cluster)) is not None:
+                    pairs[min(i, k), max(i, k)] = distance
+        merged.extend(left.values())
     return merged
 
 

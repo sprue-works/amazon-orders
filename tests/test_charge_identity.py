@@ -264,13 +264,19 @@ def test_two_browser_lists_with_list_controls_still_pair_moved_dates() -> None:
         _row(11, amount="-€10.00"),
         _row(11, card="Mastercard ending in 4444"),
         _row(11, card="Visa ending in 5555"),
+        _row(11, card="Gift card"),
         _row(11, orders=OTHER),
         _row(None),
     ],
-    ids=["amount", "refund", "currency", "network", "last4", "order", "no-date"],
+    ids=["amount", "refund", "currency", "network", "last4", "payment-type", "order", "no-date"],
 )
 def test_different_rows_stay_two(read: Read, other: Row) -> None:
     assert len(read([_row(10)], [other])) == 2
+
+
+def test_one_of_two_equal_charges_on_each_page_counts_as_one(read: Read) -> None:
+    """A known limit: nothing shows that these are two charges."""
+    assert len(read([_row(5)], [_row(12)])) == 1
 
 
 def test_a_row_without_an_order_stays_apart_when_its_date_differs() -> None:
@@ -302,6 +308,12 @@ def test_rows_that_share_one_of_two_orders_are_one_charge(read: Read) -> None:
     (record,) = read([_row(10)], [_row(11, orders=f"{ORDER}, {OTHER}")])
     assert record.data.links.orders is not None
     assert [link.order_id for link in record.data.links.orders] == [ORDER, OTHER]
+
+
+def test_a_merged_charge_names_the_orders_of_both_rows() -> None:
+    third = "111-0000003-0000003"
+    (record,) = _parse([_row(10, orders=f"{ORDER}, {OTHER}")], [_row(11, orders=f"{ORDER}, {third}")])
+    assert [link.order_id for link in record.data.links.orders or ()] == [ORDER, OTHER, third]
 
 
 def test_equally_close_rows_pair_with_the_same_orders() -> None:
@@ -355,17 +367,69 @@ def test_pages_that_differ_only_in_a_card_do_not_make_the_page_order_matter() ->
     )
 
 
+def test_page_controls_do_not_make_the_page_order_matter() -> None:
+    third = "111-0000003-0000003"
+    _parse(
+        [_row(10, orders=f"{ORDER}, {OTHER}"), _row(10, orders=f"{ORDER}, {third}")],
+        [_row(10)],
+        [_row(10)],
+        [_row(11, orders=OTHER)],
+        next_pages=("", "", NEXT, PREVIOUS),
+    )
+    _parse([_row(9)], [_row(9)], [_row(9), _row(9)], [_row(9), _row(10)], next_pages=("", NEXT, "", NEXT))
+
+
+@pytest.mark.parametrize("missing_day", [10, 11])
+def test_a_row_without_a_card_leaves_the_known_card_its_only_match(read: Read, missing_day: int) -> None:
+    records = read([_row(10), _row(10, card=MASTERCARD)], [_row(missing_day, card=""), _row(11, card=MASTERCARD)])
+    assert sorted(r.data.tender.network or "" for r in records if r.data.tender) == ["Mastercard", "Visa"]
+
+
+def test_a_charge_that_moved_twice_pairs_by_its_closest_date() -> None:
+    pages = [[_row(1), _row(10)], [_row(3)], [_row(6)]]
+    docs = [PageDocument(html=_tx_html(rows), observed_at=at) for rows, at in zip(pages, (T1, T2, T3), strict=True)]
+    assert [day for day, _ in _seen(list(parse_pages(docs)))] == [6, 10]
+
+
+def test_a_same_date_match_wins_for_a_referenced_charge_that_moved() -> None:
+    pages = [
+        [_row(1, "Pending", tx_id="TX-SYN-1")],
+        [_row(10, tx_id="TX-SYN-1"), _row(11)],
+        [_row(10, "Pending", card="")],
+    ]
+    docs = [PageDocument(html=_tx_html(rows), observed_at=at) for rows, at in zip(pages, (T1, T2, T3), strict=True)]
+    assert _seen(list(parse_pages(docs))) == [(10, "pending"), (11, "completed")]
+
+
 def test_two_spellings_of_one_time_count_as_the_same_time(read: Read) -> None:
     records = read([_row(10, "Pending")], [_row(11)], own_at=T1, general_at=T1.replace("Z", ".000Z"))
     assert _seen(records) == [(11, "completed")]
 
 
-def test_a_referenced_charge_whose_amount_changed_never_takes_a_row_with_the_old_amount() -> None:
-    pages = [[_row(10, "Pending", tx_id="TX-SYN-1")], [_row(11, amount="-$11.00", tx_id="TX-SYN-1")], [_row(12)]]
+@pytest.mark.parametrize(
+    ("amount", "expected"),
+    [("-$10.00", [("TX-SYN-1", "-11.00"), (None, "-10.00")]), ("-$11.00", [("TX-SYN-1", "-11.00")])],
+)
+def test_a_referenced_charge_whose_amount_changed_pairs_by_its_newest_amount(
+    amount: str, expected: list[tuple[str | None, str]]
+) -> None:
+    pages = [
+        [_row(10, "Pending", tx_id="TX-SYN-1")],
+        [_row(11, amount="-$11.00", tx_id="TX-SYN-1")],
+        [_row(12, amount=amount)],
+    ]
     records = parse_pages(
         PageDocument(html=_tx_html(rows), observed_at=at) for rows, at in zip(pages, (T1, T2, T3), strict=True)
     )
-    assert [(r.source_id, str(r.data.amount.amount)) for r in records] == [("TX-SYN-1", "-11.00"), (None, "-10.00")]
+    assert [(r.source_id, str(r.data.amount.amount)) for r in records] == expected
+
+
+def test_a_referenced_charge_with_two_cards_never_mixes_them() -> None:
+    old = PageDocument(html=_tx_html([_row(10, tx_id="TX-SYN-1")]), observed_at=T1)
+    new = PageDocument(html=_tx_html([_row(10, tx_id="TX-SYN-1", card="Mastercard")]), observed_at=T2)
+    (record,) = parse_pages([old, new])
+    assert record.data.tender is not None
+    assert (record.data.tender.network, record.data.tender.last4) == ("Mastercard", None)
 
 
 def test_amazons_own_reference_still_decides() -> None:
@@ -395,17 +459,25 @@ def test_a_later_equal_charge_does_not_change_the_id_of_an_earlier_one(read: Rea
     assert without_undated == {day: ids[day] for day in (10, 20, 25)}
 
 
-def test_ids_of_different_charges_differ() -> None:
+def test_ids_of_different_charges_differ_in_one_run_and_in_separate_runs() -> None:
     rows = [
         _row(10),
         _row(10, amount="-$10.01"),
-        _row(10, card=MASTERCARD),
+        _row(10, amount="-€10.00"),
+        _row(10, card=""),
+        _row(10, card="Gift card"),
+        _row(10, card="Mastercard ending in 4444"),
+        _row(10, card="Visa ending in 5555"),
         _row(10, orders=OTHER),
         _row(10, orders=f"{ORDER}, {OTHER}"),
         _row(10, orders=""),
         _row(10, amount="+$10.00"),
     ]
-    assert len({r.id for r in _parse(rows)}) == len(rows)
+    together = {r.id for r in _parse(rows)}
+    assert len(together) == len(rows)
+    assert {_parse([row])[0].id for row in rows} == together
+    # The prefix also tells a charge from a refund, so compare the rest.
+    assert len({record_id.split("_")[1] for record_id in together}) == len(rows)
 
 
 def test_ids_without_an_order_or_from_amazons_reference_are_unchanged() -> None:
