@@ -81,6 +81,7 @@ class ParsedPage:
     payments_partial_coverage: bool = False
     payments_covered_order_ids: frozenset[str] = frozenset()
     payments_scoped_order_ids: frozenset[str] = frozenset()
+    has_pagination: bool = False  # a transactions page with controls for a next or previous page
 
     def __repr__(self) -> str:
         return (

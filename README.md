@@ -181,11 +181,16 @@ Amazon can show one charge with different dates on different pages, and it can m
 - no conflicting payment method (a missing card, network or last 4 digits is not a conflict), and
 - dates at most 14 days apart. This holds for all rows of the charge, also when it is on three or more pages.
 
-Rows with the same date are paired first, then the closest dates. Rows from the same page, or from one list that a browser run reads page by page, always stay separate charges. Saved files do not show that they are consecutive pages of one list, so they count as different pages: two equal charges for one order that are split over two such files can become one.
+Rows with the same date are paired first, then the closest dates. When Amazon shows its own reference for a transaction, that reference decides instead: the same one is always the same charge, and different ones never are. Other rows from the same page, or from one list that a browser run reads page by page, always stay separate charges.
+
+Two cases can still give a wrong number of charges:
+
+- **Equal charges for one order that moved far.** If the closest dates belong to different charges, the rows left over can be more than 14 days apart. They then stay separate, and one charge can appear twice. This needs dates that moved by many days, for example when old saved pages are mixed with new ones. Three pages that each pair up on a different date can do the same.
+- **A list saved as several files.** The files do not show that they belong to one list. Two saved pages that both have next or previous page controls are therefore paired only by the same date: a charge with a moved date appears twice, and two equal charges with the same date, split over the two files, become one.
 
 The record takes its status and date from the newest page. If the pages were read at the same time, completed wins over pending, then the later date wins.
 
-A charge that names an order keeps its `id` when its date or status changes. Charge and refund IDs from earlier versions change once. [What the ID is built from](docs/contract-v1.md#2-envelope-namespaces-identity-and-time) lists when it can still change.
+A charge that names an order keeps its `id` when its date or status changes. Charge and refund IDs from earlier versions change once, except those without an order number or from Amazon's own reference. [What the ID is built from](docs/contract-v1.md#2-envelope-namespaces-identity-and-time) lists when it can still change.
 
 ### Amazon Fresh Orders
 
